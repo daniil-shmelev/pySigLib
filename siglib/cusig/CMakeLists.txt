@@ -92,6 +92,7 @@ add_library(cusig SHARED
     cu_polynomial_sig_kernel.cu
     cu_sig_coef.cu
     cu_prefix_suffix_coef.cu
+    cu_sig_lasso.cu
     cu_sig_kernel.cu
     cu_signature.cu
     cu_prefix_suffix.cu
