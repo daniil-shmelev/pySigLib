@@ -92,7 +92,6 @@ add_library(cusig SHARED
     cu_polynomial_sig_kernel.cu
     cu_sig_coef.cu
     cu_prefix_suffix_coef.cu
-    cu_sig_lasso.cu
     cu_sig_kernel.cu
     cu_signature.cu
     cu_prefix_suffix.cu
@@ -167,7 +166,7 @@ if(MSVC)
     target_compile_definitions(cusig PRIVATE _USRDLL _UNICODE UNICODE)
 endif()
 
-target_link_libraries(cusig PRIVATE CUDA::cudart CUDA::cublas CUDA::cusolver pysiglib_preparation)
+target_link_libraries(cusig PRIVATE CUDA::cudart CUDA::cublas pysiglib_preparation)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET cusig APPEND PROPERTY INSTALL_RPATH "$ORIGIN/../nvidia/cublas/lib")
 endif()
@@ -184,12 +183,6 @@ foreach(_header cublas.h cublas_v2.h cublas_api.h)
     configure_file("${PYSIGLIB_CUBLAS_INCLUDE_DIR}/${_header}" "${_pysiglib_cublas_headers}/${_header}" COPYONLY)
 endforeach()
 target_include_directories(cusig PRIVATE "${_pysiglib_cublas_headers}")
-add_library(pysiglib_lasso_cuda OBJECT cu_sig_lasso_active.cu)
-set_target_properties(pysiglib_lasso_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES "${PYSIGLIB_CUDA_ARCH}" POSITION_INDEPENDENT_CODE ON)
-target_include_directories(pysiglib_lasso_cuda PRIVATE "${_pysiglib_cublas_headers}" "${CMAKE_CURRENT_SOURCE_DIR}/../shared")
-target_compile_options(pysiglib_lasso_cuda PRIVATE $<$<BOOL:${PYSIGLIB_CUDA_LINEINFO}>:-lineinfo> --dopt=on)
-target_sources(cusig PRIVATE $<TARGET_OBJECTS:pysiglib_lasso_cuda>)
 
 # cudadevrt is needed for separable compilation (device linking).
 if(PYSIGLIB_CUDA_SEPARABLE_COMPILATION)
