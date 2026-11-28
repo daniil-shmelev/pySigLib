@@ -488,3 +488,115 @@ def test_extreme_poisson_validation_scores(monkeypatch):
     assert model['selection']['candidates'][1]['status'] == 'nonfinite_score'
     with pytest.raises(FloatingPointError, match='finite validation score'):
         ps.sig_lasso(x, y, 1, loss='poisson', alpha_grid=[.1], validation_data=(x, y))
+
+
+@pytest.mark.parametrize('fit', [ps.sig_lasso, ps.log_sig_lasso])
+@pytest.mark.parametrize('loss', ['squared', 'logistic', 'poisson', 'huber'])
+@pytest.mark.parametrize('use_cv', [False, True])
+def test_adaptive_scores_and_certificate(fit, loss, use_cv):
+    rng = np.random.default_rng(742)
+    x = rng.normal(size=(90, 6, 3)).cumsum(axis=1)
+    z = x[:, -1, 0] - x[:, 0, 0]
+    y = z + rng.normal(size=len(x))
+    if loss == 'logistic':
+        y = rng.binomial(1, 1. / (1. + np.exp(-z))).astype(float)
+    elif loss == 'poisson':
+        y = rng.poisson(np.exp(.3 * z)).astype(float)
+    options = dict(loss=loss, max_degree=3, alpha_grid=np.geomspace(.6, .006, 9), max_words=12,
+                   cv=3, validation_data=None if use_cv else (x[60:], y[60:]), tol=1e-9)
+    full = fit(x[:60], y[:60], n_jobs=1, **options)
+    adaptive = fit(x[:60], y[:60], selection_method='adaptive', n_jobs=3, **options)
+    by_pair = {(r['degree'], r['alpha']): r for r in full['selection']['candidates']}
+    scores = adaptive['selection']
+    assert scores['method'] == 'adaptive' and not scores['grid_fallback']
+    if use_cv:
+        finalists = scores['cv_candidates']
+        assert 1 <= len(scores['candidates']) <= len(finalists) <= len(options['alpha_grid']) + 3
+        for row in finalists:
+            expected = by_pair[row['degree'], row['penalty']]['score']
+            assert row['score'] == pytest.approx(expected, abs=2e-7)
+        eligible = [by_pair[r['degree'], r['penalty']] for r in finalists]
+        assert scores['score'] == pytest.approx(min(r['score'] for r in eligible if r['status'] == 'ok'), abs=2e-7)
+    for row in scores['candidates']:
+        ref = by_pair[row['degree'], row['alpha']]
+        assert (row['status'], row['words']) == (ref['status'], ref['words'])
+        if ref['score'] is not None:
+            assert row['score'] == pytest.approx(ref['score'], abs=2e-7)
+    assert scores['score'] == min(r['score'] for r in scores['candidates'] if r['status'] == 'ok')
+    assert adaptive['converged'] and adaptive['kkt_violation'] <= options['tol'] and len(adaptive['words']) <= 12
+    cold = fit(x[:60], y[:60], adaptive['degree'], adaptive['alpha'], loss=loss, tol=options['tol'])
+    np.testing.assert_allclose(ps.sig_lasso_predict(x[60:], adaptive), ps.sig_lasso_predict(x[60:], cold), atol=2e-6)
+
+
+def test_adaptive_cap_fallback_preserves_transforms(monkeypatch):
+    selection = import_module('pysiglib._lasso_selection')
+    rng = np.random.default_rng(56)
+    x = rng.normal(size=(50, 5, 2)).cumsum(axis=1)
+    y = x[:, -1, 0] - x[:, 0, 0]
+    options = dict(degree=2, alpha_grid=[10., .0001], max_words=0, cv=3, time_aug=True, n_jobs=2)
+
+    def weak_finalist(degrees, costs, evaluate):
+        mask = np.zeros_like(costs, dtype=bool)
+        mask[:, -1] = True
+        evaluate(mask)
+        return mask
+
+    monkeypatch.setattr(selection, '_adaptive_grid', weak_finalist)
+    fit = ps.sig_lasso(x, y, selection_method='adaptive', **options)
+    assert fit['selection']['grid_fallback'] and fit['time_aug'] and fit['dimension'] == 2
+    assert fit['alpha'] == 10. and not fit['words'] and fit['converged']
+    assert fit['selection']['score'] == pytest.approx(ps.sig_lasso(x, y, **options)['selection']['score'])
+    with pytest.raises(ValueError, match='selection_method'):
+        ps.sig_lasso(x, y, selection_method='typo', **options)
+
+
+def test_adaptive_torch_with_memory_budget():
+    generator = torch.Generator().manual_seed(729)
+    x = torch.randn(4, 12, 7, 3, generator=generator).cumsum(dim=2)[:, :, ::2]
+    y = (x[:, :, -1, :2] > 0.).float()
+    model = ps.log_sig_lasso(x, y, max_degree=3, alpha_grid=[.1, .03, .01, .003], loss='logistic',
+                             selection_method='adaptive', cv=3, n_jobs=3, memory_limit=16 << 20, time_aug=True)
+    assert torch.all(model['converged']) and model['coef'].dtype == x.dtype and model['time_aug']
+    prediction = ps.sig_lasso_predict(x, model)
+    assert prediction.shape == y.shape
+    torch.testing.assert_close(prediction, model['signatures'] @ model['coef'] + model['intercept'])
+
+
+@pytest.mark.parametrize('parameters', [dict(degree=3), dict(max_degree=3, alpha=[.04, .012])])
+def test_adaptive_one_free_parameter(parameters):
+    rng = np.random.default_rng(25)
+    x = rng.normal(size=(60, 5, 3)).cumsum(axis=1)
+    y = x[:, -1, :2] - x[:, 0, :2]
+    options = dict(loss='huber', cv=3, **parameters)
+    exact = ps.sig_lasso(x, y, **options)
+    model = ps.sig_lasso(x, y, selection_method='adaptive', **options)
+    assert np.all(model['converged']) and len(model['selection']['cv_candidates']) <= 3
+    if 'alpha' in parameters:
+        np.testing.assert_array_equal(model['alpha'], parameters['alpha'])
+    else:
+        assert model['degree'] == parameters['degree']
+    row = next(r for r in exact['selection']['candidates'] if r['degree'] == model['degree']
+               and np.allclose(r['alpha'], model['alpha'], rtol=1e-12, atol=0.))
+    assert model['selection']['score'] == pytest.approx(row['score'], abs=2e-7)
+
+
+@pytest.mark.parametrize('loss', ['logistic', 'poisson', 'huber'])
+def test_nonlinear_solver_with_dependent_columns(loss):
+    rng = np.random.default_rng(237)
+    x = rng.normal(size=(96, 6, 3)).cumsum(axis=1)
+    x = np.concatenate([x, x[:, :, :1]], axis=2)
+    words, design = dense_features(x, 2)
+    z = design[:, 0] + design[:, 1] - 2. * design[:, words.index((0, 1))]
+    if loss == 'logistic':
+        y = rng.binomial(1, 1. / (1. + np.exp(-2. * z))).astype(float)
+    elif loss == 'poisson':
+        y = rng.poisson(np.exp(.8 * z)).astype(float)
+    else:
+        y = 2. * z + rng.choice([-1., 0., 1.], len(x))
+    fit = ps.sig_lasso(x, y, 2, .001, loss=loss, tol=1e-9, initial_words=words)
+    active = [words.index(w) for w in fit['words']]
+    residual, _ = reference_score(y, fit['intercept'] + design[:, active] @ fit['coef'], loss)
+    corr = design.T @ residual / len(y)
+    assert fit['converged'] and abs(residual.mean()) < 1e-9
+    assert np.max(abs(corr)) <= .001 + 1e-9
+    np.testing.assert_allclose(corr[active], .001 * np.sign(fit['coef']), atol=1e-9)

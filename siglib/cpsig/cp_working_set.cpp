@@ -315,13 +315,15 @@ struct Restricted {
         }
         save_iterate(history.data);
     }
-    // Along the Newton direction the smooth loss is quadratic. Each sign
-    // crossing increases the one-dimensional penalty derivative by 2 alpha |d_i|.
+    // In the quadratic subproblem, each sign crossing increases the
+    // one-dimensional penalty derivative by 2 alpha |d_i|.
     bool polish(const Array& gram, const Array& corr) {
         const size_t offset = has_intercept(), k = corr.size;
         const size_t count = offset + std::count_if(terms.begin(), terms.end(), [](const Term& t) { return t.beta != 0; });
-        if (!count || count > 512 || (count * count + 4 * count + k) * sizeof(double) > b.budget->available()) return false;
-        auto index_memory = b.account(multiply(count, sizeof(size_t) + sizeof(std::pair<double,size_t>)));
+        if (!count || count > 512) return false;
+        const size_t index_bytes = count * (sizeof(size_t) + sizeof(std::pair<double,size_t>));
+        if ((count * count + count + k) * sizeof(double) + index_bytes > b.budget->available()) return false;
+        auto index_memory = b.account(index_bytes);
         std::vector<size_t> ids; ids.reserve(count);
         if (offset) ids.push_back(0);
         for (size_t j = offset; j < k; ++j) if (terms[j - offset].beta) ids.push_back(j);
@@ -404,6 +406,41 @@ struct Restricted {
             ++row;
         }
     }
+    size_t quadratic_sweeps(const Array& gram, const Array& corr, const Array& history, size_t& age,
+                            size_t limit, double feature_tol, double intercept_tol) {
+        const size_t k = corr.size, offset = has_intercept();
+        if (offset) corr.data[0] = std::accumulate(gradient.data, gradient.data + y.size, 0.);
+        for (size_t j = offset; j < k; ++j) corr.data[j] = terms[j-offset].gradient_correlation;
+        for (size_t sweep = 0; sweep < limit; ++sweep) {
+            bool stable_signs = true;
+            for (size_t j = 0; j < k; ++j) {
+                double& coef = j < offset ? intercept : terms[j-offset].beta;
+                const double penalty = j < offset ? 0. : alpha;
+                if (coef == 0 && std::abs(corr.data[j]) <= penalty) continue;
+                const double h = gram.data[j*k+j];
+                if (h == 0.) continue;
+                const double u = h * coef - corr.data[j];
+                const double next = std::copysign(std::max(0., std::abs(u)-penalty), u)/h;
+                const double delta = finite(next-coef);
+                if (delta) {
+                    stable_signs &= (next > 0.) == (coef > 0.) && (next < 0.) == (coef < 0.);
+                    coef = next;
+                    b.axpy(delta, gram.at(j*k), corr.data, k);
+                }
+            }
+            if (b.options.accelerate_solver && ((stable_signs && sweep < 3) || sweep % 8 == 3) && polish(gram, corr)) {
+                age = 0;
+                if (history.owner) save_iterate(history.data);
+            } else accelerate(history, age, {}, gram, corr);
+            bool done = !offset || std::abs(corr.data[0]) <= intercept_tol;
+            for (size_t j = offset; done && j < k; ++j) {
+                const double coef = terms[j-offset].beta, g = corr.data[j];
+                done = (coef ? std::abs(g + std::copysign(alpha, coef)) : std::abs(g)-alpha) <= feature_tol;
+            }
+            if (done) return sweep + 1;
+        }
+        return limit;
+    }
     bool covariance_sweeps(size_t k, double feature_tol, double intercept_tol) {
         auto gram = b.alloc(multiply(k, k));
         auto corr = b.alloc(k);
@@ -432,39 +469,7 @@ struct Restricted {
         auto history = acceleration_history(k);
         size_t age = 0;
         for (size_t sweep = 0; sweep < 250000;) {
-            corr.data[0] = std::accumulate(gradient.data, gradient.data+y.size, 0.);
-            for (size_t j = offset; j < k; ++j)
-                corr.data[j] = terms[j-offset].gradient_correlation;
-            for (size_t inner = 0; inner < 256 && sweep < 250000; ++inner) {
-                ++sweep;
-                bool stable_signs = true;
-                for (size_t j = 0; j < k; ++j) {
-                    double& coef = j < offset ? intercept : terms[j-offset].beta;
-                    const double penalty = j < offset ? 0. : alpha;
-                    if (coef == 0 && std::abs(corr.data[j]) <= penalty)
-                        continue;
-                    const double h = gram.data[j*k+j];
-                    const double u = h * coef - corr.data[j];
-                    const double next = std::copysign(std::max(0., std::abs(u)-penalty), u)/h;
-                    const double delta = finite(next-coef);
-                    if (delta) {
-                        stable_signs &= (next > 0.) == (coef > 0.) && (next < 0.) == (coef < 0.);
-                        coef = next;
-                        b.axpy(delta, gram.at(j*k), corr.data, k);
-                    }
-                }
-                if (b.options.accelerate_solver && ((stable_signs && inner < 3) || inner % 8 == 3) && polish(gram, corr)) {
-                    age = 0;
-                    if (history.owner) save_iterate(history.data);
-                } else accelerate(history, age, {}, gram, corr);
-                bool done = !offset || std::abs(corr.data[0]) <= intercept_tol;
-                for (size_t j = offset; done && j < k; ++j) {
-                    const double coef = terms[j-offset].beta, g = corr.data[j];
-                    done = (coef ? std::abs(g + std::copysign(alpha, coef)) : std::abs(g)-alpha) <= feature_tol;
-                }
-                if (done)
-                    break;
-            }
+            sweep += quadratic_sweeps(gram, corr, history, age, std::min<size_t>(256, 250000-sweep), feature_tol, intercept_tol);
             refresh(false);
             if (intercept_error <= intercept_tol && active_error <= feature_tol) {
                 remember_gram(gram, k);
@@ -473,13 +478,56 @@ struct Restricted {
         }
         return false;
     }
+    bool proximal_newton(size_t k, const Array& curvature, double feature_tol, double intercept_tol) {
+        const size_t n = y.size, offset = has_intercept();
+        if (k > 512 || k > n || k*k + 3*k + n > b.budget->available() / sizeof(double)) return false;
+        const auto gram = b.alloc(k*k), corr = b.alloc(k), before = b.alloc(k), trial = b.alloc(k), weighted = b.alloc(n);
+        const double inv = 1. / n;
+        for (size_t j = 0; j < k; ++j) {
+            const double* x = j < offset ? nullptr : terms[j-offset].column.values.data;
+            for (size_t i = 0; i < n; ++i) {
+                const double weight = curvature.data ? curvature.data[i] : double(std::abs(eta.data[i] - y.data[i]) < 1.);
+                weighted.data[i] = x ? weight * x[i] : weight;
+            }
+            for (size_t l = 0; l <= j; ++l) {
+                const double sum = l < offset ? std::accumulate(weighted.data, weighted.data+n, 0.) :
+                    b.gram_dot(weighted.data, terms[l-offset].column.values.data, n);
+                gram.data[j*k+l] = gram.data[l*k+j] = sum * inv;
+            }
+            if (!(gram.data[j*k+j] > 0.) || !std::isfinite(gram.data[j*k+j])) return false;
+        }
+        save_iterate(before.data);
+        const double old_value = value, old_error = std::max(active_error, intercept_error);
+        const double inner_tol = std::max(feature_tol, .025 * old_error);
+        size_t age = 0;
+        try {
+            quadratic_sweeps(gram, corr, {}, age, 16, inner_tol, std::max(intercept_tol, inner_tol));
+            save_iterate(trial.data);
+            for (double step = 1.; step >= 1./128; step *= .5) {
+                if (step < 1.) {
+                    if (offset) intercept = std::lerp(before.data[0], trial.data[0], step);
+                    for (size_t j = offset; j < k; ++j) terms[j-offset].beta = std::lerp(before.data[j], trial.data[j], step);
+                }
+                try {
+                    refresh(false, curvature);
+                    if (value < old_value || (value <= old_value + 8 * std::numeric_limits<double>::epsilon() *
+                        std::max(1., std::abs(old_value)) && std::max(active_error, intercept_error) < .5 * old_error))
+                        return true;
+                } catch (const NonfiniteError&) {}
+            }
+        } catch (const NonfiniteError&) {}
+        restore_iterate(before.data);
+        refresh(false, curvature);
+        return false;
+    }
     bool solve(double tau, double intercept_tol) {
         const auto curvature = b.options.loss == 1 || b.options.loss == 2 ? b.alloc(y.size) : Array{};
         const double fraction = b.options.single_precision ? .1 : .5;
         auto history = acceleration_history(terms.size() + has_intercept());
         size_t age = 0;
+        bool try_newton = b.options.accelerate_solver && b.options.loss != 0;
+        refresh(false, curvature);
         for (size_t sweeps = 0;;) {
-            refresh(false, curvature);
             if (intercept_error <= intercept_tol * fraction && active_error <= tau * fraction)
                 return true;
             const size_t k = terms.size() + has_intercept();
@@ -491,6 +539,15 @@ struct Restricted {
             }
             if (sweeps == 250000)
                 return false;
+            if (try_newton && sweeps && sweeps < 32 && k >= 3) {
+                if (proximal_newton(k, curvature, tau * fraction, intercept_tol * fraction)) {
+                    age = 0;
+                    if (history.owner) save_iterate(history.data);
+                    ++sweeps;
+                    continue;
+                }
+                try_newton = false;
+            }
             const size_t count = sweeps ? std::min<size_t>(4, 250000 - sweeps) : 1;
             for (size_t pass = 0; pass < count; ++pass) {
                 if (has_intercept())
@@ -501,6 +558,7 @@ struct Restricted {
                 accelerate(history, age, curvature);
             }
             sweeps += count;
+            refresh(false, curvature);
         }
     }
     double initial_intercept() const {

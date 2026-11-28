@@ -83,7 +83,8 @@ def _check_status(status, device):
 def sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept=True,
               tol=None, max_iter=1000, initial_words=(), memory_limit=None, time_aug=False,
               lead_lag=False, end_time=1.0, n_jobs=1, tree_order="prefix", terminal_bound="norm",
-              max_words=None, max_degree=None, alpha_grid=None, validation_data=None, cv=5, scoring="auto"):
+              max_words=None, max_degree=None, alpha_grid=None, validation_data=None, cv=5, scoring="auto",
+              selection_method="grid"):
     r"""Fit a sparse linear predictor on normalized signature coordinates on CPU.
 
     Minimise the mean loss at ``intercept + X @ coef`` plus ``alpha * ||coef||_1``.
@@ -119,6 +120,13 @@ def sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept
     ``"huber"`` respectively. Choose ``"mse"`` (on the response scale) or
     ``"accuracy"`` for a different criterion. Ties prefer smaller degree then larger penalty.
     Automatic fits return the chosen ``degree``, ``alpha`` and the scores in ``selection``.
+    The default ``selection_method="grid"`` compares the full grid.
+    ``"adaptive"`` tunes the penalty on a coarse grid at degree two (or the
+    specified degree), refines it locally, compares degrees at that penalty,
+    then checks adjacent penalties at the leading degree. With CV the first
+    fold screens the grid. The finalists are scored on every fold and refitted
+    in validation order until one qualifies. This can miss the exhaustive winner.
+    Both modes certify the returned full-training fit and enforce the same word cap.
 
     The native solver uses cyclic coordinate descent with safeguarded
     acceleration on each working set.
@@ -157,15 +165,15 @@ def sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept
     if not isinstance(terminal_bound, str) or terminal_bound not in _TERMINAL_BOUNDS:
         raise ValueError("terminal_bound must be one of " + ", ".join(_TERMINAL_BOUNDS))
     return _fit_or_select(path, y, degree, alpha, 'sig', max_words, max_degree, alpha_grid, validation_data, cv, scoring,
-                          tree_order=tree_order, terminal_bound=terminal_bound, loss=loss, fit_intercept=fit_intercept,
-                          tol=tol, max_iter=max_iter, initial_words=initial_words, memory_limit=memory_limit,
+                          selection_method=selection_method, tree_order=tree_order, terminal_bound=terminal_bound,
+                          loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter, initial_words=initial_words, memory_limit=memory_limit,
                           time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
 
 def log_sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept=True,
                   tol=None, max_iter=1000, initial_words=(), memory_limit=None, time_aug=False,
                   lead_lag=False, end_time=1.0, n_jobs=1, max_words=None, max_degree=None,
-                  alpha_grid=None, validation_data=None, cv=5, scoring="auto"):
+                  alpha_grid=None, validation_data=None, cv=5, scoring="auto", selection_method="grid"):
     """Fit a sparse linear predictor on tensor log-signature coordinates on CPU.
 
     Features are coefficients of the tensor logarithm indexed by Lyndon words.
@@ -177,12 +185,13 @@ def log_sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_inter
     Use :func:`sig_lasso_predict` to evaluate the selected coordinates on new paths.
     """
     return _fit_or_select(path, y, degree, alpha, 'log', max_words, max_degree, alpha_grid, validation_data, cv, scoring,
-                          loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter,
+                          selection_method=selection_method, loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter,
                           initial_words=initial_words, memory_limit=memory_limit, time_aug=time_aug,
                           lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
 
-def _fit_or_select(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid, validation_data, cv, scoring, **options):
+def _fit_or_select(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid, validation_data, cv, scoring,
+                   selection_method, **options):
     loss = options['loss']
     if not isinstance(loss, str) or loss not in _LOSSES:
         raise ValueError("loss must be 'squared', 'logistic', 'poisson' or 'huber'")
@@ -192,13 +201,15 @@ def _fit_or_select(path, y, degree, alpha, feature_type, max_words, max_degree, 
         raise ValueError('max_degree is only used when degree is None')
     if alpha_grid is not None and alpha is not None:
         raise ValueError('alpha_grid is only used when alpha is None')
+    if not isinstance(selection_method, str) or selection_method not in ('grid', 'adaptive'):
+        raise ValueError("selection_method must be 'grid' or 'adaptive'")
     if degree is None or alpha is None:
         if not (CPSIG_WORKING_SET_GRID_LOSS_MASK & (1 << _LOSSES[loss])):
             raise RuntimeError(f'Penalty grids for {loss} loss require a newer CPU library. Please rebuild pysiglib.')
         from ._lasso_selection import select_lasso
         return select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid,
-                            validation_data, cv, scoring, options)
-    if validation_data is not None or scoring != 'auto' or cv != 5:
+                            validation_data, cv, scoring, options, selection_method)
+    if validation_data is not None or scoring != 'auto' or cv != 5 or selection_method != 'grid':
         raise ValueError('Validation options require automatic selection of degree or alpha')
     model = _fit_lasso(path, y, degree, alpha, feature_type, **options)
     if max_words is not None and len(model['words']) > max_words:

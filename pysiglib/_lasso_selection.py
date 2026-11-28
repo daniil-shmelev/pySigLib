@@ -13,13 +13,16 @@
 # limitations under the License.
 # =========================================================================
 
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from math import isqrt
 
 import numpy as np
 import torch
 
 from .data_handlers import PathInputHandler
-from .param_checks import check_type
+from .param_checks import check_n_jobs, check_type
 from .sig_lasso import _dictionary_size, _fit_lasso, _response_shape, _valid_word, sig_lasso_predict
 from .transform_path import transform_path
 
@@ -77,12 +80,12 @@ def _penalty_grid(alpha, alpha_grid, targets):
     return grid, relative
 
 
-def _walk_grid(path, y, feature_type, degrees, grid, relative, options, record):
+def _walk_grid(path, y, feature_type, degrees, grid, relative, options, wanted, seen, record):
     # A smaller dictionary must retain the support and, for a relative grid,
     # a word attaining the maximum used to scale the penalties.
-    covered_to = np.full(len(grid), degrees[-1] + 1)
     for degree in reversed(degrees):
-        pending = np.flatnonzero(covered_to > degree)
+        row = degree - degrees[0]
+        pending = np.flatnonzero(wanted[row] & ~seen[row])
         if not len(pending):
             continue
         seeds = [w for w in options['initial_words'] if len(w) <= degree]
@@ -93,11 +96,59 @@ def _walk_grid(path, y, feature_type, degrees, grid, relative, options, record):
             lowest = degree
             if passed:
                 lowest = max(degrees[0], scale_degree, max(map(len, model['words']), default=1))
-            covered_to[j] = lowest
-            record(j, model, range(lowest, degree + 1), passed, available)
+            first = lowest - degrees[0]
+            rows = np.flatnonzero(~seen[first:row+1, j]) + first
+            record(j, model, rows, passed, available)
+            seen[rows, j] = True
 
         _fit_lasso(path, y, degree, grid[pending], feature_type, **dict(options, initial_words=seeds),
                    visit=visit, relative=relative)
+
+
+def _adaptive_grid(degrees, costs, evaluate):
+    pilot = min(1, len(degrees) - 1)
+    wanted = np.zeros(costs.shape, dtype=bool)
+    stride = max(1, isqrt(costs.shape[1] - 1))
+    if costs.shape[1] == 1:
+        wanted[:] = True
+    else:
+        wanted[pilot, stride // 2::stride] = True
+    evaluate(wanted)
+    if np.isfinite(costs[pilot]).any():
+        centre = int(np.argmin(costs[pilot]))
+        wanted[pilot, max(0, centre - stride + 1):centre + stride] = True
+    else:
+        wanted[pilot] = True
+    evaluate(wanted)
+    pilot_penalties = wanted[pilot].copy()
+    if not np.isfinite(costs[pilot]).any():
+        wanted[:] = True
+        evaluate(wanted)
+    else:
+        penalty = int(np.argmin(costs[pilot]))
+        wanted[:, penalty] = True
+        evaluate(wanted)
+        row = int(np.argmin(costs[:, penalty]))
+        wanted[row, max(0, penalty - 1):penalty + 2] = True
+        evaluate(wanted)
+
+    # At a given penalty, keep the smaller degree when pilot scores tie.
+    finalists = np.zeros_like(wanted)
+    distinct = set()
+    if len(degrees) > 1 and costs.shape[1] > 1:
+        finalists[pilot] = pilot_penalties & np.isfinite(costs[pilot])
+        distinct.update((costs[pilot, j], j) for j in np.flatnonzero(finalists[pilot]))
+    extra = 0
+    for r, j in sorted(zip(*np.where(np.isfinite(costs))), key=lambda p: (costs[p], *p)):
+        key = (costs[r, j], j)
+        if key in distinct:
+            continue
+        finalists[r, j] = True
+        distinct.add(key)
+        extra += 1
+        if extra == 3:
+            break
+    return finalists
 
 
 def _score_sum(path, truth, labels, model, n_jobs, available, metric):
@@ -135,7 +186,7 @@ def _score_sum(path, truth, labels, model, n_jobs, available, metric):
 
 
 def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid,
-                 validation_data, cv, scoring, options):
+                 validation_data, cv, scoring, options, selection_method):
     limit = degree if degree is not None else (10 if max_degree is None else max_degree)
     if isinstance(limit, bool) or not isinstance(limit, (int, np.integer)) or not 1 <= limit <= 170:
         raise ValueError('degree and max_degree must be integers between 1 and 170')
@@ -156,6 +207,7 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
     n = inputs.batch_size
     truth = _numpy(y).reshape(n, targets)
     check_type(options['fit_intercept'], 'fit_intercept', bool)
+    check_n_jobs(options['n_jobs'])
     _check_targets(truth, loss, 'Training', options['fit_intercept'])
     use_classes = scoring == 'accuracy' or loss == 'logistic' or (scoring == 'auto' and loss == 'squared')
     labels = _class_labels(truth, targets) if use_classes else None
@@ -214,6 +266,8 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
     shape = (len(degrees), len(grid))
     scores = np.zeros(shape)
     certified = np.ones(shape, dtype=bool)
+    wanted = np.ones(shape, dtype=bool)
+    adaptive = selection_method == 'adaptive'
     fits = 0
     if folds:
         xflat = x.reshape(n, *x.shape[-2:])
@@ -225,31 +279,74 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
             strata = strata.reshape(-1)
         if strata is not None:
             order = order[np.argsort(strata[order], kind='stable')]
-        for fold in range(folds):
+
+        def evaluate_fold(fold, workers, screen=False):
             held = order[fold::folds]
             train = np.ones(n, dtype=bool)
             train[held] = False
-            vx, vy = xflat[held], truth[held]
+            xt, vx, vy = xflat[train], xflat[held], truth[held]
             vlabels = labels[held] if metric == 'accuracy' else None
             ytrain = yflat[train]
             if loss in ('logistic', 'poisson') and options['fit_intercept']:
                 _check_targets(_numpy(ytrain).reshape(-1, targets), loss, f'CV training fold {fold + 1}', True)
 
-            def record_fold(j, model, covered, passed, available):
-                nonlocal fits
-                fits += 1
-                value = _score_sum(vx, vy, vlabels, model, options['n_jobs'], available, metric) if passed else 0.
-                rows = slice(covered.start - degrees[0], covered.stop - degrees[0])
-                scores[rows, j] += value
-                certified[rows, j] &= passed
+            totals = np.zeros(shape)
+            passed_fold = np.zeros(shape, dtype=bool)
+            seen = np.zeros(shape, dtype=bool)
+            costs = np.full(shape, np.inf) if screen else None
+            count = 0
 
-            _walk_grid(xflat[train], ytrain, feature_type, degrees, grid, relative, options, record_fold)
+            def record_fold(j, model, rows, passed, available):
+                nonlocal count
+                count += 1
+                passed_fold[rows, j] = passed
+                if passed:
+                    value = _score_sum(vx, vy, vlabels, model, workers, available, metric)
+                    totals[rows, j] = value
+                    if screen and np.isfinite(value) and (max_words is None or len(model['words']) <= max_words):
+                        costs[rows, j] = -value if metric == 'accuracy' else value
+
+            def evaluate(mask):
+                _walk_grid(xt, ytrain, feature_type, degrees, grid, relative, dict(options, n_jobs=workers),
+                           mask, seen, record_fold)
+
+            if screen:
+                finalists = _adaptive_grid(degrees, costs, evaluate)
+                if finalists.any():
+                    wanted[:] = finalists
+            evaluate(wanted)
+            return totals, passed_fold, count
+
+        first = 0
+        if adaptive:
+            scores, certified, fits = evaluate_fold(0, options['n_jobs'], screen=True)
+            first = 1
+        workers = options['n_jobs']
+        parallel = min(folds - first, workers, os.cpu_count() or 1) if workers > 1 and options['memory_limit'] is None else 1
+        if parallel > 1:
+            with ThreadPoolExecutor(parallel) as pool:
+                for start in range(first, folds, parallel):
+                    batch = range(start, min(start + parallel, folds))
+                    results = [pool.submit(evaluate_fold, f, workers // parallel) for f in batch]
+                    for result in results:
+                        totals, passed_fold, count = result.result()
+                        scores += totals
+                        certified &= passed_fold
+                        fits += count
+        else:
+            for f in range(first, folds):
+                totals, passed_fold, count = evaluate_fold(f, workers)
+                scores += totals
+                certified &= passed_fold
+                fits += count
 
     best = None
     best_key = None
     records = [[None] * len(grid) for _ in degrees]
+    costs = np.full(shape, np.inf) if adaptive and not folds else None
+    seen = np.zeros(shape, dtype=bool)
 
-    def record_full(j, model, covered, passed, available):
+    def record_full(j, model, rows, passed, available):
         nonlocal best, best_key, fits
         fits += 1
         words = len(model['words'])
@@ -258,8 +355,10 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
             value = _score_sum(vx, vy, vlabels, model, options['n_jobs'], available, metric) / validation_samples
         else:
             value = None
-        for m in covered:
-            row = m - degrees[0]
+        for row in rows:
+            if folds and not wanted[row, j]:
+                continue
+            m = degrees[row]
             valid = passed and bool(certified[row, j])
             score = float(scores[row, j] / validation_samples) if folds and valid else value
             status = 'unconverged' if not valid else ('ok' if within_cap else 'over_cap')
@@ -271,6 +370,8 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
             if status != 'ok':
                 continue
             key = (-score if metric == 'accuracy' else score, m, j)
+            if costs is not None:
+                costs[row, j] = key[0]
             if best_key is None or key < best_key:
                 best_key = key
                 best = dict(model, degree=m, dimension=inputs.dimension, time_aug=transform['time_aug'],
@@ -279,8 +380,39 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
                     best['stats'] = dict(model['stats'], certificate_degree=model['degree'],
                                          dictionary_size=_dictionary_size(feature_type, x.shape[-1], m))
 
-    _walk_grid(x, y, feature_type, degrees, grid, relative, options, record_full)
-    records = [candidate for row in records for candidate in row]
+    def evaluate_full(mask):
+        _walk_grid(x, y, feature_type, degrees, grid, relative, options, mask, seen, record_full)
+
+    cv_candidates = []
+    if adaptive and not folds:
+        _adaptive_grid(degrees, costs, evaluate_full)
+    elif adaptive:
+        ranked = []
+        for row, j in zip(*np.where(wanted)):
+            score = float(scores[row, j] / validation_samples)
+            valid = certified[row, j] and np.isfinite(score)
+            penalty = float(grid[j, 0]) if np.all(grid[j] == grid[j, 0]) else grid[j].copy()
+            status = 'ok' if valid else ('nonfinite_score' if certified[row, j] else 'unconverged')
+            cv_candidates.append(dict(degree=degrees[row], penalty=penalty, score=score if valid else None, status=status))
+            if valid:
+                ranked.append((-score if metric == 'accuracy' else score, row, j))
+        trial = np.zeros_like(wanted)
+        for _, row, j in sorted(ranked):
+            trial[row, j] = True
+            evaluate_full(trial)
+            if best is not None:
+                break
+    else:
+        evaluate_full(wanted)
+    records = [candidate for row in records for candidate in row if candidate is not None]
+    if best is None and adaptive and len(records) < wanted.size:
+        result = select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid,
+                              validation_data, cv, scoring, dict(options, **transform), 'grid')
+        result['selection'].update(method='adaptive', grid_fallback=True,
+                                   native_fits=fits + result['selection']['native_fits'])
+        if cv_candidates:
+            result['selection']['cv_candidates'] = cv_candidates
+        return result
     failures = sum(r['status'] == 'unconverged' for r in records)
     nonfinite = sum(r['status'] == 'nonfinite_score' for r in records)
     if best is None:
@@ -294,6 +426,8 @@ def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, al
     if nonfinite:
         warnings.warn(f'{nonfinite} degree/penalty candidates had nonfinite validation scores and were excluded', RuntimeWarning, stacklevel=3)
     score = -best_key[0] if metric == 'accuracy' else best_key[0]
-    best['selection'] = dict(scoring=metric, score=score, folds=folds, candidates=records,
-                             native_fits=fits, relative_grid=relative)
+    best['selection'] = dict(scoring=metric, score=score, folds=folds, candidates=records, method=selection_method,
+                             grid_fallback=False, native_fits=fits, relative_grid=relative)
+    if cv_candidates:
+        best['selection']['cv_candidates'] = cv_candidates
     return best
