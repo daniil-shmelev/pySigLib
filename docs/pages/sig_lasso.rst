@@ -32,6 +32,14 @@ nonzero coefficients when this decreases the restricted objective. Targets can
 reuse selected columns and their inner products. Each target has its own
 penalty, residual and optimality certificate.
 
+For logistic, Poisson and Huber losses, the solver can use a proximal Newton
+step on the working set. Coordinate descent solves a local weighted quadratic
+problem. A line search checks the original objective, and the solver checks
+stationarity using the original loss. If the local model is unsuitable or its
+Gram matrix exceeds the memory budget, the solver uses ordinary coordinate
+updates. For the GLM approach see
+`Tay, Narasimhan and Hastie <https://www.jstatsoft.org/article/view/v106i01>`_.
+
 The signature search shares prefix polynomials and suffix bounds. For the final
 one or two letters it tests norm bounds before computing signed correlations.
 The tensor-log search applies the same principle to admissible Lyndon words,
@@ -265,6 +273,28 @@ certification status and number of native fits are in ``model["selection"]``.
 During validation, prediction uses the native memory budget left by the fit.
 The timings in ``model["stats"]`` describe the selected training step. Shared
 preparation is charged to the first penalty at each degree.
+
+The default ``selection_method="grid"`` evaluates every degree and penalty.
+With ``selection_method="adaptive"``, the pilot uses degree two, or the
+specified degree if only the penalty is being selected, or degree one if it
+is the only available degree. It scores a coarse grid of penalties and then
+checks the intervening penalties around the best one. It compares all degrees
+at the winning penalty and checks the two neighbouring penalties at the best
+degree. With a validation set, selection returns the best eligible fit seen.
+With CV, the first fold proposes up to three additional candidates alongside the
+eligible pilot-degree penalties when both parameters vary. When only one parameter
+varies, it proposes up to three candidates in total. All finalists are scored on
+every fold. They are fitted on all training data in validation order until one
+passes the optimality and word-count checks. Their fold scores are recorded in
+``cv_candidates``, with penalties expressed in the original grid units.
+If the shortlist yields no eligible fit, selection falls back to the full grid.
+Adaptive selection can miss the exhaustive optimum. Its candidate list contains
+the full-training candidates with validation results, and ``grid_fallback``
+records whether an exhaustive retry was needed.
+
+Positive ``n_jobs`` can distribute independent CV folds across the worker
+budget. With an explicit ``memory_limit``, folds run sequentially and each has
+access to the requested native workspace.
 
 .. code-block:: python
 
