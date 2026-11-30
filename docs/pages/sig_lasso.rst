@@ -5,6 +5,8 @@ Signature and log-signature Lasso
 
 .. autofunction:: pysiglib.log_sig_lasso
 
+.. autofunction:: pysiglib.sig_lasso_cv
+
 .. autofunction:: pysiglib.sig_lasso_predict
 
 Feature dictionaries
@@ -218,90 +220,72 @@ bound. Squared fits also return a primal-dual gap. Each target has its own
 diagnostics and penalty. ``stats`` includes the native workspace peak in bytes
 and the preparation, search, restricted solve and certification times in seconds.
 
-Selecting the degree and penalty
---------------------------------
+Selecting the degree and penalty by cross-validation
+----------------------------------------------------
 
-For any of the four losses, leave ``degree`` or ``alpha`` as ``None`` to select it by
-validation. With ``degree=None``, the candidate degrees are 1 through
-``max_degree`` (default 10). With ``alpha=None``, pass absolute scalar penalties
-in ``alpha_grid`` or use the default grid of 13 geometric ratios from 1 to 0.001.
-For each training fold the default scale is the maximum of :math:`|X_w^\top r_0|/N`
-over eligible words and responses. With an intercept, the null residual :math:`r_0`
-is the centred response for squared, logistic and Poisson loss. For Huber it is
-the residual at the fitted Huber location, clipped to :math:`[-1,1]`. With
-``fit_intercept=False``, evaluate the loss derivative at a zero linear predictor.
-This gives :math:`y`, :math:`y-1/2`, :math:`y-1` or clipped :math:`y`, respectively.
-A zero maximum uses unit scale.
+Use ``sig_lasso_cv`` with one degree or a sequence of degrees. Choose
+``feature_type="log"`` to use Lyndon log-signature coordinates. Pass a fixed
+``alpha`` to compare only degrees or pass ``alpha_grid`` to evaluate absolute
+scalar penalties. The default grid has 13 log-spaced ratios between 1 and
+0.001. Each ratio multiplies the largest absolute correlation with the
+intercept-only generalised residual over all words and responses. Each degree
+uses its own training-fold scale. A zero maximum uses unit scale. With no
+intercept, evaluate the loss derivative at a zero linear predictor.
 
-Pass ``validation_data=(paths, responses)`` to score on a separate sample, or
-use shuffled ``cv``-fold cross-validation (default five folds, capped at the
-sample count). The returned model is fitted on all the training observations.
-For squared loss the default score is accuracy for binary or one-hot targets and
-mean squared error otherwise. Logistic, Poisson and Huber fits use mean binary
-log loss (``log_loss``), mean Poisson deviance (``poisson_deviance``) and mean
-unit-threshold Huber loss (``huber``), averaged over observations and targets.
-For one-hot logistic training, validation also accepts class indices. Each
-response is a separate binary logistic fit. Every training fold needs both
-classes per logistic response or a positive count per Poisson response when
-fitting an intercept.
+Every candidate is scored on every held-out fold. The default is five
+deterministic shuffled folds, capped at the sample count. You can also pass
+one nonnegative integer fold ID per flattened path. Use the same ID for
+recordings that must be held out together. With an intercept, each logistic
+training fold needs both classes for each response and each Poisson training
+fold needs at least one positive count for each response.
 
-Use ``scoring="mse"`` to compare predicted response means, or ``scoring="accuracy"``
-for binary or one-hot targets. Accuracy thresholds a binary predicted mean at
-one half and uses the largest prediction for one-hot targets. In particular,
-the binary logistic threshold on the linear predictor is zero. Equal scores
-favour the smaller degree, then the larger penalty.
+The default metrics for squared, logistic, Poisson and Huber fits are MSE,
+binary log loss, Poisson deviance and unit-threshold Huber loss. Scores average
+over observations and responses. ``scoring="mse"`` evaluates squared error on
+the response scale. ``scoring="accuracy"`` thresholds a binary predicted mean at
+one half and uses the largest prediction for one-hot targets.
 
-``max_words`` limits the number of distinct words with a nonzero coefficient
-in any response of the returned fit. The default ``None`` leaves this count
-unrestricted. A budget of zero allows an intercept-only fit. The search
-checks the full-training support at every candidate penalty because a word
-can leave the support as the penalty decreases. A fixed degree and penalty
-that exceed the budget raise ``ValueError``, as does a grid with no feasible
-fit when every candidate converged. Fits that fail the optimality check are
-ineligible. If all feasible candidates fail this check, selection raises
-``RuntimeError``. A candidate with a nonfinite validation score is also
-ineligible and is recorded with status ``nonfinite_score``.
+The default ``selection_rule="min"`` chooses the best mean held-out score.
+Ties favour the smaller degree, then stronger penalty. The standard error is
+the square root of the weighted mean squared deviation of the fold scores
+from their mean divided by the number of folds minus one. The weights are
+the held-out sample counts. With ``selection_rule="one_se"``, choose the
+smallest degree within one standard error of the best eligible score, then
+the strongest qualifying penalty at that degree. This extends the
+one-standard-error rule from `cv.glmnet <https://glmnet.stanford.edu/reference/cv.glmnet.html>`_.
 
-At each degree, successive penalties share the prepared feature tree and
-warm-start from the previous coefficients and columns. At a fixed absolute
-penalty, a certified solution also solves each smaller dictionary containing
-its support. On the relative grid this also requires that a word attaining
-the maximum training correlation remains in the smaller dictionary, ensuring
-the penalty scale is the same. The selected values are in ``model["degree"]`` and
-``model["alpha"]``. The validation score, candidate scores, word counts,
-certification status and number of native fits are in ``model["selection"]``.
-During validation, prediction uses the native memory budget left by the fit.
-The timings in ``model["stats"]`` describe the selected training step. Shared
-preparation is charged to the first penalty at each degree.
+Successive penalties share the prepared search tree and warm-start from the
+previous coefficients and columns, following the regularisation paths of
+`Friedman, Hastie and Tibshirani <https://www.jstatsoft.org/article/view/v033i01/>`_.
+A certified fit can also serve a smaller dictionary that contains its support
+and uses the same penalty. With relative penalties, the smaller dictionary
+must contain a word attaining the calibration maximum.
 
-The default ``selection_method="grid"`` evaluates every degree and penalty.
-With ``selection_method="adaptive"``, the pilot uses degree two, or the
-specified degree if only the penalty is being selected, or degree one if it
-is the only available degree. It scores a coarse grid of penalties and then
-checks the intervening penalties around the best one. It compares all degrees
-at the winning penalty and checks the two neighbouring penalties at the best
-degree. With a validation set, selection returns the best eligible fit seen.
-With CV, the first fold proposes up to three additional candidates alongside the
-eligible pilot-degree penalties when both parameters vary. When only one parameter
-varies, it proposes up to three candidates in total. All finalists are scored on
-every fold. They are fitted on all training data in validation order until one
-passes the optimality and word-count checks. Their fold scores are recorded in
-``cv_candidates``, with penalties expressed in the original grid units.
-If the shortlist yields no eligible fit, selection falls back to the full grid.
-Adaptive selection can miss the exhaustive optimum. Its candidate list contains
-the full-training candidates with validation results, and ``grid_fallback``
-records whether an exhaustive retry was needed.
+The selected pair is refitted on all paths, with its penalty recalibrated
+on all paths when using a ratio grid. ``max_words`` checks the union support
+of the refit. Candidates need a certified fit and a finite score on every
+fold. If a refit exceeds the word cap or fails certification, selection
+tests the next eligible pair in rank order.
 
-Positive ``n_jobs`` can distribute independent CV folds across the worker
-budget. With an explicit ``memory_limit``, folds run sequentially and each has
-access to the requested native workspace.
+The returned model works with ``sig_lasso_predict``. In ``model["selection"]``,
+``candidates`` contains the degree, grid value, actual fold penalties, fold
+scores, weighted mean, standard error and certification status. Fold scores
+and penalties are ordered by increasing fold ID. ``selected_index`` indexes
+the chosen candidate and ``min_index`` indexes the feasible candidate with
+the best mean. ``alpha``, ``words`` and ``refit_status`` in each candidate
+describe its full-data fit when attempted. Fit statistics at the top level
+describe the selected full-data refit. ``native_fits`` counts the distinct
+native fit steps across folds and refits.
+
+Positive ``n_jobs`` can distribute independent folds across the worker
+budget. With an explicit ``memory_limit``, folds run sequentially. Held-out
+prediction uses the native workspace remaining after the fit.
 
 .. code-block:: python
 
-    model = pysiglib.sig_lasso(
-        train_paths, train_targets, max_degree=6, max_words=100,
-        alpha_grid=[0.01, 0.003, 0.001, 0.0003],
-        validation_data=(validation_paths, validation_targets),
+    model = pysiglib.sig_lasso_cv(
+        train_paths, train_targets, degrees=range(1, 7), max_words=100,
+        alpha_grid=[0.01, 0.003, 0.001, 0.0003], cv=5,
     )
     predictions = pysiglib.sig_lasso_predict(test_paths, model)
 

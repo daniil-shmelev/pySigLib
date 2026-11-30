@@ -80,11 +80,10 @@ def _check_status(status, device):
     raise RuntimeError(message)
 
 
-def sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept=True,
+def sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
               tol=None, max_iter=1000, initial_words=(), memory_limit=None, time_aug=False,
               lead_lag=False, end_time=1.0, n_jobs=1, tree_order="prefix", terminal_bound="norm",
-              max_words=None, max_degree=None, alpha_grid=None, validation_data=None, cv=5, scoring="auto",
-              selection_method="grid"):
+              max_words=None):
     r"""Fit a sparse linear predictor on normalized signature coordinates on CPU.
 
     Minimise the mean loss at ``intercept + X @ coef`` plus ``alpha * ||coef||_1``.
@@ -103,30 +102,9 @@ def sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept
     has its own objective with a scalar or per-target positive penalty. ``initial_words``
     seeds the working set with words in the transformed alphabet.
 
-    Omit ``degree`` to compare degrees 1 through ``max_degree``
-    (default 10), or omit ``alpha`` to compare positive scalar penalties in
-    ``alpha_grid``. The default grid uses 13 log-spaced ratios from 1 to 0.001
-    times the largest absolute feature correlation with the negative loss
-    derivative at the intercept-only fit (at zero without an intercept).
-    Each training fold calibrates its own grid over all targets and eligible words.
-    ``max_words`` bounds the number of distinct words across targets
-    in the returned full-training fit.
-    A fixed pair exceeding this cap raises ValueError. None leaves support unrestricted.
-
-    Supply ``validation_data=(paths, y)`` or use deterministic shuffled ``cv``-fold
-    cross-validation on the training data. For squared loss, ``scoring="auto"``
-    uses accuracy for binary or one-hot targets and MSE otherwise. For logistic,
-    Poisson and Huber fits it uses ``"log_loss"``, ``"poisson_deviance"`` and
-    ``"huber"`` respectively. Choose ``"mse"`` (on the response scale) or
-    ``"accuracy"`` for a different criterion. Ties prefer smaller degree then larger penalty.
-    Automatic fits return the chosen ``degree``, ``alpha`` and the scores in ``selection``.
-    The default ``selection_method="grid"`` compares the full grid.
-    ``"adaptive"`` tunes the penalty on a coarse grid at degree two (or the
-    specified degree), refines it locally, compares degrees at that penalty,
-    then checks adjacent penalties at the leading degree. With CV the first
-    fold screens the grid. The finalists are scored on every fold and refitted
-    in validation order until one qualifies. This can miss the exhaustive winner.
-    Both modes certify the returned full-training fit and enforce the same word cap.
+    ``max_words`` bounds the number of distinct words across targets in the
+    returned fit. Exceeding this cap raises ValueError. Use :func:`sig_lasso_cv`
+    to choose the degree or penalty by cross-validation.
 
     The native solver uses cyclic coordinate descent with safeguarded
     acceleration on each working set.
@@ -160,20 +138,15 @@ def sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept
     gap and is None for other losses. Prediction returns the linear predictor.
     The result is independent of any autograd graph.
     """
-    if not isinstance(tree_order, str) or tree_order not in _TREE_ORDERS:
-        raise ValueError("tree_order must be one of " + ", ".join(_TREE_ORDERS))
-    if not isinstance(terminal_bound, str) or terminal_bound not in _TERMINAL_BOUNDS:
-        raise ValueError("terminal_bound must be one of " + ", ".join(_TERMINAL_BOUNDS))
-    return _fit_or_select(path, y, degree, alpha, 'sig', max_words, max_degree, alpha_grid, validation_data, cv, scoring,
-                          selection_method=selection_method, tree_order=tree_order, terminal_bound=terminal_bound,
-                          loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter, initial_words=initial_words, memory_limit=memory_limit,
-                          time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    _check_search_options(tree_order, terminal_bound)
+    return _fixed_fit(path, y, degree, alpha, 'sig', max_words, tree_order=tree_order, terminal_bound=terminal_bound,
+                      loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter, initial_words=initial_words,
+                      memory_limit=memory_limit, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
 
-def log_sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_intercept=True,
+def log_sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
                   tol=None, max_iter=1000, initial_words=(), memory_limit=None, time_aug=False,
-                  lead_lag=False, end_time=1.0, n_jobs=1, max_words=None, max_degree=None,
-                  alpha_grid=None, validation_data=None, cv=5, scoring="auto", selection_method="grid"):
+                  lead_lag=False, end_time=1.0, n_jobs=1, max_words=None):
     """Fit a sparse linear predictor on tensor log-signature coordinates on CPU.
 
     Features are coefficients of the tensor logarithm indexed by Lyndon words.
@@ -184,33 +157,89 @@ def log_sig_lasso(path, y, degree=None, alpha=None, *, loss="squared", fit_inter
     The arguments, losses and returned model fields follow :func:`sig_lasso`.
     Use :func:`sig_lasso_predict` to evaluate the selected coordinates on new paths.
     """
-    return _fit_or_select(path, y, degree, alpha, 'log', max_words, max_degree, alpha_grid, validation_data, cv, scoring,
-                          selection_method=selection_method, loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter,
-                          initial_words=initial_words, memory_limit=memory_limit, time_aug=time_aug,
-                          lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    return _fixed_fit(path, y, degree, alpha, 'log', max_words, loss=loss, fit_intercept=fit_intercept,
+                      tol=tol, max_iter=max_iter, initial_words=initial_words, memory_limit=memory_limit,
+                      time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
 
-def _fit_or_select(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid, validation_data, cv, scoring,
-                   selection_method, **options):
-    loss = options['loss']
+def sig_lasso_cv(path, y, degrees, *, feature_type="sig", alpha=None, alpha_grid=None, cv=5, scoring="auto",
+                 selection_rule="min", max_words=None, loss="squared", fit_intercept=True, tol=None, max_iter=1000,
+                 initial_words=(), memory_limit=None, time_aug=False, lead_lag=False, end_time=1.0, n_jobs=1,
+                 tree_order="prefix", terminal_bound="norm"):
+    """Select the signature Lasso degree and penalty by full K-fold cross-validation.
+
+    Supply one degree or a sequence of degrees. Use ``feature_type="sig"`` for
+    signature words or ``"log"`` for Lyndon log-signature words. All degree and
+    penalty candidates are evaluated on every held-out fold. Fits follow a
+    decreasing, warm-started penalty path and use branch-and-bound feature search.
+
+    Supply a fixed scalar or per-target ``alpha`` to tune only the degree, or a
+    one-dimensional ``alpha_grid`` of absolute scalar penalties. With both
+    omitted, the grid contains 13 log-spaced ratios from 1 to 0.001. Multiply
+    each ratio by the largest absolute intercept-only residual correlation
+    across words and targets, separately for each degree and training fold.
+    A zero maximum uses unit scale. The full-data refit calibrates its own scale.
+
+    ``cv`` is the number of deterministic shuffled folds (default five, capped
+    at the sample count) or an array of nonnegative integer fold IDs, one per
+    flattened path. Automatic folds stratify classification targets and, where
+    needed for a finite intercept, the patterns of positive counts or labels.
+    Every training fold must admit the requested loss and intercept.
+
+    ``scoring="auto"`` uses MSE, log loss, Poisson deviance or Huber loss according
+    to ``loss``. Use ``"mse"`` to score on the response scale, or ``"accuracy"``
+    for binary or one-hot targets. Scores weight folds by held-out sample count.
+    ``selection_rule="min"`` picks the best mean score, breaking ties by smaller
+    degree and then stronger penalty. ``"one_se"`` picks the smallest degree and
+    then strongest penalty within one standard error of the best eligible score.
+    ``max_words`` limits the union support of the final full-data model.
+
+    Returns the fitted model with a ``selection`` entry containing the candidate
+    grid, fold IDs, fold penalties and scores, mean scores, standard errors and
+    fit statuses. The top-level ``degree`` and ``alpha`` are those of the final fit.
+    Other fitting options follow :func:`sig_lasso`. Tree and terminal-bound
+    options apply to ordinary signatures.
+    """
+    if not isinstance(feature_type, str) or feature_type not in _FEATURE_TYPES:
+        raise ValueError("feature_type must be 'sig' or 'log'")
+    _check_fit_options(loss, max_words)
+    _check_search_options(tree_order, terminal_bound)
+    if feature_type == 'log' and (tree_order, terminal_bound) != ('prefix', 'norm'):
+        raise ValueError('tree_order and terminal_bound apply only to ordinary signatures')
+    if not isinstance(selection_rule, str) or selection_rule not in ('min', 'one_se'):
+        raise ValueError("selection_rule must be 'min' or 'one_se'")
+    if alpha is not None and alpha_grid is not None:
+        raise ValueError('Supply only one of alpha and alpha_grid')
+    if CPSIG_WORKING_SET_GRID is None or not (CPSIG_WORKING_SET_GRID_LOSS_MASK & (1 << _LOSSES[loss])):
+        raise RuntimeError(f'Cross-validation for {loss} loss requires a newer CPU library. Please rebuild pysiglib.')
+    from ._lasso_selection import cross_validate_lasso
+    options = dict(loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter,
+                   initial_words=initial_words, memory_limit=memory_limit, time_aug=time_aug,
+                   lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+                   tree_order=tree_order, terminal_bound=terminal_bound)
+    return cross_validate_lasso(path, y, degrees, feature_type, alpha, alpha_grid, cv, scoring, selection_rule,
+                                max_words, options)
+
+
+def _check_search_options(tree_order, terminal_bound):
+    if not isinstance(tree_order, str) or tree_order not in _TREE_ORDERS:
+        raise ValueError("tree_order must be one of " + ", ".join(_TREE_ORDERS))
+    if not isinstance(terminal_bound, str) or terminal_bound not in _TERMINAL_BOUNDS:
+        raise ValueError("terminal_bound must be one of " + ", ".join(_TERMINAL_BOUNDS))
+
+
+def _check_fit_options(loss, max_words):
     if not isinstance(loss, str) or loss not in _LOSSES:
         raise ValueError("loss must be 'squared', 'logistic', 'poisson' or 'huber'")
-    if max_words is not None and (isinstance(max_words, bool) or not isinstance(max_words, (int, np.integer)) or max_words < 0):
+    if max_words is not None and (isinstance(max_words, (bool, np.bool_)) or
+                                  not isinstance(max_words, (int, np.integer)) or max_words < 0):
         raise ValueError('max_words must be a nonnegative integer or None')
-    if max_degree is not None and degree is not None:
-        raise ValueError('max_degree is only used when degree is None')
-    if alpha_grid is not None and alpha is not None:
-        raise ValueError('alpha_grid is only used when alpha is None')
-    if not isinstance(selection_method, str) or selection_method not in ('grid', 'adaptive'):
-        raise ValueError("selection_method must be 'grid' or 'adaptive'")
+
+
+def _fixed_fit(path, y, degree, alpha, feature_type, max_words, **options):
+    _check_fit_options(options['loss'], max_words)
     if degree is None or alpha is None:
-        if not (CPSIG_WORKING_SET_GRID_LOSS_MASK & (1 << _LOSSES[loss])):
-            raise RuntimeError(f'Penalty grids for {loss} loss require a newer CPU library. Please rebuild pysiglib.')
-        from ._lasso_selection import select_lasso
-        return select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid,
-                            validation_data, cv, scoring, options, selection_method)
-    if validation_data is not None or scoring != 'auto' or cv != 5 or selection_method != 'grid':
-        raise ValueError('Validation options require automatic selection of degree or alpha')
+        raise ValueError('A fixed fit requires degree and alpha. Use sig_lasso_cv to select them.')
     model = _fit_lasso(path, y, degree, alpha, feature_type, **options)
     if max_words is not None and len(model['words']) > max_words:
         raise ValueError(f"The fixed degree and alpha select {len(model['words'])} words, exceeding max_words={max_words}")
@@ -297,12 +326,13 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
                 result_shape = LassoShape.from_buffer_copy(shape.contents)
                 out_letters = np.empty(result_shape.letters, dtype=np.uint64)
                 out_offsets = np.empty(result_shape.words + 1, dtype=np.uint64)
+                coef_shape = (result_shape.words,) if single else (result_shape.words, targets)
                 if isinstance(path, np.ndarray):
-                    coefficients = np.empty((result_shape.words, targets), dtype=path.dtype)
+                    coefficients = np.empty(coef_shape, dtype=path.dtype)
                     signatures = np.empty((*inputs.batch_shape, result_shape.words), dtype=path.dtype)
                     values = [np.empty(targets, dtype=path.dtype) for _ in range(4)]
                 else:
-                    coefficients = torch.empty((result_shape.words, targets), dtype=path.dtype, device=path.device)
+                    coefficients = torch.empty(coef_shape, dtype=path.dtype, device=path.device)
                     signatures = torch.empty((*inputs.batch_shape, result_shape.words), dtype=path.dtype, device=path.device)
                     values = [torch.empty(targets, dtype=path.dtype, device=path.device) for _ in range(4)]
                 converged = np.empty(targets, dtype=np.uint64)
@@ -338,7 +368,7 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
                 passed = torch.as_tensor(passed, device=path.device)
                 updates = torch.as_tensor(iterations.astype(np.int64), device=path.device)
             penalty = float(penalties[0]) if np.all(penalties == penalties[0]) else penalties.copy()
-            return dict(words=selected, coef=coefficients[:, 0] if single else coefficients, signatures=signatures,
+            return dict(words=selected, coef=coefficients, signatures=signatures,
                         intercept=values[0][0] if single else values[0], objective=values[1][0] if single else values[1],
                         dual_gap=(values[2][0] if single else values[2]) if loss == 'squared' else None,
                         loss=loss, kkt_violation=values[3][0] if single else values[3], converged=passed[0] if single else passed,
