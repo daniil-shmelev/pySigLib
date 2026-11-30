@@ -582,12 +582,12 @@ Array null_residual(Backend& b, size_t target) {
     return residual;
 }
 
-Result fit(Backend& b, bool log_features, const std::vector<double>& alphas, const std::vector<Word>& initial,
+Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word>& initial,
            FeatureSearch* prepared, const Result* previous) {
     const auto& o = b.options;
     if (o.loss > 3 || !o.samples || !o.length || !o.dimension || !o.degree)
         throw std::invalid_argument("Invalid working-set options");
-    const size_t degree = (log_features && !o.lyndon_products && o.dimension == 1) ? 1 : o.degree;
+    const size_t degree = o.degree;
     std::unique_ptr<FeatureSearch> owned_search;
     if (!prepared) {
         b.prepare();
@@ -650,7 +650,7 @@ Result fit(Backend& b, bool log_features, const std::vector<double>& alphas, con
         size_t pool_capacity = std::min<size_t>(256, b.budget->available() / candidate_bytes / 4);
         if (degree == 1) pool_capacity = std::min<size_t>(pool_capacity, std::max<size_t>(admission_limit, o.dimension));
         if (share && o.dimension < 24) pool_capacity = std::min<size_t>(pool_capacity, degree == 2 ? 96 : 160);
-        if (share && log_features && o.dimension < 96 && degree >= 3) pool_capacity = std::min<size_t>(pool_capacity, 128);
+        if (share && o.lyndon_products && o.dimension < 96 && degree >= 3) pool_capacity = std::min<size_t>(pool_capacity, 128);
         if (pool_capacity < admission_limit) pool_capacity = 0;
         std::vector<Candidate> pool;
         auto pool_metadata = pool_capacity ? b.account(multiply(pool_capacity, 256 + 32 * degree)) : std::shared_ptr<void>{};
@@ -736,7 +736,7 @@ Result fit(Backend& b, bool log_features, const std::vector<double>& alphas, con
                     inactive = search->query(s.residual, s.alpha + tau * .9, active, 0).omitted;
                 raw_inactive = inactive;
                 if (o.intercept && s.intercept_error > 0)
-                    raw_inactive += (log_features ? search->feature_cap() : 1.) * s.intercept_error;
+                    raw_inactive += (o.lyndon_products ? search->feature_cap() : 1.) * s.intercept_error;
                 if (o.intercept && s.intercept_error > 0 && raw_inactive > s.alpha + tau) {
                     auto raw = b.alloc(o.samples);
                     for (size_t i = 0; i < o.samples; ++i)

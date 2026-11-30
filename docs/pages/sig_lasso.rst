@@ -13,10 +13,11 @@ Feature dictionaries
 --------------------
 
 ``sig_lasso`` uses signature coordinates indexed by words. ``log_sig_lasso``
-uses coefficients of the tensor logarithm indexed by Lyndon words, as in
-``log_sig(method=1)``. Both fitting functions accept NumPy arrays and CPU Torch
-tensors. For a word of degree ``k``, the column scale is ``k!/V**k``, where
-``V`` is the sum of the infinity norms of the transformed path increments.
+uses monomials in the tensor-log coordinates returned by ``log_sig(method=1)``.
+Both fitting functions accept NumPy arrays and CPU Torch tensors. For a
+signature coordinate or a Lyndon factor of degree ``k``, the scale is
+``k!/V**k``, where ``V`` is the sum of the infinity norms of the transformed
+path increments.
 
 Working-set fit
 ---------------
@@ -44,10 +45,10 @@ updates. For the GLM approach see
 
 The signature search shares prefix polynomials and suffix bounds. For the final
 one or two letters it tests norm bounds before computing signed correlations.
-The tensor-log search applies the same principle to admissible Lyndon words,
-using their prefix period to restrict the possible final letters. Both searches
-retain a bounded shortlist. At each update the solver admits up to 16 inactive
-words with the strongest available violations. A larger pool lets it rescore
+For the single-factor terms of the product dictionary, the search uses each
+Lyndon prefix's period to restrict the possible final letters. Both dictionaries
+use a bounded shortlist. At each update the solver admits up to 16 inactive
+features with the strongest available violations. A larger pool lets it rescore
 unused candidates after the restricted fit before searching the tree again.
 Prediction evaluates selected words in sample tiles and reuses their common
 prefixes.
@@ -55,7 +56,7 @@ prefixes.
 Products of Lyndon coordinates
 -----------------------------
 
-Use ``log_sig_lasso(..., products=True)`` to fit a polynomial in the log
+Use ``log_sig_lasso`` to fit a polynomial in the log
 signature. For a Lyndon word :math:`u`, put
 :math:`z_u=|u|!\, (\log S)^u/V^{|u|}`, with :math:`z_u=0` when :math:`V=0`.
 The dictionary contains every monomial
@@ -292,8 +293,8 @@ Selecting the degree and penalty by cross-validation
 ----------------------------------------------------
 
 Use ``sig_lasso_cv`` with one degree or a sequence of degrees. Choose
-``feature_type="log"`` for Lyndon log-signature coordinates or
-``feature_type="log_products"`` for their monomials. Pass a fixed
+``feature_type="sig"`` for signature words or ``feature_type="log_products"``
+for monomials in Lyndon log-signature coordinates. Pass a fixed
 ``alpha`` to compare only degrees or pass ``alpha_grid`` to evaluate absolute
 scalar penalties. The default grid has 13 log-spaced ratios between 1 and
 0.001. Each ratio multiplies the largest absolute correlation with the

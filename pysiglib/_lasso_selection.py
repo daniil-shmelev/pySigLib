@@ -217,8 +217,6 @@ def cross_validate_lasso(path, y, degrees, feature_type, alpha, alpha_grid, cv, 
     options = dict(options, time_aug=False, lead_lag=False, initial_words=tuple(tuple(w) for w in options['initial_words']))
     if any(not _valid_word(word, degrees[-1], x.shape[-1]) for word in options['initial_words']):
         raise ValueError('initial_words contains an invalid transformed-channel word')
-    if feature_type == 'log' and any(any(w >= w[j:] for j in range(1, len(w))) for w in options['initial_words']):
-        raise ValueError('initial_words must contain only Lyndon words for log signatures')
 
     shape = (len(degrees), len(grid))
     folds = len(fold_values)

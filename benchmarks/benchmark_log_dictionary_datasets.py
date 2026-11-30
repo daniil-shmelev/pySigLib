@@ -36,7 +36,7 @@ from pysiglib.load_siglib import CPSIG
 
 
 DATASETS = ('NATOPS', 'EigenWorms', 'JapaneseVowels', 'pendigits')
-MODES = {'sig': 'Signature', 'log': 'Linear log signature', 'log_products': 'Log-signature products'}
+MODES = {'sig': 'Signature', 'log_products': 'Log-signature products'}
 DEGREES = (1, 2, 3, 4)
 SEED = 1031
 
@@ -153,29 +153,20 @@ def writer_comparison(output, original):
     assert len(set(zip(writers, samples))) == len(samples)
     base = (np.asarray(truth['models']['sig']['prediction']) == labels).astype(int)
     signs = np.asarray(list(product((-1, 1), repeat=len(unique))), dtype=np.int8)
-    pairs = []
-    for mode in ('log', 'log_products'):
-        correct = (np.asarray(truth['models'][mode]['prediction']) == labels).astype(int)
-        gain = np.bincount(groups, weights=correct - base).astype(int)
-        p = float(np.mean(signs @ gain >= gain.sum()))
-        pairs.append(dict(dictionary=MODES[mode], net_correct_gain=gain.tolist(), p=p))
-    first, second = sorted(pairs, key=lambda row: row['p'])
-    first['holm_p'] = min(1., 2 * first['p'])
-    second['holm_p'] = max(first['holm_p'], second['p'])
+    correct = (np.asarray(truth['models']['log_products']['prediction']) == labels).astype(int)
+    gain = np.bincount(groups, weights=correct - base).astype(int)
+    p = float(np.mean(signs @ gain >= gain.sum()))
+    result = dict(dictionary=MODES['log_products'], net_correct_gain=gain.tolist(), p=p)
     write_json(output / 'pendigits' / 'writer_comparison.json',
-               dict(writers=unique.tolist(), recordings=sizes.tolist(), test_results=pairs))
-    lines = ['', '## PenDigits writer-level comparison', '',
-             'The second field of each original UNIPEN comment yields 14 writer groups of 249 or 250 '
-             'recordings. The digit labels in the comments, segment labels and test CSV agree in order. '
-             'The paired randomisation test enumerates all swaps of the two models within whole writers '
-             'and compares the sum of correct-count differences. Holm adjustment covers the two variants.',
-             '', '| Dictionary | Writers improved/tied/worsened | Raw p | Adjusted p |',
-             '|---|---:|---:|---:|']
-    for row in pairs:
-        gain = np.asarray(row['net_correct_gain'])
-        tally = f'{(gain > 0).sum()}/{(gain == 0).sum()}/{(gain < 0).sum()}'
-        lines.append(f"| {row['dictionary']} | {tally} | {row['p']:.5g} | {row['holm_p']:.5g} |")
-    return lines
+               dict(writers=unique.tolist(), recordings=sizes.tolist(), test_results=[result]))
+    tally = f'{(gain > 0).sum()}/{(gain == 0).sum()}/{(gain < 0).sum()}'
+    return ['', '## PenDigits writer-level comparison', '',
+            'The second field of each original UNIPEN comment yields 14 writer groups of 249 or 250 '
+            'recordings. The digit labels in the comments, segment labels and test CSV agree in order. '
+            'The paired randomisation test enumerates all swaps of the two models within whole writers '
+            'and compares the sum of correct-count differences.', '',
+            '| Dictionary | Writers improved/tied/worsened | p |',
+            '|---|---:|---:|', f"| {MODES['log_products']} | {tally} | {p:.5g} |"]
 
 
 def report(output, names, original):

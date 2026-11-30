@@ -268,22 +268,17 @@ class LogSearch final : public FeatureSearch {
         return child;
     }
     double offer(const StatePtr& u, const Array& residual, double alpha, size_t capacity,
-        const ActiveWords& active, SearchResult& result, bool copy_values = false) {
+        const ActiveWords& active, SearchResult& result) {
         if (active.count(u->word)) return 0;
-        Array values = u->values;
-        if (b_.options.lyndon_products) {
-            if (!scaled_atom_.owner) scaled_atom_ = b_.alloc(n_);
-            const double factor = b_.weights[u->word.size()];
-            for (size_t i = 0; i < n_; ++i) scaled_atom_.data[i] = factor * values.data[i];
-            values = scaled_atom_;
-            copy_values = true;
-        }
-        if (b_.visit_column) return b_.visit_column(u->word, values.data)
+        if (!scaled_atom_.owner) scaled_atom_ = b_.alloc(n_);
+        const double factor = b_.weights[u->word.size()];
+        for (size_t i = 0; i < n_; ++i) scaled_atom_.data[i] = factor * u->values.data[i];
+        if (b_.visit_column) return b_.visit_column(u->word, scaled_atom_.data)
             ? std::nextafter(alpha, std::numeric_limits<double>::infinity()) : 0.;
-        const double score = std::abs(b_.dot(values.data, residual.data, n_)) * b_.column_scale(u->word.size()) / n_;
+        const double score = std::abs(b_.dot(scaled_atom_.data, residual.data, n_)) / n_;
         result.omitted = std::max(result.omitted, guard(score));
         if (!capacity || score <= alpha) return score;
-        shortlist(result.candidates, capacity, u->word, score, [&] { return copy_values ? b_.clone(values) : values; });
+        shortlist(result.candidates, capacity, u->word, score, [&] { return b_.clone(scaled_atom_); });
         return score;
     }
     struct TerminalWorker {
@@ -611,7 +606,7 @@ class LogSearch final : public FeatureSearch {
                     probe->word = word;
                     ++b_.stats.terminal_correlations;
                     const size_t previous = result.candidates.size();
-                    maximum = std::max(maximum, offer(probe, residual, alpha, capacity, active, result, true));
+                    maximum = std::max(maximum, offer(probe, residual, alpha, capacity, active, result));
                     if (result.candidates.size() > previous) ++b_.stats.constructed;
                     continue;
                 }
@@ -678,7 +673,7 @@ class LogSearch final : public FeatureSearch {
                 probe->word = word;
                 ++b_.stats.terminal_correlations;
                 const size_t previous = result.candidates.size();
-                maximum = std::max(maximum, offer(probe, residual, alpha, capacity, active, result, true));
+                maximum = std::max(maximum, offer(probe, residual, alpha, capacity, active, result));
                 if (result.candidates.size() > previous) ++b_.stats.constructed;
             }
         }
@@ -789,7 +784,7 @@ public:
     }
 };
 }
-std::unique_ptr<FeatureSearch> make_log_search(Backend& b, size_t degree) {
-    return std::make_unique<LogSearch>(b, degree ? degree : b.options.degree);
+std::unique_ptr<FeatureSearch> make_lyndon_atom_search(Backend& b, size_t degree) {
+    return std::make_unique<LogSearch>(b, degree);
 }
 }

@@ -61,7 +61,7 @@ def test_each_product_can_enter(degree, dimension):
     for j in range(0, len(words), 8):
         selected = words[j:j + 8]
         y = np.ascontiguousarray(len(x) * dual[:, j:j + 8] + centered[:, j:j + 8])
-        model = ps.log_sig_lasso(x, y, degree, 1., products=True, tol=1e-8, n_jobs=2)
+        model = ps.log_sig_lasso(x, y, degree, 1., tol=1e-8, n_jobs=2)
         assert np.all(model['converged']) and model['words'] == selected
         assert model['factors'] == [factors[w] for w in selected]
         assert model['stats']['dictionary_size'] == len(words) and model['stats']['full_transform_calls'] == 0
@@ -83,7 +83,7 @@ def test_product_dense_kkt(loss, dtype, intercept):
         y = rng.poisson(1.5, len(y)).astype(dtype)
     x = x[:, ::-1].copy()
     alpha = .009
-    model = ps.log_sig_lasso(x[:80], y[:80], 4, alpha, products=True, loss=loss, fit_intercept=intercept,
+    model = ps.log_sig_lasso(x[:80], y[:80], 4, alpha, loss=loss, fit_intercept=intercept,
                              initial_words=[(2, 0, 1), (1, 0, 1)], memory_limit=8 << 20, n_jobs=2)
     words, design, _ = product_design(x, 4)
     cols = [words.index(w) for w in model['words']]
@@ -109,20 +109,20 @@ def test_pure_interaction_and_one_channel_powers():
     endpoints = np.column_stack((np.ones_like(a), a))
     x = np.stack((np.zeros_like(endpoints), endpoints), axis=1)
     y = a**2
-    assert not ps.log_sig_lasso(x, y, 4, .01)['words']
-    model = ps.log_sig_lasso(x, y, 2, .01, products=True)
+    assert not ps.log_sig_lasso(x, y, 1, .01)['words']
+    model = ps.log_sig_lasso(x, y, 2, .01)
     assert model['words'] == [(1, 1)]
     np.testing.assert_allclose(model['signatures'][:, 0], y)
     # Normalised endpoints in one channel can have arbitrary magnitude on paths that backtrack.
     one = np.zeros((len(a), 3, 1))
     one[:, 1, 0], one[:, 2, 0] = (1 + a) / 2, a
-    fit = ps.log_sig_lasso(torch.tensor(one), torch.tensor(a**4), 4, .001, products=True)
+    fit = ps.log_sig_lasso(torch.tensor(one), torch.tensor(a**4), 4, .001)
     assert fit['converged'] and any(len(w) > 1 for w in fit['words'])
     np.testing.assert_allclose(fit['signatures'], np.column_stack([a**len(w) for w in fit['words']]), atol=1e-14)
     cv = ps.sig_lasso_cv(one, a**4, [2, 4], alpha_grid=[.01, .001], cv=3, feature_type='log_products')
     assert cv['converged'] and cv['feature_type'] == 'log_products'
     with pytest.raises(MemoryError):
-        ps.log_sig_lasso(x, y, 3, .01, products=True, memory_limit=512)
+        ps.log_sig_lasso(x, y, 3, .01, memory_limit=512)
 
 
 def test_grouped_parallel_product_search():
@@ -133,8 +133,8 @@ def test_grouped_parallel_product_search():
     cols = [words.index(w) for w in [(2, 2), (15, 0, 1), (1, 8, 10), (13, 5, 5)]]
     y = np.ascontiguousarray(design[:, cols] + rng.normal(0., .012, (len(x), len(cols))))
     alpha = .1 * (abs(design.T @ (y - y.mean(axis=0))).max(axis=0) / len(x))
-    serial = ps.log_sig_lasso(x, y, 3, alpha, products=True, n_jobs=1)
-    parallel = ps.log_sig_lasso(x, y, 3, alpha, products=True, n_jobs=4)
+    serial = ps.log_sig_lasso(x, y, 3, alpha, n_jobs=1)
+    parallel = ps.log_sig_lasso(x, y, 3, alpha, n_jobs=4)
     for model in [serial, parallel]:
         assert np.all(model['converged'])
         idx = [words.index(w) for w in model['words']]
@@ -144,6 +144,33 @@ def test_grouped_parallel_product_search():
         np.testing.assert_allclose(model['signatures'], design[:, idx], atol=1e-13)
     assert parallel['words'] == serial['words']
     np.testing.assert_allclose(parallel['coef'], serial['coef'], atol=1e-7)
+
+
+@pytest.mark.parametrize('dtype,jobs,limit,tol', [(np.float64, 2, None, 1e-8), (np.float32, 1, 4 << 20, 1e-6)])
+def test_degree_five_search_on_anisotropic_paths(dtype, jobs, limit, tol):
+    rng = np.random.default_rng(7201)
+    degree, dimension = 5, 4
+    paths = np.cumsum(rng.normal(size=(64, 8, dimension)), axis=1).astype(dtype)
+    paths[:, :, 0] *= .001
+    paths[:, :, 3] = 0
+    paths[::4, -1] = paths[::4, 0]
+    paths[0] = 0
+    words, design, _ = product_design(paths, degree)
+    y = design[:, [words.index((1, 1, 1, 2)), words.index((2,))]].astype(dtype, order='C')
+    alpha = .05 * np.abs(design.T @ (y - y.mean(axis=0)) / len(y)).max(axis=0)
+    model = ps.log_sig_lasso(paths, y, degree, alpha, n_jobs=jobs, tol=tol, memory_limit=limit)
+    assert model['converged'].all()
+    assert model['stats']['pruned'] > 0 and model['stats']['full_transform_calls'] == 0
+    selected = [words.index(w) for w in model['words']]
+    np.testing.assert_allclose(model['signatures'], design[:, selected], atol=tol)
+    prediction = design[:, selected] @ model['coef'] + model['intercept']
+    np.testing.assert_allclose(ps.sig_lasso_predict(paths, model), prediction, atol=tol)
+    residual = y - prediction
+    correlations = design.T @ residual / len(y)
+    active = model['coef'] != 0
+    assert np.max(np.abs(correlations) - alpha) <= 2 * tol
+    np.testing.assert_allclose(residual.mean(axis=0), 0., atol=2 * tol)
+    np.testing.assert_allclose(correlations[selected][active], (alpha * np.sign(model['coef']))[active], atol=2 * tol)
 
 
 def test_high_degree_product_prediction():

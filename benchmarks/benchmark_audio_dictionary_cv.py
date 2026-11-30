@@ -13,7 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
-"""Five-fold comparison of three signature dictionaries on the paper's audio splits."""
+"""Five-fold comparison of signature dictionaries on the paper's audio splits."""
 
 import argparse
 import hashlib
@@ -30,7 +30,7 @@ from pysiglib._lasso_selection import _penalty_grid, _walk_grid
 from benchmark_signature_tree_order import FOLDERS
 
 
-MODES = ('sig', 'log', 'log_products')
+MODES = ('sig', 'log_products')
 DEGREES = (1, 2, 3, 4)
 SEED = 1031
 
@@ -78,11 +78,15 @@ def report(output, names):
     attempted = passed = 0
     for name in names:
         folder = output / name
-        for file in list(folder.glob('*-fold-*.json')) + list(folder.glob('*-refine-*.json')):
-            rows = json.loads(file.read_text())
-            attempted += len(rows)
-            passed += sum(r['correct'] is not None for r in rows)
-        for mode, r in json.loads((folder / 'test.json').read_text()).items():
+        for mode in MODES:
+            for stage in ('fold', 'refine'):
+                for file in folder.glob(f'{mode}-{stage}-*.json'):
+                    rows = json.loads(file.read_text())
+                    attempted += len(rows)
+                    passed += sum(r['correct'] is not None for r in rows)
+        results = json.loads((folder / 'test.json').read_text())
+        for mode in MODES:
+            r = results[mode]
             lines.append(f"| {name} | {mode} | {r['degree']} | {r['lambda']:.9g} | "
                          f"{r['correct']}/{r['n']} | {100*r['correct']/r['n']:.2f} | "
                          f"{r['test_correct']}/{r['test_n']} | {100*r['test_correct']/r['test_n']:.2f} | {r['words']} |")
@@ -90,7 +94,9 @@ def report(output, names):
               '| Dataset | Dictionary | Degree 1 (%) | Degree 2 (%) | Degree 3 (%) | Degree 4 (%) |',
               '|---|---|---:|---:|---:|---:|']
     for name in names:
-        for mode, rows in json.loads((output / name / 'curves.json').read_text()).items():
+        curves = json.loads((output / name / 'curves.json').read_text())
+        for mode in MODES:
+            rows = curves[mode]
             percentages = [max(100 * r['correct'] / r['n'] for r in rows if r['degree'] == m) for m in DEGREES]
             lines.append(f'| {name} | {mode} | ' + ' | '.join(f'{score:.2f}' for score in percentages) + ' |')
     lines += ['', f'{passed} of {attempted} fold scores passed the native convergence checks. '
@@ -140,10 +146,11 @@ def experiment(args, name, stage):
         pca = PCA(svd_solver='full').fit(raw.reshape(-1, raw.shape[-1]))
         xt, xv = paths(raw, pca), paths(test_raw, pca)
         results = {}
-        for mode, row in chosen.items():
+        for mode in MODES:
+            row = chosen[mode]
             kwargs = dict(degree=row['degree'], alpha=row['lambda'], **options)
-            model = (ps.sig_lasso(xt, y, **kwargs) if mode == 'sig' else
-                     ps.log_sig_lasso(xt, y, products=mode == 'log_products', **kwargs))
+            fit = ps.sig_lasso if mode == 'sig' else ps.log_sig_lasso
+            model = fit(xt, y, **kwargs)
             assert np.all(model['converged']) and model['stats']['numerical_failures'] == 0
             assert model['stats']['full_transform_calls'] == 0
             prediction = ps.sig_lasso_predict(xv, model, n_jobs=args.jobs).argmax(axis=1)
