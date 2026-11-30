@@ -114,7 +114,7 @@ struct Restricted {
     void add(const Word& word, const Array& raw) {
         auto values = b.alloc(y.size);
         b.copy(raw.data, values.data, y.size);
-        b.scale(b.weights[word.size()], values.data, y.size);
+        b.scale(b.column_scale(word.size()), values.data, y.size);
         const double mean = b.center(values.data, y.size, has_intercept());
         const double norm2 = finite(b.dot(values.data, values.data, y.size));
         if (norm2 > 0) add_column({word, values, mean, norm2, b.account(192 + 16 * word.size()), shared_gram ? shared_gram->next_id++ : 0});
@@ -587,7 +587,7 @@ Result fit(Backend& b, bool log_features, const std::vector<double>& alphas, con
     const auto& o = b.options;
     if (o.loss > 3 || !o.samples || !o.length || !o.dimension || !o.degree)
         throw std::invalid_argument("Invalid working-set options");
-    const size_t degree = (log_features && o.dimension == 1) ? 1 : o.degree;
+    const size_t degree = (log_features && !o.lyndon_products && o.dimension == 1) ? 1 : o.degree;
     std::unique_ptr<FeatureSearch> owned_search;
     if (!prepared) {
         b.prepare();
@@ -684,8 +684,8 @@ Result fit(Backend& b, bool log_features, const std::vector<double>& alphas, con
                         const auto& packed = *c.proposal;
                         double correlation = 0.;
                         for (size_t i = 0; i < o.samples; ++i) correlation += packed.samples[i] * s.residual.data[i];
-                        c.score = std::max(0., std::abs(correlation / o.samples * packed.unit + mean * packed.offset) - mass * packed.error) * b.weights[c.word.size()];
-                    } else c.score = finite(std::abs(scores[exact++]) * b.weights[c.word.size()]);
+                        c.score = std::max(0., std::abs(correlation / o.samples * packed.unit + mean * packed.offset) - mass * packed.error) * b.column_scale(c.word.size());
+                    } else c.score = finite(std::abs(scores[exact++]) * b.column_scale(c.word.size()));
                     if (!active.count(c.word) && c.score > s.alpha + tau * .9) found.candidates.push_back(c);
                 }
                 std::sort(found.candidates.begin(), found.candidates.end(), better);

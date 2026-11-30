@@ -22,6 +22,7 @@ add_library(cpsig SHARED
     cp_sig_coef.cpp
     cp_sig_lasso.cpp
     cp_lasso_features.cpp
+    cp_lyndon_products.cpp
     cp_sig_kernel.cpp
     cp_signature.cpp
     cp_utils.cpp

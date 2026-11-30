@@ -172,6 +172,7 @@ class LogSearch final : public FeatureSearch {
         return std::isfinite(value) ? value * (1 + 64 * std::numeric_limits<double>::epsilon()) + 1e-15 : std::numeric_limits<double>::infinity();
     }
     double feature_cap_ = std::numeric_limits<double>::infinity();
+    Array scaled_atom_;
     bool zero_path_ = false;
 
     template<typename Function> void samples(Function action) {
@@ -269,12 +270,20 @@ class LogSearch final : public FeatureSearch {
     double offer(const StatePtr& u, const Array& residual, double alpha, size_t capacity,
         const ActiveWords& active, SearchResult& result, bool copy_values = false) {
         if (active.count(u->word)) return 0;
-        if (b_.visit_column) return b_.visit_column(u->word, u->values.data)
+        Array values = u->values;
+        if (b_.options.lyndon_products) {
+            if (!scaled_atom_.owner) scaled_atom_ = b_.alloc(n_);
+            const double factor = b_.weights[u->word.size()];
+            for (size_t i = 0; i < n_; ++i) scaled_atom_.data[i] = factor * values.data[i];
+            values = scaled_atom_;
+            copy_values = true;
+        }
+        if (b_.visit_column) return b_.visit_column(u->word, values.data)
             ? std::nextafter(alpha, std::numeric_limits<double>::infinity()) : 0.;
-        const double score = std::abs(b_.dot(u->values.data, residual.data, n_)) * b_.weights[u->word.size()] / n_;
+        const double score = std::abs(b_.dot(values.data, residual.data, n_)) * b_.column_scale(u->word.size()) / n_;
         result.omitted = std::max(result.omitted, guard(score));
         if (!capacity || score <= alpha) return score;
-        shortlist(result.candidates, capacity, u->word, score, [&] { return copy_values ? b_.clone(u->values) : u->values; });
+        shortlist(result.candidates, capacity, u->word, score, [&] { return copy_values ? b_.clone(values) : values; });
         return score;
     }
     struct TerminalWorker {
