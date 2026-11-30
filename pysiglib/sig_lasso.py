@@ -28,7 +28,7 @@ from .param_checks import check_type, check_dtype, check_n_jobs, ensure_own_cont
 from .transform_path import transform_path
 
 
-_FEATURE_TYPES = {'sig': 0, 'log': 1}
+_FEATURE_TYPES = {'sig': 0, 'log': 1, 'log_products': 5}
 _LOSSES = {'squared': 0, 'logistic': 1, 'poisson': 2, 'huber': 3}
 _TREE_ORDERS = ('prefix', 'lyndon', 'suffix', 'energy', 'profile', 'forward', 'grouped', 'outside', 'balanced', 'adaptive')
 _TERMINAL_BOUNDS = ('norm', 'projected', 'primitive')
@@ -53,12 +53,27 @@ def _valid_word(word, degree, dimension):
 
 
 def _dictionary_size(feature_type, dimension, degree):
-    if feature_type == 'sig':
+    if feature_type != 'log':
         return sum(dimension**k for k in range(1, degree + 1))
     primitive = [0] * (degree + 1)
     for k in range(1, degree + 1):
         primitive[k] = dimension**k - sum(primitive[j] for j in range(1, k) if k % j == 0)
     return sum(primitive[k] // k for k in range(1, degree + 1))
+
+
+def _lyndon_factors(word):
+    factors = []
+    i = 0
+    while i < len(word):
+        j, k = i + 1, i
+        while j < len(word) and word[k] <= word[j]:
+            k = k + 1 if word[k] == word[j] else i
+            j += 1
+        period = j - k
+        while i <= k:
+            factors.append(word[i:i + period])
+            i += period
+    return tuple(factors)
 
 
 def _pointer(array, scalar):
@@ -146,18 +161,25 @@ def sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
 
 def log_sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
                   tol=None, max_iter=1000, initial_words=(), memory_limit=None, time_aug=False,
-                  lead_lag=False, end_time=1.0, n_jobs=1, max_words=None):
+                  lead_lag=False, end_time=1.0, n_jobs=1, max_words=None, products=False):
     """Fit a sparse linear predictor on tensor log-signature coordinates on CPU.
 
     Features are coefficients of the tensor logarithm indexed by Lyndon words.
     A word of degree ``k`` is scaled by ``k! / V**k``, where ``V`` is the path's
-    variation after the requested transforms. Initial words must be Lyndon words
-    in the transformed alphabet.
+    variation after the requested transforms. By default, initial words must
+    be Lyndon words in the transformed alphabet.
+
+    With ``products=True``, include all commutative products of these normalized
+    coordinates of total word length at most ``degree``, including powers. Each
+    flat word, including each initial word, encodes its nonincreasing Lyndon
+    factorisation. The model returns these factor tuples in ``factors``, aligned
+    with ``words``.
 
     The arguments, losses and returned model fields follow :func:`sig_lasso`.
     Use :func:`sig_lasso_predict` to evaluate the selected coordinates on new paths.
     """
-    return _fixed_fit(path, y, degree, alpha, 'log', max_words, loss=loss, fit_intercept=fit_intercept,
+    check_type(products, 'products', bool)
+    return _fixed_fit(path, y, degree, alpha, 'log_products' if products else 'log', max_words, loss=loss, fit_intercept=fit_intercept,
                       tol=tol, max_iter=max_iter, initial_words=initial_words, memory_limit=memory_limit,
                       time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
@@ -169,7 +191,8 @@ def sig_lasso_cv(path, y, degrees, *, feature_type="sig", alpha=None, alpha_grid
     """Select the signature Lasso degree and penalty by full K-fold cross-validation.
 
     Supply one degree or a sequence of degrees. Use ``feature_type="sig"`` for
-    signature words or ``"log"`` for Lyndon log-signature words. All degree and
+    signature words, ``"log"`` for Lyndon log-signature words or ``"log_products"``
+    for their products through the chosen total degree. All degree and
     penalty candidates are evaluated on every held-out fold. Fits follow a
     decreasing, warm-started penalty path and use branch-and-bound feature search.
 
@@ -201,10 +224,10 @@ def sig_lasso_cv(path, y, degrees, *, feature_type="sig", alpha=None, alpha_grid
     options apply to ordinary signatures.
     """
     if not isinstance(feature_type, str) or feature_type not in _FEATURE_TYPES:
-        raise ValueError("feature_type must be 'sig' or 'log'")
+        raise ValueError("feature_type must be 'sig', 'log' or 'log_products'")
     _check_fit_options(loss, max_words)
     _check_search_options(tree_order, terminal_bound)
-    if feature_type == 'log' and (tree_order, terminal_bound) != ('prefix', 'norm'):
+    if feature_type != 'sig' and (tree_order, terminal_bound) != ('prefix', 'norm'):
         raise ValueError('tree_order and terminal_bound apply only to ordinary signatures')
     if not isinstance(selection_rule, str) or selection_rule not in ('min', 'one_se'):
         raise ValueError("selection_rule must be 'min' or 'one_se'")
@@ -368,7 +391,7 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
                 passed = torch.as_tensor(passed, device=path.device)
                 updates = torch.as_tensor(iterations.astype(np.int64), device=path.device)
             penalty = float(penalties[0]) if np.all(penalties == penalties[0]) else penalties.copy()
-            return dict(words=selected, coef=coefficients, signatures=signatures,
+            model = dict(words=selected, coef=coefficients, signatures=signatures,
                         intercept=values[0][0] if single else values[0], objective=values[1][0] if single else values[1],
                         dual_gap=(values[2][0] if single else values[2]) if loss == 'squared' else None,
                         loss=loss, kkt_violation=values[3][0] if single else values[3], converged=passed[0] if single else passed,
@@ -376,6 +399,10 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
                         feature_type=feature_type, degree=degree, dimension=path.shape[-1],
                         time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, feature_convention=feature_type,
                         normalization='factorial_variation')
+            if feature_type == 'log_products':
+                model['normalization'] = 'factorial_variation_per_factor'
+                model['factors'] = [_lyndon_factors(word) for word in selected]
+            return model
 
         native_mode = _SIGNATURE_SEARCH[tree_order, terminal_bound] if feature_type == 'sig' else _FEATURE_TYPES[feature_type]
         args = [data.data_ptr, _pointer(response, scalar), _pointer(alphas, c_double)]
@@ -419,7 +446,8 @@ def sig_lasso_predict(path, model, *, n_jobs=1, memory_limit=None):
     if memory_limit is not None and (isinstance(memory_limit, bool) or not isinstance(memory_limit, (int, np.integer)) or not 0 < memory_limit < 2**64):
         raise ValueError('memory_limit must be a positive integer or None')
     mode = model['feature_type']
-    if mode not in _FEATURE_TYPES or model.get('normalization') != 'factorial_variation':
+    normalization = 'factorial_variation_per_factor' if mode == 'log_products' else 'factorial_variation'
+    if mode not in _FEATURE_TYPES or model.get('normalization') != normalization:
         raise ValueError('Unsupported Lasso model convention')
     coef = model['coef']
     if any(isinstance(value, torch.Tensor) and value.device.type != 'cpu' for value in (path, coef)):

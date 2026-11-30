@@ -228,6 +228,7 @@ enum class TerminalBound : uint32_t { norm, projected, primitive };
 struct SearchOptions : SigLassoOptions {
     bool selected_only;
     bool accelerate_solver;
+    bool lyndon_products = false;
     SignatureOrder order = SignatureOrder::prefix;
     TerminalBound terminal = TerminalBound::norm;
     bool grouped_terminals() const {
@@ -254,6 +255,7 @@ public:
     size_t letter(size_t rank) const { return letter_order ? letter_order[rank] : rank; }
     std::shared_ptr<void> metadata;
     std::vector<double> weights;
+    double column_scale(size_t degree) const { return options.lyndon_products ? 1. : weights[degree]; }
     explicit Backend(const SearchOptions& o, std::shared_ptr<Budget> shared_budget = {}) : options(o), budget(shared_budget ? std::move(shared_budget) : std::make_shared<Budget>(o.memory_limit)) {
         if (o.degree > 170) throw std::out_of_range("sig_lasso degree exceeds the finite factorial range");
         weights.resize(o.degree + 1, 1.0);

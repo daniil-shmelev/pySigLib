@@ -18,4 +18,6 @@
 
 namespace siglasso {
 std::unique_ptr<FeatureSearch> make_log_search(Backend&, size_t degree = 0);
+std::unique_ptr<FeatureSearch> make_product_search(Backend&, size_t degree,
+    std::function<NodePtr(const Word&)> short_factor);
 }
