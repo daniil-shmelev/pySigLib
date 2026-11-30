@@ -16,14 +16,14 @@
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from math import isqrt
+from bisect import bisect_left
 
 import numpy as np
 import torch
 
 from .data_handlers import PathInputHandler
 from .param_checks import check_n_jobs, check_type
-from .sig_lasso import _dictionary_size, _fit_lasso, _response_shape, _valid_word, sig_lasso_predict
+from .sig_lasso import _fit_lasso, _response_shape, _valid_word, sig_lasso_predict
 from .transform_path import transform_path
 
 
@@ -72,7 +72,7 @@ def _penalty_grid(alpha, alpha_grid, targets):
         values = _numpy(alpha)
         if values.ndim == 0:
             values = np.full(targets, values.item())
-        if values.shape != (targets,):
+        if values.shape != (targets,) or values.dtype.kind not in 'fiu':
             raise ValueError('alpha must be scalar or have one entry per target')
         grid = np.asarray(values, dtype=np.float64).reshape(1, targets)
     if not np.all(np.isfinite(grid)) or np.any(grid <= 0):
@@ -80,24 +80,23 @@ def _penalty_grid(alpha, alpha_grid, targets):
     return grid, relative
 
 
-def _walk_grid(path, y, feature_type, degrees, grid, relative, options, wanted, seen, record):
-    # A smaller dictionary must retain the support and, for a relative grid,
-    # a word attaining the maximum used to scale the penalties.
-    for degree in reversed(degrees):
-        row = degree - degrees[0]
-        pending = np.flatnonzero(wanted[row] & ~seen[row])
+def _walk_grid(path, y, feature_type, degrees, grid, relative, options, record):
+    seen = np.zeros((len(degrees), len(grid)), dtype=bool)
+    for row in range(len(degrees) - 1, -1, -1):
+        degree = degrees[row]
+        pending = np.flatnonzero(~seen[row])
         if not len(pending):
             continue
-        seeds = [w for w in options['initial_words'] if len(w) <= degree]
+        seeds = tuple(w for w in options['initial_words'] if len(w) <= degree)
 
         def visit(index, model, scale_degree, available):
             j = int(pending[index])
             passed = bool(_numpy(model['converged']).all()) and model['stats']['numerical_failures'] == 0
-            lowest = degree
+            first = row
             if passed:
-                lowest = max(degrees[0], scale_degree, max(map(len, model['words']), default=1))
-            first = lowest - degrees[0]
-            rows = np.flatnonzero(~seen[first:row+1, j]) + first
+                lowest = max(scale_degree, max(map(len, model['words']), default=1))
+                first = bisect_left(degrees, lowest, hi=row)
+            rows = np.flatnonzero(~seen[first:row + 1, j]) + first
             record(j, model, rows, passed, available)
             seen[rows, j] = True
 
@@ -105,57 +104,13 @@ def _walk_grid(path, y, feature_type, degrees, grid, relative, options, wanted, 
                    visit=visit, relative=relative)
 
 
-def _adaptive_grid(degrees, costs, evaluate):
-    pilot = min(1, len(degrees) - 1)
-    wanted = np.zeros(costs.shape, dtype=bool)
-    stride = max(1, isqrt(costs.shape[1] - 1))
-    if costs.shape[1] == 1:
-        wanted[:] = True
-    else:
-        wanted[pilot, stride // 2::stride] = True
-    evaluate(wanted)
-    if np.isfinite(costs[pilot]).any():
-        centre = int(np.argmin(costs[pilot]))
-        wanted[pilot, max(0, centre - stride + 1):centre + stride] = True
-    else:
-        wanted[pilot] = True
-    evaluate(wanted)
-    pilot_penalties = wanted[pilot].copy()
-    if not np.isfinite(costs[pilot]).any():
-        wanted[:] = True
-        evaluate(wanted)
-    else:
-        penalty = int(np.argmin(costs[pilot]))
-        wanted[:, penalty] = True
-        evaluate(wanted)
-        row = int(np.argmin(costs[:, penalty]))
-        wanted[row, max(0, penalty - 1):penalty + 2] = True
-        evaluate(wanted)
-
-    # At a given penalty, keep the smaller degree when pilot scores tie.
-    finalists = np.zeros_like(wanted)
-    distinct = set()
-    if len(degrees) > 1 and costs.shape[1] > 1:
-        finalists[pilot] = pilot_penalties & np.isfinite(costs[pilot])
-        distinct.update((costs[pilot, j], j) for j in np.flatnonzero(finalists[pilot]))
-    extra = 0
-    for r, j in sorted(zip(*np.where(np.isfinite(costs))), key=lambda p: (costs[p], *p)):
-        key = (costs[r, j], j)
-        if key in distinct:
-            continue
-        finalists[r, j] = True
-        distinct.add(key)
-        extra += 1
-        if extra == 3:
-            break
-    return finalists
-
-
 def _score_sum(path, truth, labels, model, n_jobs, available, metric):
     if available == 0 and model['words']:
-        raise MemoryError('The native memory budget is exhausted before validation prediction')
+        raise MemoryError('The native memory budget is exhausted before held-out prediction')
     prediction = sig_lasso_predict(path, model, n_jobs=n_jobs, memory_limit=available or None)
     prediction = _numpy(prediction).reshape(len(truth), -1)
+    if not np.isfinite(prediction).all():
+        return np.nan
     loss = model['loss']
     if metric == 'accuracy':
         threshold = {'logistic': 0., 'poisson': np.log(.5)}.get(loss, .5)
@@ -185,249 +140,219 @@ def _score_sum(path, truth, labels, model, n_jobs, available, metric):
         return float(np.sum(values) / eta.shape[1])
 
 
-def select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid,
-                 validation_data, cv, scoring, options, selection_method):
-    limit = degree if degree is not None else (10 if max_degree is None else max_degree)
-    if isinstance(limit, bool) or not isinstance(limit, (int, np.integer)) or not 1 <= limit <= 170:
-        raise ValueError('degree and max_degree must be integers between 1 and 170')
-    degrees = range(1 if degree is None else int(limit), int(limit) + 1)
+def _fold_ids(cv, n, strata):
+    if n < 2:
+        raise ValueError('Cross-validation requires at least two paths')
+    if isinstance(cv, (int, np.integer)) and not isinstance(cv, (bool, np.bool_)):
+        if cv < 2:
+            raise ValueError('cv must be an integer of at least two')
+        folds = min(int(cv), n)
+        order = np.random.default_rng(0).permutation(n)
+        if strata is not None:
+            order = order[np.argsort(strata[order], kind='stable')]
+        ids = np.empty(n, dtype=np.intp)
+        ids[order] = np.arange(n) % folds
+    else:
+        ids = _numpy(cv)
+        if ids.shape != (n,) or ids.dtype.kind not in 'iu' or np.any(ids < 0):
+            raise ValueError('cv must be a fold count or one nonnegative integer fold ID per flattened path')
+        ids = ids.copy()
+    values, sizes = np.unique(ids, return_counts=True)
+    if len(values) < 2:
+        raise ValueError('cv must contain at least two distinct folds')
+    return ids, values, sizes
+
+
+def cross_validate_lasso(path, y, degrees, feature_type, alpha, alpha_grid, cv, scoring, selection_rule,
+                         max_words, options):
+    if isinstance(degrees, (int, np.integer)):
+        degrees = (degrees,)
+    try:
+        degrees = tuple(degrees)
+    except TypeError:
+        raise ValueError('degrees must be an integer or a sequence of integers between 1 and 170') from None
+    if not degrees or any(isinstance(m, (bool, np.bool_)) or not isinstance(m, (int, np.integer))
+                          or not 1 <= m <= 170 for m in degrees):
+        raise ValueError('degrees must contain integers between 1 and 170')
+    degrees = sorted(set(map(int, degrees)))
+
     loss = options['loss']
     natural = {'squared': 'mse', 'logistic': 'log_loss', 'poisson': 'poisson_deviance', 'huber': 'huber'}[loss]
-    metrics = ('auto', 'mse', 'accuracy') if natural == 'mse' else ('auto', 'mse', 'accuracy', natural)
+    metrics = tuple(dict.fromkeys(('auto', 'mse', 'accuracy', natural)))
     if not isinstance(scoring, str) or scoring not in metrics:
         raise ValueError(f"Invalid scoring for {loss} loss. Choose from " + ', '.join(metrics))
-    if isinstance(cv, bool) or not isinstance(cv, (int, np.integer)) or cv < 2:
-        raise ValueError('cv must be an integer of at least two')
-    if isinstance(path, torch.Tensor) and path.device.type != 'cpu':
-        raise ValueError('Lasso selection requires CPU paths')
+    metric = natural if scoring == 'auto' else scoring
+    if any(isinstance(value, torch.Tensor) and value.device.type != 'cpu' for value in (path, y, alpha, alpha_grid, cv)):
+        raise ValueError('Lasso cross-validation requires CPU inputs')
     inputs = PathInputHandler(path, False, False, 1., 'path')
     if not inputs.batch_size or not inputs.length:
-        raise ValueError('Lasso selection requires nonempty training data')
+        raise ValueError('Lasso cross-validation requires nonempty training data')
     single, targets = _response_shape(path, y, inputs)
     n = inputs.batch_size
     truth = _numpy(y).reshape(n, targets)
-    check_type(options['fit_intercept'], 'fit_intercept', bool)
+    intercept = options['fit_intercept']
+    check_type(intercept, 'fit_intercept', bool)
     check_n_jobs(options['n_jobs'])
-    _check_targets(truth, loss, 'Training', options['fit_intercept'])
-    use_classes = scoring == 'accuracy' or loss == 'logistic' or (scoring == 'auto' and loss == 'squared')
-    labels = _class_labels(truth, targets) if use_classes else None
-    if scoring == 'accuracy' and labels is None:
-        raise ValueError('Accuracy requires binary or one-hot training responses')
-    metric = scoring
-    if scoring == 'auto':
-        metric = 'accuracy' if loss == 'squared' and labels is not None else natural
+    _check_targets(truth, loss, 'Training', intercept)
+    labels = _class_labels(truth, targets)
+    if metric == 'accuracy' and labels is None:
+        raise ValueError('Accuracy requires binary or one-hot responses')
+    strata = labels
+    if strata is None and intercept and loss in ('logistic', 'poisson'):
+        _, strata = np.unique(truth > 0, axis=0, return_inverse=True)
+        strata = strata.reshape(-1)
+    ids, fold_values, sizes = _fold_ids(cv, n, strata)
+    if intercept and loss in ('logistic', 'poisson'):
+        for fold in fold_values:
+            _check_targets(truth[ids != fold], loss, f'CV training fold {fold}', True)
     grid, relative = _penalty_grid(alpha, alpha_grid, targets)
 
-    # Transforms are pathwise, so the same transformed paths serve every fold and degree.
     transform = {name: options[name] for name in ('time_aug', 'lead_lag', 'end_time', 'n_jobs')}
     for name in ('time_aug', 'lead_lag'):
         check_type(transform[name], name, bool)
     augment = transform['time_aug'] or transform['lead_lag']
     x = transform_path(inputs.path, **transform) if augment else inputs.path
+    xflat = x.reshape(n, *x.shape[-2:])
+    yflat = y.reshape(n) if single else y.reshape(n, targets)
     options = dict(options, time_aug=False, lead_lag=False, initial_words=tuple(tuple(w) for w in options['initial_words']))
-    if any(not _valid_word(word, limit, x.shape[-1]) for word in options['initial_words']):
+    if any(not _valid_word(word, degrees[-1], x.shape[-1]) for word in options['initial_words']):
         raise ValueError('initial_words contains an invalid transformed-channel word')
-
-    if validation_data is not None:
-        if not isinstance(validation_data, (tuple, list)) or len(validation_data) != 2:
-            raise ValueError('validation_data must be a (path, y) pair')
-        vx, vy = validation_data
-        if type(vx) is not type(path) or vx.dtype != path.dtype or (isinstance(vx, torch.Tensor) and vx.device != path.device):
-            raise ValueError('Validation paths must match the training array type, dtype and device')
-        val = PathInputHandler(vx, False, False, 1., 'validation path')
-        if not val.length or not val.batch_size or val.dimension != inputs.dimension:
-            raise ValueError('Validation paths must be nonempty and match the training channel dimension')
-        vx = transform_path(val.path, **transform) if augment else val.path
-        vy = _numpy(vy)
-        widths = (1, targets) if labels is not None else (targets,)
-        valid_shapes = {(*batch, k) for batch in (val.batch_shape, (val.batch_size,)) for k in widths}
-        if 1 in widths:
-            valid_shapes.update((val.batch_shape, (val.batch_size,)))
-        if vy.shape not in valid_shapes or vy.dtype.kind not in 'bfiu':
-            raise ValueError('Validation responses must be finite and match the sample and target axes')
-        vy = vy.reshape(val.batch_size, -1)
-        if vy.shape[1] == 1 and targets > 1:
-            indices = _class_labels(vy, targets)
-            if indices is None:
-                raise ValueError('Validation class labels must be valid class indices')
-            vy = indices[:, None] == np.arange(targets)
-        _check_targets(vy, loss, 'Validation')
-        vlabels = _class_labels(vy, targets) if metric == 'accuracy' else None
-        if metric == 'accuracy' and vlabels is None:
-            raise ValueError('Validation class labels must be valid class indices or one-hot responses')
-        validation_samples = val.batch_size
-        folds = 0
-    else:
-        if n < 2:
-            raise ValueError('Automatic selection with one sample needs explicit validation_data')
-        folds = min(int(cv), n)
-        validation_samples = n
+    if feature_type == 'log' and any(any(w >= w[j:] for j in range(1, len(w))) for w in options['initial_words']):
+        raise ValueError('initial_words must contain only Lyndon words for log signatures')
 
     shape = (len(degrees), len(grid))
-    scores = np.zeros(shape)
-    certified = np.ones(shape, dtype=bool)
-    wanted = np.ones(shape, dtype=bool)
-    adaptive = selection_method == 'adaptive'
+    folds = len(fold_values)
+    fold_scores = np.full((folds, *shape), np.nan)
+    fold_alphas = np.empty((folds, *shape), dtype=object)
+    fold_certified = np.zeros((folds, *shape), dtype=bool)
+
+    def evaluate_fold(index, workers):
+        held = ids == fold_values[index]
+        xt, vx, ytrain = xflat[~held], xflat[held], yflat[~held]
+        vy = truth[held]
+        vlabels = labels[held] if metric == 'accuracy' else None
+        count = 0
+
+        def record(j, model, rows, passed, available):
+            nonlocal count
+            count += 1
+            penalty = model['alpha']
+            if not np.isscalar(penalty):
+                penalty = tuple(map(float, penalty))
+            fold_certified[index, rows, j] = passed
+            for row in rows:
+                fold_alphas[index, row, j] = penalty
+            if passed:
+                score = _score_sum(vx, vy, vlabels, model, workers, available, metric) / sizes[index]
+                fold_scores[index, rows, j] = score
+
+        _walk_grid(xt, ytrain, feature_type, degrees, grid, relative, dict(options, n_jobs=workers), record)
+        return count
+
+    workers = options['n_jobs']
+    parallel = min(folds, workers, os.cpu_count() or 1) if workers > 1 and options['memory_limit'] is None else 1
     fits = 0
-    if folds:
-        xflat = x.reshape(n, *x.shape[-2:])
-        yflat = y.reshape(n) if single else y.reshape(n, targets)
-        order = np.random.default_rng(0).permutation(n)
-        strata = labels
-        if strata is None and loss in ('logistic', 'poisson') and options['fit_intercept']:
-            _, strata = np.unique(truth > 0, axis=0, return_inverse=True)
-            strata = strata.reshape(-1)
-        if strata is not None:
-            order = order[np.argsort(strata[order], kind='stable')]
+    if parallel > 1:
+        with ThreadPoolExecutor(parallel) as pool:
+            for start in range(0, folds, parallel):
+                batch = range(start, min(start + parallel, folds))
+                futures = [pool.submit(evaluate_fold, i, workers // parallel) for i in batch]
+                fits += sum(future.result() for future in futures)
+    else:
+        fits = sum(evaluate_fold(i, workers) for i in range(folds))
 
-        def evaluate_fold(fold, workers, screen=False):
-            held = order[fold::folds]
-            train = np.ones(n, dtype=bool)
-            train[held] = False
-            xt, vx, vy = xflat[train], xflat[held], truth[held]
-            vlabels = labels[held] if metric == 'accuracy' else None
-            ytrain = yflat[train]
-            if loss in ('logistic', 'poisson') and options['fit_intercept']:
-                _check_targets(_numpy(ytrain).reshape(-1, targets), loss, f'CV training fold {fold + 1}', True)
+    records, ranked = [], []
+    weights = sizes / n
+    failures = nonfinite = 0
+    for row, degree in enumerate(degrees):
+        for j, penalties in enumerate(grid):
+            scores = fold_scores[:, row, j]
+            status = 'ok'
+            if not fold_certified[:, row, j].all():
+                status = 'unconverged'
+                failures += 1
+            elif not np.isfinite(scores).all():
+                status = 'nonfinite_score'
+                nonfinite += 1
+            mean = se = None
+            if status == 'ok':
+                mean = float(weights @ scores)
+                deviations = scores - mean
+                scale = np.max(np.abs(deviations))
+                se = float(scale * np.sqrt(weights @ (deviations / scale)**2 / (folds - 1))) if scale else 0.
+                if not np.isfinite(mean) or not np.isfinite(se):
+                    status = 'nonfinite_score'
+                    nonfinite += 1
+                    mean = se = None
+            penalty = float(penalties[0]) if np.all(penalties == penalties[0]) else tuple(map(float, penalties))
+            candidate = dict(degree=degree, penalty=penalty, score=mean, standard_error=se, status=status,
+                             fold_scores=[float(v) if np.isfinite(v) else None for v in scores],
+                             fold_alphas=fold_alphas[:, row, j].tolist(), fold_certified=fold_certified[:, row, j].tolist(),
+                             alpha=None, words=None, refit_status=None)
+            index = len(records)
+            records.append(candidate)
+            if status == 'ok':
+                ranked.append((-mean if metric == 'accuracy' else mean, row, j, index))
+    ranked.sort()
 
-            totals = np.zeros(shape)
-            passed_fold = np.zeros(shape, dtype=bool)
-            seen = np.zeros(shape, dtype=bool)
-            costs = np.full(shape, np.inf) if screen else None
-            count = 0
+    def refit(row, j, index):
+        nonlocal fits
+        degree = degrees[row]
+        seeds = tuple(w for w in options['initial_words'] if len(w) <= degree)
+        fits += 1
+        model = None
 
-            def record_fold(j, model, rows, passed, available):
-                nonlocal count
-                count += 1
-                passed_fold[rows, j] = passed
-                if passed:
-                    value = _score_sum(vx, vy, vlabels, model, workers, available, metric)
-                    totals[rows, j] = value
-                    if screen and np.isfinite(value) and (max_words is None or len(model['words']) <= max_words):
-                        costs[rows, j] = -value if metric == 'accuracy' else value
+        def visit(_, result, scale_degree, available):
+            nonlocal model
+            model = result
 
-            def evaluate(mask):
-                _walk_grid(xt, ytrain, feature_type, degrees, grid, relative, dict(options, n_jobs=workers),
-                           mask, seen, record_fold)
-
-            if screen:
-                finalists = _adaptive_grid(degrees, costs, evaluate)
-                if finalists.any():
-                    wanted[:] = finalists
-            evaluate(wanted)
-            return totals, passed_fold, count
-
-        first = 0
-        if adaptive:
-            scores, certified, fits = evaluate_fold(0, options['n_jobs'], screen=True)
-            first = 1
-        workers = options['n_jobs']
-        parallel = min(folds - first, workers, os.cpu_count() or 1) if workers > 1 and options['memory_limit'] is None else 1
-        if parallel > 1:
-            with ThreadPoolExecutor(parallel) as pool:
-                for start in range(first, folds, parallel):
-                    batch = range(start, min(start + parallel, folds))
-                    results = [pool.submit(evaluate_fold, f, workers // parallel) for f in batch]
-                    for result in results:
-                        totals, passed_fold, count = result.result()
-                        scores += totals
-                        certified &= passed_fold
-                        fits += count
+        _fit_lasso(x, y, degree, grid[j:j + 1], feature_type, **dict(options, initial_words=seeds),
+                   visit=visit, relative=relative)
+        candidate = records[index]
+        candidate.update(alpha=model['alpha'], words=len(model['words']))
+        if not _numpy(model['converged']).all() or model['stats']['numerical_failures']:
+            candidate['refit_status'] = 'unconverged'
+        elif max_words is not None and len(model['words']) > max_words:
+            candidate['refit_status'] = 'over_cap'
         else:
-            for f in range(first, folds):
-                totals, passed_fold, count = evaluate_fold(f, workers)
-                scores += totals
-                certified &= passed_fold
-                fits += count
+            candidate['refit_status'] = 'ok'
+            return model
+        return None
 
     best = None
-    best_key = None
-    records = [[None] * len(grid) for _ in degrees]
-    costs = np.full(shape, np.inf) if adaptive and not folds else None
-    seen = np.zeros(shape, dtype=bool)
-
-    def record_full(j, model, rows, passed, available):
-        nonlocal best, best_key, fits
-        fits += 1
-        words = len(model['words'])
-        within_cap = max_words is None or words <= max_words
-        if not folds and passed and within_cap:
-            value = _score_sum(vx, vy, vlabels, model, options['n_jobs'], available, metric) / validation_samples
-        else:
-            value = None
-        for row in rows:
-            if folds and not wanted[row, j]:
-                continue
-            m = degrees[row]
-            valid = passed and bool(certified[row, j])
-            score = float(scores[row, j] / validation_samples) if folds and valid else value
-            status = 'unconverged' if not valid else ('ok' if within_cap else 'over_cap')
-            if score is not None and not np.isfinite(score):
-                score = None
-                if status == 'ok':
-                    status = 'nonfinite_score'
-            records[row][j] = dict(degree=m, alpha=model['alpha'], score=score, words=words, status=status)
-            if status != 'ok':
-                continue
-            key = (-score if metric == 'accuracy' else score, m, j)
-            if costs is not None:
-                costs[row, j] = key[0]
-            if best_key is None or key < best_key:
-                best_key = key
-                best = dict(model, degree=m, dimension=inputs.dimension, time_aug=transform['time_aug'],
-                            lead_lag=transform['lead_lag'], end_time=transform['end_time'])
-                if m != model['degree']:
-                    best['stats'] = dict(model['stats'], certificate_degree=model['degree'],
-                                         dictionary_size=_dictionary_size(feature_type, x.shape[-1], m))
-
-    def evaluate_full(mask):
-        _walk_grid(x, y, feature_type, degrees, grid, relative, options, mask, seen, record_full)
-
-    cv_candidates = []
-    if adaptive and not folds:
-        _adaptive_grid(degrees, costs, evaluate_full)
-    elif adaptive:
-        ranked = []
-        for row, j in zip(*np.where(wanted)):
-            score = float(scores[row, j] / validation_samples)
-            valid = certified[row, j] and np.isfinite(score)
-            penalty = float(grid[j, 0]) if np.all(grid[j] == grid[j, 0]) else grid[j].copy()
-            status = 'ok' if valid else ('nonfinite_score' if certified[row, j] else 'unconverged')
-            cv_candidates.append(dict(degree=degrees[row], penalty=penalty, score=score if valid else None, status=status))
-            if valid:
-                ranked.append((-score if metric == 'accuracy' else score, row, j))
-        trial = np.zeros_like(wanted)
-        for _, row, j in sorted(ranked):
-            trial[row, j] = True
-            evaluate_full(trial)
-            if best is not None:
-                break
-    else:
-        evaluate_full(wanted)
-    records = [candidate for row in records for candidate in row if candidate is not None]
-    if best is None and adaptive and len(records) < wanted.size:
-        result = select_lasso(path, y, degree, alpha, feature_type, max_words, max_degree, alpha_grid,
-                              validation_data, cv, scoring, dict(options, **transform), 'grid')
-        result['selection'].update(method='adaptive', grid_fallback=True,
-                                   native_fits=fits + result['selection']['native_fits'])
-        if cv_candidates:
-            result['selection']['cv_candidates'] = cv_candidates
-        return result
-    failures = sum(r['status'] == 'unconverged' for r in records)
-    nonfinite = sum(r['status'] == 'nonfinite_score' for r in records)
+    for cost, row, j, index in ranked:
+        best = refit(row, j, index)
+        if best is not None:
+            selected = minimum = index
+            break
     if best is None:
-        if failures:
-            raise RuntimeError('No certified candidate satisfies the word budget; some grid fits did not converge')
-        if nonfinite:
-            raise FloatingPointError('No feasible grid candidate has a finite validation score')
+        if failures or any(r['refit_status'] == 'unconverged' for r in records):
+            raise RuntimeError('No eligible candidate has a certified fit on every fold and the full data')
+        if not ranked and nonfinite:
+            raise FloatingPointError('No candidate has finite cross-validation scores on every fold')
         raise ValueError(f'No fitted model on the requested grid satisfies max_words={max_words}')
+
+    if selection_rule == 'one_se':
+        threshold = cost + records[minimum]['standard_error']
+        for candidate_cost, row, j, index in sorted(ranked, key=lambda item: item[1:3]):
+            if index == minimum:
+                break
+            if candidate_cost > threshold or records[index]['refit_status'] is not None:
+                continue
+            model = refit(row, j, index)
+            if model is not None:
+                best = model
+                selected = index
+                break
+
+    failures += sum(r['refit_status'] == 'unconverged' for r in records)
     if failures:
         warnings.warn(f'{failures} degree/penalty candidates failed certification and were excluded', RuntimeWarning, stacklevel=3)
     if nonfinite:
-        warnings.warn(f'{nonfinite} degree/penalty candidates had nonfinite validation scores and were excluded', RuntimeWarning, stacklevel=3)
-    score = -best_key[0] if metric == 'accuracy' else best_key[0]
-    best['selection'] = dict(scoring=metric, score=score, folds=folds, candidates=records, method=selection_method,
-                             grid_fallback=False, native_fits=fits, relative_grid=relative)
-    if cv_candidates:
-        best['selection']['cv_candidates'] = cv_candidates
+        warnings.warn(f'{nonfinite} degree/penalty candidates had nonfinite CV scores and were excluded', RuntimeWarning, stacklevel=3)
+    best.update(dimension=inputs.dimension, time_aug=transform['time_aug'],
+                lead_lag=transform['lead_lag'], end_time=transform['end_time'])
+    best['selection'] = dict(scoring=metric, score=records[selected]['score'], folds=folds, fold_ids=ids,
+                             fold_sizes=sizes, candidates=records, selection_rule=selection_rule,
+                             selected_index=selected, min_index=minimum, native_fits=fits, relative_grid=relative)
     return best
