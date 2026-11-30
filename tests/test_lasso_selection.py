@@ -22,17 +22,20 @@ import pytest
 import torch
 
 import pysiglib as ps
+from test_lyndon_products import product_design
 
 
-def dense_features(paths, degree, log=False):
+def dense_features(paths, degree, log_products=False):
+    if log_products:
+        words, design, _ = product_design(paths, degree)
+        return words, design
     x = np.asarray(paths, dtype=np.float64)
     x = x - x[:, :1]
     variation = np.abs(np.diff(x, axis=1)).max(axis=2).sum(axis=1)
     x /= np.where(variation, variation, 1.)[:, None, None]
-    raw = ps.log_sig(x, degree, method=0) if log else ps.sig(x, degree)
+    raw = ps.sig(x, degree)
     words = [w for k in range(1, degree + 1) for w in product(range(x.shape[-1]), repeat=k)]
-    keep = [i for i, w in enumerate(words) if not log or all(w < w[j:] for j in range(1, len(w)))]
-    return [words[i] for i in keep], raw[:, keep] * [factorial(len(words[i])) for i in keep]
+    return words, raw * [factorial(len(w)) for w in words]
 
 
 def dense_lasso(design, y, penalty, intercept):
@@ -84,12 +87,12 @@ def reference_score(y, eta, loss):
 
 
 @pytest.mark.parametrize('feature_type,order,intercept', [('sig', 'prefix', True), ('sig', 'suffix', False),
-                                                           ('sig', 'outside', True), ('log', 'prefix', True)])
+                                                           ('sig', 'outside', True), ('log_products', 'prefix', True)])
 @pytest.mark.parametrize('rule', ['min', 'one_se'])
 def test_cv_matches_independent_dense_solutions(feature_type, order, intercept, rule):
     rng = np.random.default_rng(725)
     paths = rng.normal(size=(97, 7, 2)).cumsum(axis=1)
-    words, design = dense_features(paths, 3, feature_type == 'log')
+    words, design = dense_features(paths, 3, feature_type == 'log_products')
     y = design[:, [words.index((0, 1)), words.index((1,))]] * [2., -1.5] + [.4, -.2]
     y += rng.normal(scale=.04, size=y.shape)
     ids = rng.permutation(np.repeat([2, 4, 8], [11, 37, 49]))
@@ -147,7 +150,7 @@ def test_relative_cv_calibrates_on_training_folds(loss, metric, log, intercept):
     fit = ps.log_sig_lasso if log else ps.sig_lasso
     opts = dict(loss=loss, fit_intercept=intercept, tol=1e-9)
     ids = np.arange(len(y)) % 3
-    model = ps.sig_lasso_cv(paths, y, [1, 2], feature_type='log' if log else 'sig', cv=ids, **opts)
+    model = ps.sig_lasso_cv(paths, y, [1, 2], feature_type='log_products' if log else 'sig', cv=ids, **opts)
     cv = model['selection']
     assert cv['relative_grid'] and cv['scoring'] == metric
     ratios = np.geomspace(1., .001, 13)
@@ -225,7 +228,25 @@ def test_relative_grid_with_zero_correlations_and_binary_targets():
         assert row['score'] == cv['score']
 
 
-@pytest.mark.parametrize('feature_type,loss,scoring', [('sig', 'squared', 'accuracy'), ('log', 'logistic', 'auto')])
+def test_removed_linear_log_mode_is_rejected(monkeypatch):
+    x = np.array([[[0.], [1.]], [[0.], [-1.]]])
+    y = np.array([1., -1.])
+    model = ps.log_sig_lasso(x, y, 2, .1)
+    legacy = dict(model, feature_type='log', normalization='factorial_variation')
+    with pytest.raises(ValueError, match='Unsupported Lasso model convention'):
+        ps.sig_lasso_predict(x, legacy)
+
+    module = import_module('pysiglib.sig_lasso')
+    monkeypatch.setitem(module._FEATURE_TYPES, 'log_products', 1)
+    with pytest.raises(ValueError):
+        ps.log_sig_lasso(x, y, 2, .1)
+    with pytest.raises(ValueError):
+        ps.sig_lasso_cv(x, y, 2, feature_type='log_products', alpha=.1, cv=2)
+    with pytest.raises(ValueError):
+        ps.sig_lasso_predict(x, model)
+
+
+@pytest.mark.parametrize('feature_type,loss,scoring', [('sig', 'squared', 'accuracy'), ('log_products', 'logistic', 'auto')])
 def test_torch_cv_with_transforms(feature_type, loss, scoring):
     rng = torch.Generator().manual_seed(719)
     x = torch.cumsum(torch.randn((8, 4, 5, 2), generator=rng, dtype=torch.float32), dim=2)
@@ -258,7 +279,7 @@ def test_cv_failures_and_invalid_inputs(monkeypatch):
         (dict(cv=np.zeros(len(x), dtype=int)), 'distinct'), (dict(cv=ids.astype(float)), 'fold ID'),
         (dict(loss='unknown'), 'loss'), (dict(alpha=.2, alpha_grid=[.1]), 'alpha_grid'),
         (dict(initial_words=[(20,)]), 'initial_words'), (dict(selection_rule='all'), 'selection_rule'),
-        (dict(feature_type='hall'), 'feature_type'),
+        (dict(feature_type='hall'), 'feature_type'), (dict(feature_type='log'), 'feature_type'),
     ]:
         with pytest.raises(ValueError, match=match):
             ps.sig_lasso_cv(x, y, 1, **kwargs)

@@ -98,7 +98,7 @@ def worker(args):
         start = perf_counter()
         if args.method == 'path':
             model = ps.sig_lasso_cv(x, y, degrees, alpha_grid=penalties, cv=ids,
-                                    feature_type='log' if is_log else 'sig', **options)
+                                    feature_type='log_products' if is_log else 'sig', **options)
             score = [row['score'] for row in model['selection']['candidates']]
             fits = model['selection']['native_fits']
         else:

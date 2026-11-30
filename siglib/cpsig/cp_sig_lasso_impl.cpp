@@ -35,7 +35,6 @@ using siglasso::SignatureOrder;
 using siglasso::TerminalBound;
 
 class LassoCPU final : public siglasso::Backend {
-    const bool log_features_;
     bool terminal_only_ = false;
     size_t proposal_degree = 0;
     siglasso::Array tt_suffix_;
@@ -200,7 +199,7 @@ class LassoCPU final : public siglasso::Backend {
         channels_.resize(d);
         pinned_.resize(d);
         cold_shards_ = std::clamp<size_t>(d / 16, 1, cold_.size());
-        const size_t hot_channels = log_features_ ? std::min<size_t>(8, d / 4) : std::min<size_t>(48, d / 2);
+        const size_t hot_channels = options.lyndon_products ? std::min<size_t>(8, d / 4) : std::min<size_t>(48, d / 2);
         const size_t keep = std::max<size_t>(1, hot_channels);
         auto bank = alloc(siglasso::multiply(keep, n * l));
         for (size_t pos = 0; pos < keep; ++pos) {
@@ -352,7 +351,7 @@ class LassoCPU final : public siglasso::Backend {
         return siglasso::finite(result);
     }
 public:
-    LassoCPU(const LassoCPU& source, const siglasso::SearchOptions& options) : Backend(options, source.budget), log_features_(source.log_features_), responses_(source.responses_) {
+    LassoCPU(const LassoCPU& source, const siglasso::SearchOptions& options) : Backend(options, source.budget), responses_(source.responses_) {
         weights = source.weights;
         tt_suffix_ = source.tt_suffix_;
         terminal_only_ = source.terminal_only_;
@@ -365,11 +364,11 @@ public:
         compact_panels_ = source.compact_panels_;
     }
     template<typename T>
-    LassoCPU(const siglasso::SearchOptions& o, const T* paths, const T* y, bool log_features,
-             std::shared_ptr<siglasso::Budget> budget = {}) : Backend(o, std::move(budget)), log_features_(log_features) {
-        terminal_only_ = y && !log_features && o.degree == 2;
+    LassoCPU(const siglasso::SearchOptions& o, const T* paths, const T* y,
+             std::shared_ptr<siglasso::Budget> budget = {}) : Backend(o, std::move(budget)) {
+        terminal_only_ = y && !o.lyndon_products && o.degree == 2;
         const size_t segments = o.length - 1;
-        if (y && joint_search_enabled() && o.length > 1 && o.dimension >= (log_features_ ? 8u : 24u)) {
+        if (y && joint_search_enabled() && o.length > 1 && o.dimension >= (o.lyndon_products ? 8u : 24u)) {
             original_paths_ = paths; input_float_ = std::is_same_v<T, float>; normalization_ = alloc(o.samples);
         }
         if (o.degree == 1 && (y || o.selected_only)) {
@@ -767,7 +766,7 @@ public:
                     siglasso::prepare_sample(increments.data, variation.data, after.data, i, n, l, d);
             });
         }
-        if (log_features_ || options.selected_only) return;
+        if (options.lyndon_products || options.selected_only) return;
         prepare_alphabet();
         if (options.order == SignatureOrder::outside && options.degree >= 3 && l) prepare_endpoint_geometry();
         terminal_sample_norms_ = alloc(siglasso::multiply(n, alphabet.size()));
@@ -1042,10 +1041,9 @@ public:
         }
         return node;
     }
-    std::unique_ptr<siglasso::FeatureSearch> log_tree(size_t degree) {
-        if (options.lyndon_products) return siglasso::make_product_search(*this, degree,
+    std::unique_ptr<siglasso::FeatureSearch> product_tree(size_t degree) {
+        return siglasso::make_product_search(*this, degree,
             [this](const siglasso::Word& word) { return selected_word<true>(word); });
-        return siglasso::make_log_search(*this, degree);
     }
     class BatchedSearch final : public siglasso::FeatureSearch {
         LassoCPU& b_;
@@ -1053,9 +1051,9 @@ public:
         bool lower_degree_;
         void complete_dictionary() {
             if (!lower_degree_) return;
-            if (b_.log_features_) {
+            if (b_.options.lyndon_products) {
                 tree_.reset();
-                tree_ = b_.log_tree(b_.options.degree);
+                tree_ = b_.product_tree(b_.options.degree);
             }
             b_.proposal_degree = 0;
             lower_degree_ = false;
@@ -1079,8 +1077,8 @@ public:
     public:
         BatchedSearch(LassoCPU& b, std::unique_ptr<siglasso::FeatureSearch> tree, bool lower) : b_(b), tree_(std::move(tree)), lower_degree_(lower) {}
         size_t response_batch() const override {
-            if (b_.options.degree == 2 && b_.options.dimension < 96) return b_.log_features_ ? 6 : 5;
-            if (!b_.log_features_ && b_.options.degree == 3 && b_.options.dimension < 96) return 5;
+            if (b_.options.degree == 2 && b_.options.dimension < 96) return b_.options.lyndon_products ? 6 : 5;
+            if (!b_.options.lyndon_products && b_.options.degree == 3 && b_.options.dimension < 96) return 5;
             return siglasso::max_response_batch;
         }
         // A lower-degree violation gives a valid descent direction for the full
@@ -1143,7 +1141,7 @@ public:
                 b_.batch_ratios.push_back(std::move(ratio));
             }
             std::vector<double> allowance;
-            const double cap = b_.log_features_ ? tree_->feature_cap() : 2.;
+            const double cap = b_.options.lyndon_products ? tree_->feature_cap() : 2.;
             for (const auto* q : queries) allowance.push_back((64. * (n + 1) * std::numeric_limits<double>::epsilon()) *
                 cap * (b_.absolute_sum(q->residual) / n) + std::numeric_limits<double>::min());
             std::mutex mutex;
@@ -1178,7 +1176,7 @@ public:
         siglasso::NodePtr selected(const siglasso::Word& word, bool keep) override {
             if (keep && lower_degree_ && word.size() >= b_.options.degree) complete_dictionary();
             if (keep || b_.options.lyndon_products) return tree_->selected(word, keep);
-            return b_.log_features_ ? b_.selected_word<true>(word) : b_.selected_word<false>(word);
+            return b_.selected_word<false>(word);
         }
         siglasso::SearchResult query(const siglasso::Array& r, double alpha,
                 const siglasso::ActiveWords& active, size_t capacity) override {
@@ -1189,10 +1187,10 @@ public:
     std::unique_ptr<siglasso::FeatureSearch> make_search() override {
         if (endpoint_input_) return std::make_unique<EndpointSearch>(*this);
         const bool joint = joint_search_enabled();
-        const bool lower = joint && ((options.degree == 4 && (log_features_ || options.dimension >= 24)) ||
-            (!log_features_ && options.degree == 3 && options.dimension >= 96));
-        if (lower && !log_features_) proposal_degree = options.degree - 1;
-        auto tree = log_features_ ? log_tree(options.degree - size_t(lower)) : Backend::make_search();
+        const bool lower = joint && ((options.degree == 4 && (options.lyndon_products || options.dimension >= 24)) ||
+            (!options.lyndon_products && options.degree == 3 && options.dimension >= 96));
+        if (lower && !options.lyndon_products) proposal_degree = options.degree - 1;
+        auto tree = options.lyndon_products ? product_tree(options.degree - size_t(lower)) : Backend::make_search();
         if (joint) return std::make_unique<BatchedSearch>(*this, std::move(tree), lower);
         return tree;
     }
@@ -1868,7 +1866,8 @@ public:
 static siglasso::SearchOptions search_options(const SigLassoOptions* options, uint32_t feature_type,
         const uint64_t* letters, const uint64_t* offsets, uint64_t words, bool predict) {
     if (!options || !options->samples || !options->length || !options->dimension || !options->targets ||
-        !options->degree || options->degree > 170 || (predict && feature_type > 1 && feature_type != 5))
+        !options->degree || options->degree > 170 || feature_type == 1 ||
+        (predict && feature_type != 0 && feature_type != 5))
         throw std::invalid_argument("Invalid Lasso dimensions, degree or feature type");
     if (words && (!letters || !offsets || offsets[0] != 0))
         throw std::invalid_argument("Invalid packed Lasso words");
@@ -1917,10 +1916,9 @@ void sig_working_set_(const T* path, const T* y, const double* alphas, const uin
         throw std::invalid_argument("Invalid working-set size, loss or tolerance");
     for (size_t t = 0; t < options->targets; ++t)
         if (!std::isfinite(alphas[t]) || alphas[t] <= 0) throw std::invalid_argument("Expected a positive finite penalty");
-    const bool log = feature_type == 1 || settings.lyndon_products;
-    LassoCPU backend(settings, path, y, log);
+    LassoCPU backend(settings, path, y);
     const auto initial = initial_words(letters, offsets, words, settings.order);
-    auto result = siglasso::fit(backend, log, std::vector<double>(alphas, alphas + options->targets), initial);
+    auto result = siglasso::fit(backend, std::vector<double>(alphas, alphas + options->targets), initial);
     backend.release_fit_workspace();
     siglasso::export_result(backend, result, allocate, context);
 }
@@ -1937,8 +1935,7 @@ void sig_working_set_grid_(const T* path, const T* y, const double* grid, uint64
     for (size_t j = 0; j < count; ++j)
         if (!std::isfinite(grid[j]) || grid[j] <= 0) throw std::invalid_argument("Expected positive finite penalties");
     const auto initial = initial_words(letters, offsets, words, settings.order);
-    const bool log = feature_type == 1 || settings.lyndon_products;
-    LassoCPU backend(settings, path, y, log);
+    LassoCPU backend(settings, path, y);
     backend.prepare();
     auto search = backend.make_search();
     double scale = 1.;
@@ -1968,7 +1965,7 @@ void sig_working_set_grid_(const T* path, const T* y, const double* grid, uint64
             penalties[t] = siglasso::finite(grid[j * penalties.size() + t] * scale);
             if (penalties[t] == 0.) throw std::underflow_error("Scaled Lasso penalty underflowed");
         }
-        previous = siglasso::fit(backend, log, penalties, initial, search.get(), j ? &previous : nullptr);
+        previous = siglasso::fit(backend, penalties, initial, search.get(), j ? &previous : nullptr);
         if (j + 1 == steps) {
             search.reset();
             backend.release_fit_workspace();
@@ -2004,7 +2001,7 @@ void sig_working_set_predict_(const T* path, const T* coefficients, const T* int
         try {
             auto opt = settings;
             opt.samples = count;
-            LassoCPU backend(opt, path + start * stride, static_cast<const T*>(nullptr), feature_type == 1 || opt.lyndon_products, budget);
+            LassoCPU backend(opt, path + start * stride, static_cast<const T*>(nullptr), budget);
             backend.prepare(); auto search = backend.make_search();
             auto prediction = backend.alloc(siglasso::multiply(count, targets));
             for (size_t i = 0; i < count; ++i) std::copy_n(intercept, targets, prediction.data + i * targets);

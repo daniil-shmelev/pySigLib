@@ -373,7 +373,7 @@ class ProductSearch final : public FeatureSearch {
 public:
     ProductSearch(Backend& b, size_t degree, std::function<NodePtr(const Word&)> short_factor)
         : b_(b), n_(b.options.samples), d_(b.options.dimension), m_(degree), l_(b.options.length - 1),
-          short_factor_(std::move(short_factor)), primitive_(make_log_search(b, degree)),
+          short_factor_(std::move(short_factor)), primitive_(make_lyndon_atom_search(b, degree)),
           cache_left_(std::min<size_t>(8u << 20, b.budget->available() / 16)) {}
 
     double feature_cap() const override {

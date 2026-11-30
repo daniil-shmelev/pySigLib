@@ -54,13 +54,11 @@ def full_correlation(x, residual, degree, method, jobs):
     import pysiglib as ps
 
     words = [w for h in range(1, degree + 1) for w in product(range(x.shape[-1]), repeat=h)]
-    if method != 'signature':
+    if method == 'products':
         raw = ps.log_sig(normalize(x), degree, method=0, n_jobs=jobs)
         coords = {w: raw[:, j] * factorial(len(w)) for j, w in enumerate(words)
                   if all(w < w[k:] for k in range(1, len(w)))}
         del raw
-        if method == 'log':
-            words = list(coords)
     else:
         raw = ps.sig(normalize(x), degree, n_jobs=jobs)
     highest = np.zeros(residual.shape[1])
@@ -68,8 +66,6 @@ def full_correlation(x, residual, degree, method, jobs):
         block_words = words[j:j + 128]
         if method == 'products':
             block = np.column_stack([np.prod([coords[u] for u in factors(w)], axis=0) for w in block_words])
-        elif method == 'log':
-            block = np.column_stack([coords[u] for u in block_words])
         else:
             block = raw[:, j:j + 128] * [factorial(len(w)) for w in block_words]
         highest = np.maximum(highest, abs(block.T @ residual).max(axis=0) / len(x))
@@ -107,7 +103,7 @@ def worker(args, case, method):
     name, level = case.split('-')
     degree = int(level)
     paper = json.loads(args.paper.read_text())
-    frozen = (paper['dictionary_comparison']['log' if method == 'log' else 'sig'][0] if name == 'dictionary' else
+    frozen = (paper['dictionary_comparison']['sig'][0] if name == 'dictionary' else
               next(r['tree'] for r in paper['classification'] if r['dataset'] == name and r['degree'] == degree))
     directory = FOLDERS['arabic' if name == 'dictionary' else name]
     path = args.data / directory / 'results/normalized/integral_comparison/prepared.npz'
@@ -118,13 +114,12 @@ def worker(args, case, method):
         if name == 'dictionary' and is_product:
             alpha = json.loads((args.output / 'dictionary-alpha.json').read_text())
         fit = ps.sig_lasso if method == 'signature' else ps.log_sig_lasso
-        options = dict(products=is_product) if method != 'signature' else {}
         ps.sig_lasso(x[:8].copy(), y[:8].copy(), 1, 1., n_jobs=args.jobs)
         print(os.getpid(), flush=True)
         input()
         rss_before = peak_rss()
         start = perf_counter()
-        model = fit(x, y, degree, alpha, tol=1e-8, max_iter=3000, n_jobs=args.jobs, **options)
+        model = fit(x, y, degree, alpha, tol=1e-8, max_iter=3000, n_jobs=args.jobs)
         seconds = perf_counter() - start
         high_water = peak_rss() - rss_before
         print('fitted', flush=True)
@@ -152,7 +147,7 @@ def worker(args, case, method):
         cols = independent_columns(x[idx], words, method, args.jobs)
         error = float(np.max(abs(cols - model['signatures'][idx]), initial=0.))
         assert audit < 2e-9 and error < 1e-10
-        if (method == 'signature' or (name == 'dictionary' and method == 'log')) and args.scale == 1.:
+        if method == 'signature' and args.scale == 1.:
             assert scores['test']['correct'] == frozen['correct'], (case, scores, frozen['correct'])
         full_kkt = None
         dense_words = sum(x.shape[-1]**h for h in range(1, degree + 1))
@@ -219,7 +214,6 @@ def validation_study(args):
                 key = name + '-' + method
                 entries = grid.setdefault(key, [])
                 fit = ps.sig_lasso if method == 'signature' else ps.log_sig_lasso
-                options = {} if method == 'signature' else dict(products=method == 'products')
                 for k in range(1, 5):
                     case = f'{name}-{k}'
                     alpha = next(r['tree']['alpha'] for r in paper['classification'] if r['dataset'] == name and r['degree'] == k)
@@ -230,7 +224,7 @@ def validation_study(args):
                             val_score = json.loads((args.output / f'{case}-{method}-0.json').read_text())['validation']
                             correct, mse = val_score['correct'], val_score['mse']
                         else:
-                            model = fit(x, y, k, np.asarray(alpha) * scale, n_jobs=args.jobs, tol=1e-8, max_iter=3000, **options)
+                            model = fit(x, y, k, np.asarray(alpha) * scale, n_jobs=args.jobs, tol=1e-8, max_iter=3000)
                             assert np.all(model['converged'])
                             score = ps.sig_lasso_predict(val, model, n_jobs=args.jobs)
                             correct = int(np.sum(score.argmax(axis=1) == labels))
@@ -280,7 +274,7 @@ def report(args):
              f'Native library SHA-256: `{next(iter(builds))}`.', '',
              f'Each row uses {args.repeats} fresh processes, {args.jobs} CPU workers, one BLAS thread, '
              'float64 and an intercept. All ten squared-loss fits use tolerance 1e-8. '
-             'Signature and product fits alternated order. The linear log-signature reference used a separate pass. '
+             'Signature and product fits alternated order. '
              'The timed fit includes the search, restricted solves and output. '
              'A degree-one warm-up, loading, calibration, verification and prediction are outside fit time.', '',
              'The classification rows reuse the published per-class penalty vectors and training splits. '
@@ -327,6 +321,8 @@ def report(args):
                   '| Dataset and dictionary | Degree | Penalty multiplier | Validation correct / 300 | Test correct | Test % | Words |',
                   '|---|---:|---:|---:|---:|---:|---:|']
         for key, value in json.loads(tuned.read_text()).items():
+            if key.rsplit('-', 1)[-1] not in args.methods:
+                continue
             c, fit = value['choice'], value['fit']
             t = fit['test']
             lines.append(f"| {key} | {c['degree']} | {c['scale']:g} | {c['correct']} | {t['correct']}/{t['samples']} | "
@@ -354,8 +350,7 @@ def report(args):
               'git show 02da5ef18:benchmarks/results/prefix_suffix/paper_rerun/measurements.json | Set-Content -Encoding ascii paper.json',
               '$env:PYTHONPATH = (Get-Location).Path',
               'python benchmarks/benchmark_lyndon_products.py --data ../../sig_branch_and_bound_experiments --paper paper.json --output product_results --repeats 3',
-              'python benchmarks/benchmark_lyndon_products.py --data ../../sig_branch_and_bound_experiments --paper paper.json --output product_results --repeats 3 --methods log',
-              'python benchmarks/benchmark_lyndon_products.py --data ../../sig_branch_and_bound_experiments --paper paper.json --output product_results --repeats 3 --validation-study --methods signature products log',
+              'python benchmarks/benchmark_lyndon_products.py --data ../../sig_branch_and_bound_experiments --paper paper.json --output product_results --repeats 3 --validation-study',
               '```', '']
     (args.output / 'REPORT.md').write_text('\n'.join(lines), encoding='ascii')
 
@@ -368,7 +363,7 @@ def main():
     parser.add_argument('--jobs', type=int, default=8)
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--cases', nargs='+', default=[f'{s}-{k}' for s in FOLDERS for k in range(1, 5)] + ['dictionary-4'])
-    parser.add_argument('--methods', nargs='+', choices=('signature', 'products', 'log'), default=['signature', 'products'])
+    parser.add_argument('--methods', nargs='+', choices=('signature', 'products'), default=['signature', 'products'])
     parser.add_argument('--worker', nargs=2, help=argparse.SUPPRESS)
     parser.add_argument('--scale', type=float, default=1., help=argparse.SUPPRESS)
     parser.add_argument('--validation-study', action='store_true', help='Compare degree and penalty choices on validation data after the main run')
