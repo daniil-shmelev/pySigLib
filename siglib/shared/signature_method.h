@@ -196,8 +196,11 @@ bool use_prefix_suffix_cuda(uint64_t batch, uint64_t dimension, uint64_t length,
 template<class T>
 bool use_prefix_suffix_augmented(uint64_t batch, uint64_t dimension, uint64_t length, uint64_t degree,
     bool time_aug, bool lead_lag, bool cuda, bool backward, int cpu_jobs) {
-    if (dimension > 6 || length < 65 || length > 4097 || degree < 5 || degree > 12) return false;
+    if (dimension > 6 || length > 4097 || degree > 12) return false;
     const uint64_t d = dimension * (1 + lead_lag) + time_aug, n = (length - 1) * (1 + lead_lag);
+    if (!cuda && d >= 5)
+        return d <= 8 && n >= 64 && tensor_width(d, degree, n, n >= 128 ? 1ULL << 23 : 1ULL << 20) > 4096;
+    if (length < 65 || degree < 5) return false;
     const bool wide = d == 5 && (degree == 7 || degree == 8);
     if (wide && n >= 256) return true;
     if (batch < 2 || batch > 32 || n < 128) return false;
@@ -206,17 +209,16 @@ bool use_prefix_suffix_augmented(uint64_t batch, uint64_t dimension, uint64_t le
     const bool deep = (d == 2 && degree == 12) || (d == 3 && degree >= 8 && degree <= 10)
         || (d == 4 && degree >= 7 && degree <= 8) || wide || (d == 6 && degree == 7);
     if (time_aug && !lead_lag && d == 3 && batch >= 8 && (degree == 6 || degree == 7)) {
-        if (n <= 512 && (cuda ? std::is_same_v<T, double> : backward)) return true;
+        if (n <= 512 && cuda && std::is_same_v<T, double>) return true;
         if (!cuda && degree == 7 && n <= 1024 && (cpu_jobs != 1 || std::is_same_v<T, double>)) return true;
     }
     if (lead_lag && !time_aug && d == 4 && n >= 256 && n <= 1024 && (degree == 5 || degree == 6)) {
         if (degree == 6 && batch >= 4 && batch <= 16) {
             if (cuda) return std::is_same_v<T, double> || (backward && batch >= 8 && n >= 384);
-            if (backward || cpu_jobs == 1) return true;
+            if (cpu_jobs == 1) return true;
             return std::is_same_v<T, float> ? n <= 768 : n <= 384 && batch <= 8;
         }
         if (cuda && std::is_same_v<T, double> && batch >= 8 && n <= 512) return true;
-        if (!cuda && backward && (degree == 5 || n >= 512)) return true;
     }
     if (cuda && std::is_same_v<T, float>) {
         if (!backward) return false;
@@ -226,8 +228,8 @@ bool use_prefix_suffix_augmented(uint64_t batch, uint64_t dimension, uint64_t le
             || (n >= 1024 && (!lead_lag || batch >= 4));
         return deep || (d == 4 && degree == 5 && n >= 256);
     }
-    return deep || (d == 3 && degree == 6 && n >= 256 && (cuda || backward))
-        || (d == 4 && degree == 5 && n >= 256 && backward && (cuda || std::is_same_v<T, float>));
+    return deep || (d == 3 && degree == 6 && n >= 256 && cuda)
+        || (d == 4 && degree == 5 && n >= 256 && cuda && backward);
 }
 
 template<class T>
@@ -251,12 +253,27 @@ bool use_prefix_suffix_long(uint64_t batch, uint64_t dimension, uint64_t length,
         && degree >= 6 && degree <= 8 && (backward || degree == 8 || (degree == 7 && std::is_same_v<T, float>));
 }
 
+inline bool use_prefix_suffix_cpu_backward(uint64_t batch, uint64_t dimension, uint64_t segments, uint64_t degree) {
+    if (dimension <= 1) return false;
+    const uint64_t limit = dimension <= 8 && segments >= 128 ? 1ULL << 23 : 1ULL << 20;
+    const uint64_t width = tensor_width(dimension, degree, segments, limit);
+    if (!width) return false;
+    if (width >= (batch >= 8 ? 729ULL : 2048ULL)) return true;
+
+    // Use the size of the prefix and suffix scans to account for long, narrow paths.
+    uint64_t scan_elements = segments;
+    for (uint64_t k = 0; k < (degree + 1) / 2; ++k) scan_elements *= dimension;
+    return scan_elements >= (batch <= 32 && segments >= 128 ? 1152ULL : 2048ULL);
+}
+
 template<class T>
 bool use_prefix_suffix_cpu(uint64_t batch, uint64_t dimension, uint64_t length, uint64_t degree,
     bool backward, int cpu_jobs) {
     const uint64_t segments = length - 1;
     if (batch > 32 && (dimension > 4 || segments < 128 || degree < 6)) return false;
-    if (degree == 2) return dimension >= 4 && dimension <= 64 && segments >= 2048;
+    if (degree == 2)
+        return dimension >= 4 && dimension <= 64
+            && (segments >= 2048 || (!backward && dimension >= 32 && segments * dimension >= 4096));
     if (dimension > 32) return false;
     if (degree == 3 && dimension <= 24 && segments >= 256) {
         if (dimension >= 12 || (backward && dimension >= 4)) return true;
@@ -265,14 +282,14 @@ bool use_prefix_suffix_cpu(uint64_t batch, uint64_t dimension, uint64_t length, 
     const bool deep = dimension <= 8 && segments >= 128;
     const uint64_t width = tensor_width(dimension, degree, segments, deep ? 1ULL << 23 : 1ULL << 20);
     if (!width) return false;
+    if (backward)
+        return (batch >= 8 && width >= 729) || (std::is_same_v<T, float> && width >= 2048);
     if (batch > 32)
-        return degree >= (dimension == 2 ? 12 : dimension == 3 && !backward ? 7 : 6);
+        return degree >= (dimension == 2 ? 12 : dimension == 3 ? 7 : 6);
     const bool narrow_batch = dimension <= 3 || (dimension <= 8 && segments >= 64 && width > 4096)
         || (dimension == 8 && segments >= 96);
-    const uint64_t batch_width = backward ? 729 : (narrow_batch ? 4096 : 32768);
-    if (batch >= 8 && width >= batch_width) return true;
+    if (batch >= 8 && width >= (narrow_batch ? 4096ULL : 32768ULL)) return true;
     if (deep && (dimension == 3 || dimension == 4)) {
-        if (backward && degree >= 4) return true;
         if (dimension == 3 && degree == 7 && segments >= 256) {
             if constexpr (std::is_same_v<T, float>) return cpu_jobs != 1 || batch < 8 || segments >= 512;
             return segments <= 512 || (batch <= 8 && segments >= 1024);
@@ -280,7 +297,6 @@ bool use_prefix_suffix_cpu(uint64_t batch, uint64_t dimension, uint64_t length, 
         if (degree >= (dimension == 3 ? 8 : 6)) return true;
     }
     if (deep && dimension == 2 && degree >= 12) return true;
-    if (backward) return width >= 2048 && (std::is_same_v<T, float> || (deep && width >= 4096));
     return (deep && width >= 32768) || (std::is_same_v<T, float> && width >= 131072);
 }
 
@@ -294,6 +310,12 @@ bool use_prefix_suffix(int method, uint64_t ps_split, uint64_t batch, uint64_t d
         throw std::invalid_argument("A prefix length from 1 to degree requires the prefix-suffix method");
     if (method != automatic) return method == prefix_suffix;
     if (!batch || !dimension || degree < 2 || degree > 16 || length < 17) return false;
+    if (!cuda && backward && !correction_len && degree >= 4 && length <= 4097) {
+        if ((time_aug || lead_lag) && dimension > 6) return false;
+        const uint64_t multiplier = lead_lag ? 2 : 1;
+        return use_prefix_suffix_cpu_backward(batch, dimension * multiplier + time_aug,
+            (length - 1) * multiplier, degree);
+    }
     if (time_aug || lead_lag)
         return !correction_len && use_prefix_suffix_augmented<T>(batch, dimension, length, degree,
             time_aug, lead_lag, cuda, backward, cpu_jobs);
