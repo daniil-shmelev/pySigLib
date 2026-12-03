@@ -57,7 +57,7 @@ from ..branched_log_sig import (
     branched_log_sig as branched_log_sig_forward,
 )
 from ..data_handlers import _infer_correction_degree
-from ..sig_coef import sig_coef as sig_coef_forward
+from ..sig_coef import sig_coef as sig_coef_forward, _check_coef_method
 from ..sig_kernel import sig_kernel as sig_kernel_forward
 from ..sig_kernel import sig_kernel_gram as sig_kernel_gram_forward
 from ..sig_kernel import _parse_sig_kernel_method
@@ -83,7 +83,6 @@ from ..branched_sig_metrics import (
     expected_branched_sig_score as expected_branched_sig_score_forward,
     branched_sig_mmd as branched_sig_mmd_forward,
 )
-from ..words import word_to_idx
 from ..param_checks import check_type, check_non_neg, check_word_or_word_list, parse_dyadic_order, check_n_jobs
 from ..sig_length import sig_length as _sig_length, log_sig_length as _log_sig_length
 from ._ffi import (
@@ -91,6 +90,8 @@ from ._ffi import (
     ensure_registered,
     sig_backprop_ffi_call,
     sig_ffi_call,
+    sig_coef_ffi_call,
+    sig_coef_backprop_ffi_call,
     sig_combine_ffi_call,
     sig_combine_backprop_ffi_call,
     transform_path_ffi_call,
@@ -1628,8 +1629,29 @@ branched_sig_mmd.__doc__ = branched_sig_mmd_forward.__doc__
 
 
 # ---------------------------------------------------------------------------
-# sig_coef (pure JAX composition - compute sig then index)
+# sig_coef
 # ---------------------------------------------------------------------------
+
+@partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4, 5, 6, 7))
+def _sig_coef(path, words, time_aug, lead_lag, end_time, n_jobs, method, prefixes):
+    return sig_coef_ffi_call(path, words, time_aug, lead_lag, end_time, n_jobs, method, prefixes)
+
+
+def _sig_coef_fwd(path, words, time_aug, lead_lag, end_time, n_jobs, method, prefixes):
+    coefs = sig_coef_ffi_call(path, words, time_aug, lead_lag, end_time, n_jobs, method, prefixes)
+    return coefs, (path, coefs)
+
+
+def _sig_coef_bwd(words, time_aug, lead_lag, end_time, n_jobs, method, prefixes, residual, cotangent):
+    path, coefs = residual
+    grad = sig_coef_backprop_ffi_call(
+        path, coefs, cotangent, words, time_aug, lead_lag, end_time, n_jobs, method
+    )
+    return (grad,)
+
+
+_sig_coef.defvjp(_sig_coef_fwd, _sig_coef_bwd)
+
 
 def sig_coef(
     path,
@@ -1639,29 +1661,9 @@ def sig_coef(
     lead_lag: bool = False,
     end_time: float = 1.0,
     prefixes: bool = False,
+    method = "ps",
     n_jobs: int = 1,
 ):
-    """Compute signature coefficients at specific words using JAX.
-
-    Computes the full signature via ``sig()`` then extracts the requested
-    coefficients. This is fully differentiable through JAX autodiff.
-
-    :param path: Path or batch of paths, shape ``(length, dim)`` or ``(batch, length, dim)``.
-    :type path: jax.Array
-    :param words: Word or list of words, e.g. ``(1, 2)`` or ``[(0,), (1, 0)]``.
-    :type words: tuple[int, ...] | list[tuple[int, ...]]
-    :param time_aug: Whether to apply time augmentation.
-    :type time_aug: bool
-    :param lead_lag: Whether to apply lead-lag transformation.
-    :type lead_lag: bool
-    :param end_time: End time for time augmentation.
-    :type end_time: float
-    :param prefixes: If True, also return coefficients at all prefixes of each word.
-    :type prefixes: bool
-    :param n_jobs: Number of threads for CPU computation.
-    :type n_jobs: int
-    :return: Signature coefficients at the requested words.
-    """
     ensure_registered()
 
     path = jnp.asarray(path)
@@ -1677,20 +1679,16 @@ def sig_coef(
     aug_dim = _augmented_dim(dimension, time_aug, lead_lag)
 
     words = check_word_or_word_list(words, aug_dim, "words")
-
-    degree = max(len(w) for w in words)
-
-    sig_ = sig(path, degree, time_aug=time_aug, lead_lag=lead_lag,
-               end_time=end_time, method="horner", scalar_term=True, n_jobs=n_jobs)
-
-    idx = []
-    for w in words:
-        if prefixes:
-            for k in range(1, len(w) + 1):
-                idx.append(word_to_idx(w[:k], aug_dim, degree, scalar_term=True))
-        else:
-            idx.append(word_to_idx(w, aug_dim, degree, scalar_term=True))
-    return sig_[..., jnp.array(idx)]
+    method_code = _check_coef_method(method)
+    if not words:
+        raise ValueError("words must be a non-empty list of multi-indices.")
+    words = tuple(tuple(w) for w in words)
+    coefs = _sig_coef(path, words, time_aug, lead_lag, end_time, n_jobs, method_code,
+                      prefixes or method != "ps")
+    if prefixes or method == "ps":
+        return coefs
+    offsets = np.cumsum([max(len(w), 1) for w in words]) - 1
+    return coefs[..., jnp.asarray(offsets)]
 
 
 sig_coef.__doc__ = sig_coef_forward.__doc__
