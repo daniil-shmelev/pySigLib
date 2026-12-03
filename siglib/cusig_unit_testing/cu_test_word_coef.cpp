@@ -28,7 +28,7 @@ TEST(PrefixSuffixCoefficientCuda, Identity) {
     const uint64_t degrees[] = {0, 1}, word = 0;
     CudaBuf<float> path(3 * sizeof(float)), out(6 * sizeof(float));
     for (int method : {0, 1}) for (uint64_t length : {0, 1}) {
-        ASSERT_EQ(sig_coef_method_cuda_f(path.get(), out.get(), &word, 2,
+        ASSERT_EQ(sig_coef_cuda_f(path.get(), out.get(), &word, 2,
             degrees, 3, 1, length, true, false, false, 1.f, method), 0);
         float result[6];
         ASSERT_EQ(cudaMemcpy(result, out.get(), sizeof(result), cudaMemcpyDeviceToHost), cudaSuccess);
@@ -52,14 +52,11 @@ TEST(PrefixSuffixCoefficientCuda, AllPrefixAdjoints) {
     CudaBuf<double> g(length * sizeof(double)), d(4 * sizeof(double));
     ASSERT_EQ(cudaMemcpyAsync(x.get(), path.data(), length * sizeof(double), cudaMemcpyHostToDevice, stream), cudaSuccess);
     ASSERT_EQ(cudaMemcpyAsync(d.get(), seeds, sizeof(seeds), cudaMemcpyHostToDevice, stream), cudaSuccess);
-    CudaBuf<uint64_t> device_word(sizeof(word)), device_degree(sizeof(degree));
-    ASSERT_EQ(cudaMemcpyAsync(device_word.get(), word, sizeof(word), cudaMemcpyHostToDevice, stream), cudaSuccess);
-    ASSERT_EQ(cudaMemcpyAsync(device_degree.get(), &degree, sizeof(degree), cudaMemcpyHostToDevice, stream), cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     for (int method : {0, 1}) {
-        ASSERT_EQ(sig_coef_method_cuda_d(x.get(), out.get(), word, 1, &degree, 1, 1, length,
+        ASSERT_EQ(sig_coef_cuda_d(x.get(), out.get(), word, 1, &degree, 1, 1, length,
             true, false, false, 1., method), 0);
-        ASSERT_EQ(sig_coef_backprop_method_cuda_d(x.get(), g.get(), out.get(), d.get(), word, 1, &degree,
+        ASSERT_EQ(sig_coef_backprop_cuda_d(x.get(), g.get(), out.get(), d.get(), word, 1, &degree,
             1, 1, length, false, false, 1., method), 0);
         double coefficients[4];
         ASSERT_EQ(cudaMemcpy(coefficients, out.get(), sizeof(coefficients), cudaMemcpyDeviceToHost), cudaSuccess);
@@ -69,8 +66,8 @@ TEST(PrefixSuffixCoefficientCuda, AllPrefixAdjoints) {
         EXPECT_NEAR(gradient.back(), -gradient.front(), 1e-10);
         for (uint64_t i = 1; i + 1 < length; ++i) EXPECT_NEAR(gradient[i], 0., 1e-10);
     }
-    ASSERT_EQ(sig_coef_cuda_d(x.get(), out.get(), device_word.get(), 1, device_degree.get(), 1, 1, length, true), 0);
-    ASSERT_EQ(sig_coef_backprop_cuda_d(x.get(), g.get(), out.get(), d.get(), device_word.get(), 1, device_degree.get(), 1, 1, length), 0);
+    ASSERT_EQ(sig_coef_cuda_d(x.get(), out.get(), word, 1, &degree, 1, 1, length, true), 0);
+    ASSERT_EQ(sig_coef_backprop_cuda_d(x.get(), g.get(), out.get(), d.get(), word, 1, &degree, 1, 1, length), 0);
     std::vector<double> default_gradient(length);
     ASSERT_EQ(cudaMemcpy(default_gradient.data(), g.get(), length * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
     for (uint64_t i = 0; i < length; ++i) EXPECT_NEAR(default_gradient[i], gradient[i], 1e-10);
@@ -83,9 +80,9 @@ TEST(PrefixSuffixCoefficientCuda, InvalidMethod) {
     const uint64_t word = 0, degree = 1;
     CudaBuf<float> path(2 * sizeof(float)), out(sizeof(float)), gradient(2 * sizeof(float));
     for (int method : {-1, 2, 3, 4, 5, 6}) {
-        EXPECT_NE(sig_coef_method_cuda_f(path.get(), out.get(), &word, 1, &degree, 1, 1, 2,
+        EXPECT_NE(sig_coef_cuda_f(path.get(), out.get(), &word, 1, &degree, 1, 1, 2,
             true, false, false, 1.f, method), 0);
-        EXPECT_NE(sig_coef_backprop_method_cuda_f(path.get(), gradient.get(), out.get(), out.get(), &word, 1, &degree,
+        EXPECT_NE(sig_coef_backprop_cuda_f(path.get(), gradient.get(), out.get(), out.get(), &word, 1, &degree,
             1, 1, 2, false, false, 1.f, method), 0);
     }
 }
@@ -107,18 +104,15 @@ TEST(PrefixSuffixCoefficientCuda, TerminalWordGradients) {
             adjoints[i] = expanded[(i + 1) * s.degree - 1] = random(rng);
         CudaBuf<double> x(total * sizeof(double)), g(total * sizeof(double)), y(expanded.size() * sizeof(double));
         CudaBuf<double> a(adjoints.size() * sizeof(double)), full(expanded.size() * sizeof(double));
-        CudaBuf<uint64_t> letters(indices.size() * sizeof(uint64_t)), lens(s.words * sizeof(uint64_t));
         ASSERT_EQ(cudaMemcpy(x.get(), path.data(), total * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
         ASSERT_EQ(cudaMemcpy(a.get(), adjoints.data(), adjoints.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
         ASSERT_EQ(cudaMemcpy(full.get(), expanded.data(), expanded.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(letters.get(), indices.data(), indices.size() * sizeof(uint64_t), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(lens.get(), degrees.data(), s.words * sizeof(uint64_t), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(sig_coef_method_cuda_d(x.get(), y.get(), indices.data(), s.words, degrees.data(), s.batch, dim, length, false, false, false, 1., 1), 0);
-        ASSERT_EQ(sig_coef_backprop_method_cuda_d(x.get(), g.get(), nullptr, a.get(), indices.data(), s.words, degrees.data(), s.batch, dim, length, false, false, 1., 1), 0);
+        ASSERT_EQ(sig_coef_cuda_d(x.get(), y.get(), indices.data(), s.words, degrees.data(), s.batch, dim, length, false, false, false, 1., 1), 0);
+        ASSERT_EQ(sig_coef_backprop_cuda_d(x.get(), g.get(), nullptr, a.get(), indices.data(), s.words, degrees.data(), s.batch, dim, length, false, false, 1., 1), 0);
         std::vector<double> actual(total), expected(total);
         ASSERT_EQ(cudaMemcpy(actual.data(), g.get(), total * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
-        ASSERT_EQ(sig_coef_cuda_d(x.get(), y.get(), letters.get(), s.words, lens.get(), s.batch, dim, length, true), 0);
-        ASSERT_EQ(sig_coef_backprop_cuda_d(x.get(), g.get(), y.get(), full.get(), letters.get(), s.words, lens.get(), s.batch, dim, length), 0);
+        ASSERT_EQ(sig_coef_cuda_d(x.get(), y.get(), indices.data(), s.words, degrees.data(), s.batch, dim, length, true, false, false, 1., 0), 0);
+        ASSERT_EQ(sig_coef_backprop_cuda_d(x.get(), g.get(), y.get(), full.get(), indices.data(), s.words, degrees.data(), s.batch, dim, length, false, false, 1., 0), 0);
         ASSERT_EQ(cudaMemcpy(expected.data(), g.get(), total * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
         double scale = 0., error = 0.;
         for (unsigned i = 0; i < total; ++i) {

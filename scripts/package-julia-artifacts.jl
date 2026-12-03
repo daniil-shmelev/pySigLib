@@ -43,9 +43,21 @@ mktempdir() do runtime
                 mkpath(licenses)
                 cp(joinpath(@__DIR__, "..", "LICENSE"), joinpath(licenses, "LICENSE"); force=true)
                 cp(joinpath(runtime, "LICENSE"), joinpath(licenses, "NVIDIA-CUDA-LICENSE.txt"); force=true)
-                if wheel_tag == "win_amd64"
+                windows = wheel_tag == "win_amd64"
+                platform = windows ? wheel_tag : "manylinux_2_27_x86_64"
+                blas = "nvidia_cublas_cu12-12.9.1.4"
+                run(`python3 -m pip download --no-deps --only-binary=:all: --platform $platform -d $runtime nvidia-cublas-cu12==12.9.1.4`)
+                blas_wheel = joinpath(runtime, "$blas-py3-none-$platform.whl")
+                checksum = windows ? "1e5fee10662e6e52bd71dec533fbbd4971bb70a5f24f3bc3793e5c2e9dc640bf" : "453611eb21a7c1f2c2156ed9f3a45b691deda0440ec550860290dc901af5b4c2"
+                bytes2hex(open(sha256, blas_wheel)) == checksum || error("cuBLAS wheel checksum mismatch")
+                open(joinpath(licenses, "NVIDIA-cuBLAS-LICENSE.txt"), "w") do io
+                    run(pipeline(`unzip -p $blas_wheel $(blas).dist-info/licenses/License.txt`, stdout=io))
+                end
+                if windows
+                    run(`unzip -q -j $blas_wheel nvidia/cublas/bin/cublas64_12.dll nvidia/cublas/bin/cublasLt64_12.dll -d $(joinpath(root, package))`)
                     cp(joinpath(runtime, "cudart64_12.dll"), joinpath(root, package, "cudart64_12.dll"); force=true)
                 else
+                    run(`unzip -q $blas_wheel nvidia/cublas/lib/libcublas.so.12 nvidia/cublas/lib/libcublasLt.so.12 -d $root`)
                     # auditwheel already bundled and renamed the Linux runtime.
                     any(endswith(".so.12.9.79"), readdir(joinpath(root, "pysiglib_cuda.libs"))) || error("Update the CUDA runtime pin with release.yml")
                 end

@@ -572,6 +572,8 @@ jobs:
           $sourceDir = Join-Path $env:GITHUB_WORKSPACE "plugins/cuda"
           $buildDir = Join-Path $env:GITHUB_WORKSPACE "build_cuda_cpp_tests"
           $cusigDll = (& python -c "import importlib.metadata as m; print(m.distribution('pysiglib-cuda').locate_file('pysiglib_cuda/cusig.dll'))").Trim()
+          $cublasBin = (& python -c "import importlib.metadata as m; print(m.distribution('nvidia-cublas-cu12').locate_file('nvidia/cublas/bin'))").Trim()
+          $env:PATH = "$cublasBin;$env:PATH"
           $cusigImportLib = (Get-ChildItem cusig-import-library -Recurse -File -Filter cusig.lib | Select-Object -First 1).FullName
           if (-not (Test-Path -LiteralPath $cusigDll)) { throw "cusig.dll not found: $cusigDll" }
           if (-not (Test-Path -LiteralPath $cusigImportLib)) { throw "cusig.lib not found: $cusigImportLib" }
@@ -729,6 +731,20 @@ jobs:
             size=$(du -h "$f" | cut -f1)
             echo "$size  $(basename "$f")"
           done
+      - name: Verify CUDA wheels use the NVIDIA cuBLAS dependency
+        shell: python
+        run: |
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          for wheel in Path("dist").glob("pysiglib_cuda-*.whl"):
+              with ZipFile(wheel) as archive:
+                  names = archive.namelist()
+                  metadata = BytesParser().parsebytes(archive.read(next(n for n in names if n.endswith(".dist-info/METADATA"))))
+                  assert any(req.startswith("nvidia-cublas-cu12") for req in metadata.get_all("Requires-Dist", [])), wheel
+                  bundled = [n for n in names if Path(n).name.lower().startswith(("cublas", "libcublas"))]
+                  assert not bundled, (wheel, bundled)
       - uses: actions/upload-artifact@v7
         with:
           name: all-wheels

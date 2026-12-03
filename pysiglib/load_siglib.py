@@ -77,7 +77,6 @@ CPSIG = _load_native_lib(DIR_, 'cpsig')
 CUSIG = None
 BUILT_WITH_CUDA = False
 PYSIGLIB_CUDA_DIR = None
-_CUDA_BLAS_LIBRARIES = []
 try:
     import pysiglib_cuda as _cuda_plugin
 except ImportError:
@@ -102,15 +101,21 @@ if _cuda_plugin is not None:
         )
     PYSIGLIB_CUDA_DIR = os.path.dirname(_cuda_plugin.__file__)
     try:
-        if SYSTEM == 'Windows':
-            for _prefix in ('cublasLt64_', 'cublas64_'):
-                for _name in sorted(os.listdir(PYSIGLIB_CUDA_DIR)):
-                    if _name.startswith(_prefix) and _name.endswith('.dll'):
-                        _CUDA_BLAS_LIBRARIES.append(ctypes.CDLL(os.path.join(PYSIGLIB_CUDA_DIR, _name), winmode=0))
         CUSIG = _load_native_lib(PYSIGLIB_CUDA_DIR, 'cusig')
-        BUILT_WITH_CUDA = True
     except OSError:
-        pass
+        # The NVIDIA wheel may be in a different site-packages directory.
+        from importlib.metadata import distribution, PackageNotFoundError
+        try:
+            _blas_dir = distribution("nvidia-cublas-cu12").locate_file("nvidia/cublas")
+            if SYSTEM == 'Windows':
+                _blas_dll_directory = os.add_dll_directory(str(_blas_dir / 'bin'))
+            elif SYSTEM == 'Linux':
+                _blas_lt = ctypes.CDLL(str(_blas_dir / 'lib' / 'libcublasLt.so.12'))
+                _blas = ctypes.CDLL(str(_blas_dir / 'lib' / 'libcublas.so.12'))
+            CUSIG = _load_native_lib(PYSIGLIB_CUDA_DIR, 'cusig')
+        except (PackageNotFoundError, OSError):
+            pass
+    BUILT_WITH_CUDA = CUSIG is not None
 
 if hasattr(CPSIG, "cpsig_last_error_message"):
     CPSIG.cpsig_last_error_message.argtypes = ()
@@ -247,13 +252,13 @@ CPSIG_SIG_COMBINE_BACKPROP = _bind_float_pair(
 )
 
 CPSIG_SIG_COEF = _bind_float_pair(
-    CPSIG, "sig_coef_method",
+    CPSIG, "sig_coef",
     lambda T: (POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64, POINTER(c_uint64), c_uint64, c_uint64,
                c_uint64, c_bool, c_bool, T, c_bool, c_int, c_int),
 )
 
 CPSIG_SIG_COEF_BACKPROP = _bind_float_pair(
-    CPSIG, "sig_coef_backprop_method",
+    CPSIG, "sig_coef_backprop",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64,
                POINTER(c_uint64), c_uint64, c_uint64, c_uint64, c_bool, c_bool, T, c_int, c_int),
 )
@@ -480,13 +485,13 @@ CUSIG_SIG_COMBINE_BACKPROP = _bind_float_pair(
 )
 
 CUSIG_SIG_COEF = _bind_float_pair(
-    CUSIG, "sig_coef_method_cuda",
+    CUSIG, "sig_coef_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64, POINTER(c_uint64), c_uint64, c_uint64,
                c_uint64, c_bool, c_bool, c_bool, T, c_int),
 )
 
 CUSIG_SIG_COEF_BACKPROP = _bind_float_pair(
-    CUSIG, "sig_coef_backprop_method_cuda",
+    CUSIG, "sig_coef_backprop_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64,
                POINTER(c_uint64), c_uint64, c_uint64, c_uint64, c_bool, c_bool, T, c_int),
 )

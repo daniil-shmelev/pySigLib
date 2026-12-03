@@ -566,7 +566,7 @@ void example_batch_sig_coef(
 
     std::vector<double> out(batch_size * num_idx);
 
-    time_function(num_runs, sig_coef_method_d, path.data(), out.data(), multi_idx.data(), degrees.size(), degrees.data(), batch_size, dimension, length, time_aug, lead_lag, end_time, false, n_jobs, 0);
+    time_function(num_runs, sig_coef_d, path.data(), out.data(), multi_idx.data(), degrees.size(), degrees.data(), batch_size, dimension, length, time_aug, lead_lag, end_time, false, n_jobs, 0);
 }
 
 void example_batch_sig_coef_backprop(
@@ -597,7 +597,7 @@ void example_batch_sig_coef_backprop(
     std::vector<double> coefs(batch_size * prefix_coef_size);
     std::vector<double> derivs(batch_size * prefix_coef_size);
 
-    time_function(num_runs, sig_coef_backprop_method_d, path.data(), out.data(), coefs.data(), derivs.data(), multi_idx.data(), degrees.size(), degrees.data(), batch_size, dimension, length, time_aug, lead_lag, end_time, n_jobs, 0);
+    time_function(num_runs, sig_coef_backprop_d, path.data(), out.data(), coefs.data(), derivs.data(), multi_idx.data(), degrees.size(), degrees.data(), batch_size, dimension, length, time_aug, lead_lag, end_time, n_jobs, 0);
 }
 
 static std::vector<uint64_t> branched_sig_coef_tree_data_(
@@ -827,7 +827,7 @@ void example_batch_sig_coef_cuda_d(
     // Copy to device
     cudaMemcpy(d_path, path.data(), sizeof(double) * path_size, cudaMemcpyHostToDevice);
 
-    time_function(num_runs, sig_coef_method_cuda_d, d_path, d_out, multi_idx.data(), num_idx, degrees.data(), batch_size, dimension, length, false, false, false, 1., 0);
+    time_function(num_runs, sig_coef_cuda_d, d_path, d_out, multi_idx.data(), num_idx, degrees.data(), batch_size, dimension, length, false, false, false, 1., 0);
 
     cudaFree(d_path);
     cudaFree(d_out);
@@ -872,7 +872,7 @@ void example_batch_sig_coef_backprop_cuda_d(
     cudaMemcpy(d_coefs, coefs.data(), sizeof(double) * coefs.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(d_derivs, derivs.data(), sizeof(double) * derivs.size(), cudaMemcpyHostToDevice);
 
-    time_function(num_runs, sig_coef_backprop_method_cuda_d, d_path, d_out, d_coefs, d_derivs, multi_idx.data(), num_idx, degrees.data(), batch_size, dimension, length, false, false, 1., 0);
+    time_function(num_runs, sig_coef_backprop_cuda_d, d_path, d_out, d_coefs, d_derivs, multi_idx.data(), num_idx, degrees.data(), batch_size, dimension, length, false, false, 1., 0);
 
     cudaFree(d_path);
     cudaFree(d_out);
@@ -1187,20 +1187,20 @@ void profile_coefficient(const std::string& directory, const std::map<std::strin
         load_cpsig(directory);
         get_cpsig_fn_ptrs();
     }
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_method_f_fn, sig_coef_method_d_fn> cpu_forward;
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_backprop_method_f_fn, sig_coef_backprop_method_d_fn> cpu_backward;
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_method_cuda_f_fn, sig_coef_method_cuda_d_fn> cuda_forward;
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_backprop_method_cuda_f_fn, sig_coef_backprop_method_cuda_d_fn> cuda_backward;
+    std::conditional_t<std::is_same_v<T, float>, sig_coef_f_fn, sig_coef_d_fn> cpu_forward;
+    std::conditional_t<std::is_same_v<T, float>, sig_coef_backprop_f_fn, sig_coef_backprop_d_fn> cpu_backward;
+    std::conditional_t<std::is_same_v<T, float>, sig_coef_cuda_f_fn, sig_coef_cuda_d_fn> cuda_forward;
+    std::conditional_t<std::is_same_v<T, float>, sig_coef_backprop_cuda_f_fn, sig_coef_backprop_cuda_d_fn> cuda_backward;
     if constexpr (std::is_same_v<T, float>) {
-        cpu_forward = sig_coef_method_f;
-        cpu_backward = sig_coef_backprop_method_f;
-        cuda_forward = sig_coef_method_cuda_f;
-        cuda_backward = sig_coef_backprop_method_cuda_f;
+        cpu_forward = sig_coef_f;
+        cpu_backward = sig_coef_backprop_f;
+        cuda_forward = sig_coef_cuda_f;
+        cuda_backward = sig_coef_backprop_cuda_f;
     } else {
-        cpu_forward = sig_coef_method_d;
-        cpu_backward = sig_coef_backprop_method_d;
-        cuda_forward = sig_coef_method_cuda_d;
-        cuda_backward = sig_coef_backprop_method_cuda_d;
+        cpu_forward = sig_coef_d;
+        cpu_backward = sig_coef_backprop_d;
+        cuda_forward = sig_coef_cuda_d;
+        cuda_backward = sig_coef_backprop_cuda_d;
     }
     const bool save_prefixes = method == 0 && phase != "forward";
     std::vector<T> path(batch * (n + 1) * d), out(batch * words), grad(path.size());

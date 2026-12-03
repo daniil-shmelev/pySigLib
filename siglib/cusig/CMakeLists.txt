@@ -167,6 +167,9 @@ if(MSVC)
 endif()
 
 target_link_libraries(cusig PRIVATE CUDA::cudart CUDA::cublas pysiglib_preparation)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_property(TARGET cusig APPEND PROPERTY INSTALL_RPATH "$ORIGIN/../nvidia/cublas/lib")
+endif()
 get_target_property(_pysiglib_cublas_library CUDA::cublas IMPORTED_LOCATION)
 get_filename_component(_pysiglib_cublas_libdir "${_pysiglib_cublas_library}" DIRECTORY)
 find_path(PYSIGLIB_CUBLAS_INCLUDE_DIR cublas_v2.h
@@ -212,16 +215,4 @@ find_file(PYSIGLIB_CUDA_LICENSE EULA.txt
     HINTS "${CUDAToolkit_BIN_DIR}/.." "${CUDAToolkit_LIBRARY_ROOT}" "${CUDAToolkit_TARGET_DIR}/../..")
 if(PYSIGLIB_CUDA_LICENSE)
     install(FILES "${PYSIGLIB_CUDA_LICENSE}" DESTINATION "${CUSIG_INSTALL_DESTINATION}/licenses" RENAME CUDA-EULA.txt)
-endif()
-
-if(WIN32)
-    # The cuBLAS DLL depends on cuBLASLt.
-    foreach(_blas_name cublas cublasLt)
-        find_file(_pysiglib_${_blas_name}_dll
-            NAMES "${_blas_name}64_${CUDAToolkit_VERSION_MAJOR}.dll"
-            HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)
-        install(FILES "${_pysiglib_${_blas_name}_dll}" DESTINATION ${CUSIG_INSTALL_DESTINATION})
-        add_custom_command(TARGET cusig POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_pysiglib_${_blas_name}_dll}" "$<TARGET_FILE_DIR:cusig>")
-    endforeach()
 endif()
