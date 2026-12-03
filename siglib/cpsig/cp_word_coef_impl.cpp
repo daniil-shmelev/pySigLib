@@ -67,9 +67,20 @@ void word_cpu_entry(const T* path, T* out, const T* coefs, const T* deriv, const
             if constexpr (Backward) std::fill_n(out + b * stride, stride, T(0));
             for (uint64_t w = 0; w < num_words; ++w) {
                 const uint64_t pos = b * words.width + words.packed[2 * num_words + w];
+                const uint64_t* word = words.word(w);
+                const T* weights = Backward ? deriv + (coefs ? pos : b * num_words + w) : nullptr;
+                if (length > 1 && degrees[w] > pc::normal_factorial_degree<T> &&
+                    std::all_of(word + 1, word + degrees[w], [&](uint64_t c) { return c == word[0]; })) {
+                    const T* x = path + b * stride;
+                    bool finite = true;
+                    if (word[0] < dimension * (lead_lag ? 2 : 1))
+                        for (uint64_t t = word[0] % dimension; t < stride; t += dimension)
+                            finite = finite && pc::ScalarOps<T>::finite(x[t]);
+                    if (finite && pc::axis_word<T, Backward>(x, out + (Backward ? b * stride : pos), weights,
+                        word, degrees[w], dimension, length, prefixes, !coefs, time_aug, lead_lag, end_time, [](T* dst, T v) { *dst += v; })) continue;
+                }
                 pc::horner_word<Backward>(path + b * stride, out + (Backward ? b * stride : pos),
-                    coefs ? coefs + pos : nullptr, Backward ? deriv + (coefs ? pos : b * num_words + w) : nullptr,
-                    words.word(w), degrees[w], dimension, length, time_aug, lead_lag, end_time, prefixes, !coefs,
+                    coefs ? coefs + pos : nullptr, weights, word, degrees[w], dimension, length, time_aug, lead_lag, end_time, prefixes, !coefs,
                     scratch.data(), [](T* dst, T v) { *dst += v; });
             }
         }

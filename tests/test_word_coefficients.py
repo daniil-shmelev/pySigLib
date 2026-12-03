@@ -211,7 +211,7 @@ def test_prefix_suffix_generic_cpu_and_workspace(monkeypatch):
 @pytest.mark.skipif("cuda" not in AVAILABLE_DEVICES, reason="CUDA required")
 @pytest.mark.parametrize("method", ["horner", "ps"])
 @pytest.mark.parametrize("words", [[(0, 1, 2), (2, 2)], [(0, 1, 2), (2, 2, 1)], [(0, 1) * 8, (2,) * 11]])
-def test_prefix_suffix_nondefault_stream_and_limit(method, words):
+def test_prefix_suffix_nondefault_stream(method, words):
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         x = torch.randn((4, 70, 3), device="cuda", dtype=torch.float64) * .03
@@ -222,8 +222,6 @@ def test_prefix_suffix_nondefault_stream_and_limit(method, words):
     cpu = x.detach().cpu().requires_grad_()
     torch_api.sig_coef(cpu, words, method="ps").sum().backward()
     torch.testing.assert_close(x.grad.cpu(), cpu.grad, rtol=1e-10, atol=1e-11)
-    with pytest.raises(Exception, match="20"):
-        pysiglib.sig_coef(x, (0,) * 21, method=method)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -494,3 +492,117 @@ def test_terminal_jax_vjp(jax_device):
     ref = pysiglib.sig_coef_backprop(x, words, expected, seeds, method="ps")
     np.testing.assert_allclose(result, expected, atol=1e-12)
     np.testing.assert_allclose(pullback(seeds)[0], ref, atol=1e-12)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype,small,big", [(torch.float32, -37, 32), (torch.float64, -270, 260)])
+@pytest.mark.parametrize("prefixes", [False, True])
+def test_single_segment_scaled_products(device, dtype, small, big, prefixes):
+    step = [Fraction(2) ** small, Fraction(2) ** big, Fraction(0)]
+    path = torch.tensor([[0., 0., 0.], list(map(float, step))], dtype=dtype, device=device, requires_grad=True)
+    words = [(0,) * 4 + (1,) * 4, (0,) * 4 + (2,) + (1,) * 4, (1,) * 4 + (0,) * 4]
+    dy = torch.zeros(sum(map(len, words)) if prefixes else len(words), dtype=dtype, device=device)
+    last = np.cumsum(list(map(len, words))) - 1 if prefixes else np.arange(len(words))
+    dy[last.tolist()] = 1
+    y = torch_api.sig_coef(path, words, prefixes=prefixes)
+    grad, = torch.autograd.grad(y, path, dy)
+    endpoint = [Fraction(0)] * 3
+    for w, idx in zip(words, last):
+        factors = [step[c] for c in w]
+        expected = np.prod(factors) / factorial(len(w))
+        assert y[idx].item() == pytest.approx(float(expected), rel=2e-6, abs=0)
+        for i, c in enumerate(w):
+            endpoint[c] += np.prod(factors[:i] + factors[i+1:]) / factorial(len(w))
+    expected = torch.tensor(list(map(float, endpoint)), dtype=dtype, device=device)
+    torch.testing.assert_close(grad, torch.stack((-expected, expected)), rtol=2e-6, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_single_segment_nonfinite_product(device):
+    x = torch.tensor([[0., 0.], [0., float("inf")]], device=device)
+    y = pysiglib.sig_coef(x, (0, 1), prefixes=True)
+    assert y[0] == 0
+    assert torch.isnan(y[1])
+
+
+@pytest.mark.parametrize("prefixes", [False, True])
+def test_deep_axis_in_mixed_list(prefixes):
+    x = np.array([[0., 0.], [-70., .5], [-130., 1.]], dtype=np.float32)
+    axis = (0,) * 293
+    words = [(0, 1), axis, ()]
+    single = pysiglib.sig_coef(x, axis, prefixes=prefixes)
+    mixed = pysiglib.sig_coef(x, words, prefixes=prefixes)
+    start = 2 if prefixes else 1
+    np.testing.assert_array_equal(mixed[start:-1], single)
+    seeds = np.zeros_like(mixed)
+    seeds[-2] = 1
+    grad = pysiglib.sig_coef_backprop(x, words, mixed, seeds)
+    reference = pysiglib.sig_coef_backprop(x, axis, single, seeds[start:-1].copy())
+    np.testing.assert_array_equal(grad, reference)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("method", ["ps", "horner"])
+def test_mismatched_coefficient_seeds(device, method):
+    x = torch.ones((3, 2), device=device)
+    coefs = pysiglib.sig_coef(x, (0, 1), prefixes=method == "horner", method=method)
+    seeds = torch.ones(coefs.shape[-1] + 1, device=device)
+    with pytest.raises(ValueError, match="same shape"):
+        pysiglib.sig_coef_backprop(x, (0, 1), coefs, seeds, method=method)
+
+
+@pytest.mark.skipif("cuda" not in AVAILABLE_DEVICES, reason="CUDA required")
+@pytest.mark.parametrize("device", ["cpu", "cuda:0", "cuda:1"])
+@pytest.mark.parametrize("method", ["ps", "horner"])
+def test_coefficient_cuda_placement(device, method):
+    if device == "cuda:1" and torch.cuda.device_count() < 2:
+        pytest.skip("Second CUDA device required")
+    with torch.cuda.device(0), torch.device("cuda"):
+        path = torch.tensor([[0., 0.], [2., 3.]], device=device, requires_grad=True)
+        y = torch_api.sig_coef(path, (0, 1), method=method)
+        assert y.device == path.device
+        grad, = torch.autograd.grad(y.sum(), path)
+        assert grad.device == path.device
+        torch.testing.assert_close(y.cpu(), torch.tensor([3.], device="cpu"))
+        torch.testing.assert_close(grad.cpu(), torch.tensor([[-1.5, -1.], [1.5, 1.]], device="cpu"))
+
+
+@pytest.mark.parametrize("method", ["ps", "horner"])
+@pytest.mark.parametrize("prefixes", [False, True])
+def test_deep_jax_coefficient(jax_device, method, prefixes):
+    import jax
+    import pysiglib.jax_api as api
+    jax.config.update("jax_enable_x64", True)
+    x = np.linspace(0., 1., 5)[:, None]
+    words = [(), (0,) * 21]
+    f = jax.jit(lambda p: api.sig_coef(p, words, method=method, prefixes=prefixes)[-1])
+    y, grad = jax.value_and_grad(f)(x)
+    np.testing.assert_allclose(y, 1 / factorial(21), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(grad[:, 0], np.array([-1., 0., 0., 0., 1.]) / factorial(20),
+                               atol=1e-30)
+
+
+@pytest.mark.skipif("cuda" not in AVAILABLE_DEVICES, reason="CUDA required")
+@pytest.mark.parametrize("method", ["ps", "horner"])
+@pytest.mark.parametrize("prefixes", [True, False])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("workspace", [1450, 2048, 65536])
+def test_deep_cuda_word_workspace(method, prefixes, dtype, workspace, monkeypatch):
+    rng = np.random.default_rng(105)
+    paths = rng.uniform(.05, .24, size=(3, 6, 2)).cumsum(axis=1).astype(dtype)
+    direction = rng.normal(size=paths.shape)
+    gpu = torch.tensor(paths, device="cuda", requires_grad=True)
+    word = (0, 2) * 12
+    words = [(), word, (1,)]
+    options = dict(method=method, prefixes=prefixes, time_aug=True)
+    monkeypatch.setenv("PYSIGLIB_COEFFICIENT_WORKSPACE_BYTES", str(workspace))
+    actual = torch_api.sig_coef(gpu, words, **options)[:, -2]
+    grad, = torch.autograd.grad(actual.sum(), gpu)
+    eps = 1e-24
+    clock = np.linspace(0., 1., paths.shape[1])
+    expected = np.array([chen_prefixes(np.column_stack((p, clock)), [word])[-1]
+                         for p in paths + 1j * eps * direction])
+    tol = 2e-4 if dtype == np.float32 else 2e-11
+    np.testing.assert_allclose(actual.detach().cpu(), expected.real, rtol=tol, atol=0)
+    np.testing.assert_allclose((grad.cpu().numpy() * direction).sum(axis=(1, 2)), expected.imag / eps,
+                               rtol=tol, atol=0)

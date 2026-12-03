@@ -247,13 +247,13 @@ CPSIG_SIG_COMBINE_BACKPROP = _bind_float_pair(
 )
 
 CPSIG_SIG_COEF = _bind_float_pair(
-    CPSIG, "sig_coef",
+    CPSIG, "sig_coef_method",
     lambda T: (POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64, POINTER(c_uint64), c_uint64, c_uint64,
                c_uint64, c_bool, c_bool, T, c_bool, c_int, c_int),
 )
 
 CPSIG_SIG_COEF_BACKPROP = _bind_float_pair(
-    CPSIG, "sig_coef_backprop",
+    CPSIG, "sig_coef_backprop_method",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64,
                POINTER(c_uint64), c_uint64, c_uint64, c_uint64, c_bool, c_bool, T, c_int, c_int),
 )
@@ -480,13 +480,13 @@ CUSIG_SIG_COMBINE_BACKPROP = _bind_float_pair(
 )
 
 CUSIG_SIG_COEF = _bind_float_pair(
-    CUSIG, "sig_coef_cuda",
+    CUSIG, "sig_coef_method_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64, POINTER(c_uint64), c_uint64, c_uint64,
                c_uint64, c_bool, c_bool, c_bool, T, c_int),
 )
 
 CUSIG_SIG_COEF_BACKPROP = _bind_float_pair(
-    CUSIG, "sig_coef_backprop_cuda",
+    CUSIG, "sig_coef_backprop_method_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64,
                POINTER(c_uint64), c_uint64, c_uint64, c_uint64, c_bool, c_bool, T, c_int),
 )

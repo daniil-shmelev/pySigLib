@@ -432,36 +432,6 @@ bool striped_word(const uint64_t* word, unsigned m, unsigned n, const T* dx, T* 
     return true;
 }
 
-template<class T>
-constexpr unsigned normal_factorial_degree = std::is_same_v<T, float> ? 33 : 170;
-
-// A deep axis word can have a finite endpoint even when an intermediate power overflows.
-template<bool Backward, class T>
-T scaled_axis_cpu(T dx, uint64_t degree, const T* seeds, T* output, bool all_prefixes) {
-    auto shifted = [](double value, int64_t exponent) {
-        return std::scalbn(value, int(std::clamp<int64_t>(exponent, -2048, 2048)));
-    };
-    int dx_exponent = 0, shift = 0;
-    const double step = std::frexp(double(dx), &dx_exponent);
-    double value = std::frexp(Backward ? double(seeds[all_prefixes ? degree - 1 : 0]) : 1., &shift);
-    int64_t exponent = shift;
-    const uint64_t count = Backward ? degree - 1 : degree;
-    for (uint64_t k = 1; k <= count; ++k) {
-        const uint64_t j = Backward ? degree - k : k;
-        value = std::frexp(value * (step / double(j)), &shift);
-        exponent += dx_exponent + shift;
-        if constexpr (Backward) {
-            if (all_prefixes && seeds[j - 1] != T(0)) {
-                const double seed = std::frexp(double(seeds[j - 1]), &shift);
-                const int64_t shared = value == 0 ? shift : std::max<int64_t>(exponent, shift);
-                value = shifted(value, exponent - shared) + shifted(seed, shift - shared);
-                exponent = shared;
-            }
-        } else if (all_prefixes) output[j - 1] = T(shifted(value, exponent));
-    }
-    return T(shifted(value, exponent));
-}
-
 template<class T, bool Backward>
 bool axis_cpu_words(const T* path, T* out, const T* seeds, const pc::Words& words,
     uint64_t batch, uint64_t dim, uint64_t length, bool prefixes, bool terminal, bool ta, bool ll, T time, int jobs) {
@@ -469,7 +439,16 @@ bool axis_cpu_words(const T* path, T* out, const T* seeds, const pc::Words& word
         const auto* letters = words.word(w);
         for (uint64_t j = 1; j < words.packed[w]; ++j) if (letters[j] != letters[0]) return false;
     }
-    const uint64_t n = pc::mul(length - 1, ll ? 2 : 1), stride = length * dim;
+    std::vector<uint64_t> channels;
+    if (dim > 1) {
+        for (uint64_t w = 0; w < words.count; ++w) if (words.packed[w]) {
+            const uint64_t c = words.word(w)[0];
+            if (!(ta && c == dim * (ll ? 2 : 1))) channels.push_back(c % dim);
+        }
+        std::sort(channels.begin(), channels.end());
+        channels.erase(std::unique(channels.begin(), channels.end()), channels.end());
+    }
+    const uint64_t stride = length * dim;
     std::atomic<bool> valid{true};
     auto work = [&](uint64_t begin, uint64_t end) HWY_ATTR {
         const Simd<T> tag;
@@ -477,33 +456,21 @@ bool axis_cpu_words(const T* path, T* out, const T* seeds, const pc::Words& word
         for (uint64_t b = begin; b < end; ++b) {
             const T* x = path + b * stride;
             bool ok = true;
-            auto finite = hn::Eq(hn::Zero(tag), hn::Zero(tag));
-            uint64_t i = 0;
-            for (; stride - i >= lanes; i += lanes)
-                finite = hn::And(finite, hn::Le(hn::Abs(hn::LoadU(tag, x + i)), hn::Set(tag, pc::ScalarOps<T>::maximum)));
-            for (; i < stride; ++i) ok = ok && pc::ScalarOps<T>::finite(x[i]);
-            ok = ok && hn::AllTrue(tag, finite);
+            if (dim == 1 || channels.size() == dim) {
+                auto finite = hn::Eq(hn::Zero(tag), hn::Zero(tag));
+                uint64_t i = 0;
+                for (; stride - i >= lanes; i += lanes)
+                    finite = hn::And(finite, hn::Le(hn::Abs(hn::LoadU(tag, x + i)), hn::Set(tag, pc::ScalarOps<T>::maximum)));
+                for (; i < stride; ++i) ok = ok && pc::ScalarOps<T>::finite(x[i]);
+                ok = ok && hn::AllTrue(tag, finite);
+            } else for (const auto c : channels)
+                for (uint64_t i = c; i < stride; i += dim) ok = ok && pc::ScalarOps<T>::finite(x[i]);
             if constexpr (Backward) std::fill_n(out + b * stride, stride, T(0));
             for (uint64_t w = 0; ok && w < words.count; ++w) {
-                const uint64_t m = words.packed[w], c = m ? words.word(w)[0] : 0;
                 const uint64_t pos = b * words.width + words.packed[2 * words.count + w];
-                const T dx = pc::point(x, n, c, dim, n, ta, ll, time) - pc::point(x, 0, c, dim, n, ta, ll, time);
-                if (!pc::ScalarOps<T>::finite(dx)) { ok = false; break; }
-                const bool deep = m > normal_factorial_degree<T> && std::abs(dx) > T(1);
-                if constexpr (Backward) {
-                    if (!m || (ta && c == dim * (ll ? 2 : 1))) continue;
-                    const T* weights = seeds + (terminal ? b * words.count + w : pos);
-                    const T value = deep ? scaled_axis_cpu<true>(dx, m, weights, static_cast<T*>(nullptr), !terminal)
-                        : pc::axis_backward(dx, weights, m, terminal);
-                    const uint64_t col = ll && c >= dim ? c - dim : c;
-                    T* dst = out + b * stride + col;
-                    dst[0] -= value;
-                    dst[(length - 1) * dim] += value;
-                    ok = ok && pc::ScalarOps<T>::finite(dst[0]);
-                } else if (deep) {
-                    const T value = scaled_axis_cpu<false>(dx, m, static_cast<const T*>(nullptr), out + pos, prefixes);
-                    if (!prefixes) out[pos] = value;
-                } else pc::axis_forward(dx, m, out + pos, prefixes);
+                const T* weights = Backward ? seeds + (terminal ? b * words.count + w : pos) : nullptr;
+                ok = pc::axis_word<T, Backward>(x, out + (Backward ? b * stride : pos), weights, words.word(w),
+                    words.packed[w], dim, length, prefixes, terminal, ta, ll, time, [](T* dst, T v) { *dst += v; });
             }
             if (!ok) valid.store(false, std::memory_order_relaxed);
         }
@@ -521,8 +488,8 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
     if constexpr (Capacity == 20) {
         if (axis_cpu_words<T, Backward>(path, out, seeds, words, batch, dim, length, prefixes, !coefs, ta, ll, time, jobs)) return true;
         // Above these degrees even the reciprocal factorial enters the subnormal range.
-        if (m > Capacity && m <= normal_factorial_degree<T>)
-            return prefix_suffix_cpu<T, Backward, normal_factorial_degree<T>>(path, out, coefs, seeds, words, batch,
+        if (m > Capacity && m <= pc::normal_factorial_degree<T>)
+            return prefix_suffix_cpu<T, Backward, pc::normal_factorial_degree<T>>(path, out, coefs, seeds, words, batch,
                 dim, length, prefixes, ta, ll, time, jobs);
     }
     if (!m || m > Capacity || segments == 1 || (m >= 8 && segments < (m + 3) / 4)) return false;

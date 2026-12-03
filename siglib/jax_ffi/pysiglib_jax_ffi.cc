@@ -19,7 +19,6 @@
 #include <sstream>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "cpsig.h"
 #include "word_coefficient.h"
@@ -28,7 +27,6 @@
 
 #ifdef PYSIGLIB_JAX_WITH_CUDA
 #include "cusig.h"
-#include "cu_runtime_utils.h"
 #include <cuda_runtime_api.h>
 #endif
 
@@ -345,8 +343,8 @@ struct CpuFns<float> {
     static constexpr auto bsig = branched_sig_f;
     static constexpr auto bsig_backprop = branched_sig_backprop_f;
     static constexpr auto bsig_coef = branched_sig_coef_f;
-    static constexpr auto coef = sig_coef_f;
-    static constexpr auto coef_backprop = sig_coef_backprop_f;
+    static constexpr auto coef = sig_coef_method_f;
+    static constexpr auto coef_backprop = sig_coef_backprop_method_f;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_f;
 
     static constexpr auto blogsig_join = branched_log_sig_join_f;
@@ -398,8 +396,8 @@ struct CpuFns<double> {
     static constexpr auto bsig = branched_sig_d;
     static constexpr auto bsig_backprop = branched_sig_backprop_d;
     static constexpr auto bsig_coef = branched_sig_coef_d;
-    static constexpr auto coef = sig_coef_d;
-    static constexpr auto coef_backprop = sig_coef_backprop_d;
+    static constexpr auto coef = sig_coef_method_d;
+    static constexpr auto coef_backprop = sig_coef_backprop_method_d;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_d;
 
     static constexpr auto blogsig_join = branched_log_sig_join_d;
@@ -461,8 +459,8 @@ struct CudaFns<float> {
     static constexpr auto bsig = branched_sig_cuda_f;
     static constexpr auto bsig_backprop = branched_sig_backprop_cuda_f;
     static constexpr auto bsig_coef = branched_sig_coef_cuda_f;
-    static constexpr auto coef = sig_coef_cuda_f;
-    static constexpr auto coef_backprop = sig_coef_backprop_cuda_f;
+    static constexpr auto coef = sig_coef_method_cuda_f;
+    static constexpr auto coef_backprop = sig_coef_backprop_method_cuda_f;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_cuda_f;
 
     static constexpr auto blogsig_join = branched_log_sig_join_cuda_f;
@@ -514,8 +512,8 @@ struct CudaFns<double> {
     static constexpr auto bsig = branched_sig_cuda_d;
     static constexpr auto bsig_backprop = branched_sig_backprop_cuda_d;
     static constexpr auto bsig_coef = branched_sig_coef_cuda_d;
-    static constexpr auto coef = sig_coef_cuda_d;
-    static constexpr auto coef_backprop = sig_coef_backprop_cuda_d;
+    static constexpr auto coef = sig_coef_method_cuda_d;
+    static constexpr auto coef_backprop = sig_coef_backprop_method_cuda_d;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_cuda_d;
 
     static constexpr auto blogsig_join = branched_log_sig_join_cuda_d;
@@ -1055,38 +1053,21 @@ ffi::Error SigCoefImpl(
             if constexpr (Cuda) {
                 const auto sync_status = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
                 if (sync_status != cudaSuccess) return InternalError(cudaGetErrorString(sync_status));
-                const std::uint64_t* word_data = indices.begin();
-                const std::uint64_t* degree_data = degrees.begin();
-                CudaBuf<std::uint64_t> device_metadata;
-                if (method == 0 && !time_aug && !lead_lag && spec.batch_size) {
-                    device_metadata = CudaBuf<std::uint64_t>(word_coefficient::mul(
-                        word_coefficient::add(indices.size(), degrees.size()), sizeof(std::uint64_t)));
-                    word_data = device_metadata.get();
-                    degree_data = word_data + indices.size();
-                    if (indices.size()) CUDA_CHECK(cudaMemcpyAsync(device_metadata.get(), indices.begin(), indices.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice, nullptr));
-                    CUDA_CHECK(cudaMemcpyAsync(device_metadata.get() + indices.size(), degrees.begin(), degrees.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice, nullptr));
-                }
                 if constexpr (Backward)
                     err_code = CudaFns<T>::coef_backprop(BufferData<T>(path), BufferData<T>(out),
-                        terminal ? nullptr : BufferData<T>(*coefs), BufferData<T>(*cotangent), word_data, degrees.size(), degree_data,
+                        terminal ? nullptr : BufferData<T>(*coefs), BufferData<T>(*cotangent), indices.begin(), degrees.size(), degrees.begin(),
                         spec.batch_size, spec.dimension, spec.length, time_aug, lead_lag, static_cast<T>(end_time), static_cast<int>(method));
                 else
-                    err_code = CudaFns<T>::coef(BufferData<T>(path), BufferData<T>(out), word_data,
-                        degrees.size(), degree_data, spec.batch_size, spec.dimension, spec.length,
+                    err_code = CudaFns<T>::coef(BufferData<T>(path), BufferData<T>(out), indices.begin(),
+                        degrees.size(), degrees.begin(), spec.batch_size, spec.dimension, spec.length,
                         !terminal, time_aug, lead_lag, static_cast<T>(end_time), static_cast<int>(method));
                 return err_code ? NativeCallErrorCuda(fn_name, err_code) : ffi::Error::Success();
             } else
 #endif
             {
                 if constexpr (Backward) {
-                    T* seeds_data = BufferData<T>(*cotangent);
-                    std::vector<T> seeds;
-                    if (method == 0 && spec.batch_size) {
-                        seeds.assign(seeds_data, seeds_data + word_coefficient::mul(spec.batch_size, words.width));
-                        seeds_data = seeds.data();
-                    }
                     err_code = CpuFns<T>::coef_backprop(BufferData<T>(path), BufferData<T>(out),
-                        terminal ? nullptr : BufferData<T>(*coefs), seeds_data, indices.begin(), degrees.size(), degrees.begin(),
+                        terminal ? nullptr : BufferData<T>(*coefs), BufferData<T>(*cotangent), indices.begin(), degrees.size(), degrees.begin(),
                         spec.batch_size, spec.dimension, spec.length, time_aug, lead_lag, static_cast<T>(end_time),
                         static_cast<int>(n_jobs), static_cast<int>(method));
                 } else

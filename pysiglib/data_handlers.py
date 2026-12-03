@@ -57,7 +57,8 @@ def make_output(obj, data, shape):
     else:
         dtype_ = torch.float32 if data.dtype == "float32" else torch.float64
         obj.device = data.device if hasattr(data, "device") else "cpu"
-        obj.data = torch.empty(size=full_shape, dtype=dtype_, device=obj.device)
+        device = data.path.device if isinstance(data, PathInputHandler) else obj.device
+        obj.data = torch.empty(size=full_shape, dtype=dtype_, device=device)
         obj.data_ptr = cast(obj.data.data_ptr(), POINTER(DTYPES[obj.dtype]))
 
 class SigInputHandler:

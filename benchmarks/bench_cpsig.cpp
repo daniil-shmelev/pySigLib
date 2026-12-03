@@ -339,9 +339,9 @@ static void BM_sig_coef_method(benchmark::State& state, int method) {
     const auto multi_idx = benchmark_words();
     std::vector<double> out(8 * 32);
     for (auto _ : state) {
-        check(::sig_coef_d(path.data(), out.data(), multi_idx.data(),
+        check(::sig_coef_method_d(path.data(), out.data(), multi_idx.data(),
                      32, degrees.data(), 8, 3, 32,
-                     false, false, 1.0, false, 1, method), "sig_coef_d");
+                     false, false, 1.0, false, 1, method), "sig_coef_method_d");
         benchmark::DoNotOptimize(out.data());
     }
 }
@@ -365,15 +365,15 @@ static void BM_sig_coef_backprop_method(benchmark::State& state, int method) {
         coefs.resize(weights.size() * 4);
         prefix_derivs.resize(coefs.size());
         for (size_t i = 0; i < weights.size(); ++i) prefix_derivs[4 * i + 3] = weights[i];
-        check(::sig_coef_d(path.data(), coefs.data(), multi_idx.data(), 32, degrees.data(), 8, 3, 32,
-                          false, false, 1.0, true, 1, method), "sig_coef_d");
+        check(::sig_coef_method_d(path.data(), coefs.data(), multi_idx.data(), 32, degrees.data(), 8, 3, 32,
+                          false, false, 1.0, true, 1, method), "sig_coef_method_d");
     }
     std::vector<double> out(8 * 3 * 32);
     for (auto _ : state) {
-        check(::sig_coef_backprop_d(path.data(), out.data(), method == 0 ? coefs.data() : nullptr,
+        check(::sig_coef_backprop_method_d(path.data(), out.data(), method == 0 ? coefs.data() : nullptr,
                               method == 0 ? prefix_derivs.data() : weights.data(), multi_idx.data(),
                               32, degrees.data(), 8, 3, 32,
-                              false, false, 1.0, 1, method), "sig_coef_backprop_d");
+                              false, false, 1.0, 1, method), "sig_coef_backprop_method_d");
         benchmark::DoNotOptimize(out.data());
     }
 }

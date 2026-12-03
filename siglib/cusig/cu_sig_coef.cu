@@ -274,20 +274,35 @@ __global__ void sig_coef_identity_kernel(T* out, const uint64_t* offsets, const 
     for (uint64_t j = 0; j < count; ++j) result[j] = degree ? T(0) : T(1);
 }
 
-template<class T, bool Backward>
+template<class T, bool Backward, bool Dynamic = false>
 __global__ void divided_horner_words(const T* path, T* out, const T* saved, const T* seeds,
     const uint64_t* metadata, uint64_t count, uint64_t width, uint64_t dim, uint64_t length,
-    bool ta, bool ll, T time, bool prefixes, uint64_t jobs, uint64_t letters) {
-    for (uint64_t task = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; task < jobs;
-         task += uint64_t(gridDim.x) * blockDim.x) {
+    bool ta, bool ll, T time, bool prefixes, uint64_t jobs, uint64_t letters,
+    T* workspace = nullptr, uint64_t stride_per_worker = 0, uint64_t workers = 0) {
+    const uint64_t worker = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if constexpr (Dynamic) if (worker >= workers) return;
+    for (uint64_t task = worker; task < jobs; task += Dynamic ? workers : uint64_t(gridDim.x) * blockDim.x) {
         const uint64_t b = task / count, w = task % count, offset = metadata[w];
         const uint64_t degree = (w+1 < count ? metadata[w+1] : letters) - offset;
         const uint64_t pos = b * width + metadata[count+w], stride = length * dim;
-        T scratch[6 * SIG_COEF_CUDA_MAX_DEGREE + 1];
-        word_coefficient::horner_word<Backward>(path + b*stride, out + (Backward ? b*stride : pos),
-            saved ? saved+pos : nullptr, Backward ? seeds+pos : nullptr, metadata + 3*count + offset,
-            degree, dim, length, ta, ll, time, prefixes, !saved, scratch,
-            [](T* dst, T v) { myAtomicAdd(dst, v); });
+        const uint64_t* word = metadata + 3 * count + offset;
+        const T* x = path + b * stride;
+        T* result = out + (Backward ? b * stride : pos);
+        auto scatter = [](T* dst, T v) { myAtomicAdd(dst, v); };
+        if constexpr (Dynamic) if (degree && length > 1) {
+            const uint64_t channel = word[0];
+            bool axis = true;
+            for (uint64_t j = 1; axis && j < degree; ++j) axis = word[j] == channel;
+            if (axis && channel < dim * (ll ? 2 : 1))
+                for (uint64_t i = channel % dim; axis && i < stride; i += dim) axis = isfinite(x[i]);
+            if (axis && word_coefficient::axis_word<T, Backward>(x, result, Backward ? seeds + pos : nullptr,
+                word, degree, dim, length, prefixes, !saved, ta, ll, time, scatter)) continue;
+        }
+        T scratch[Dynamic ? 1 : 6 * SIG_COEF_CUDA_MAX_DEGREE + 1];
+        word_coefficient::horner_word<Backward, Dynamic && Backward>(x, result,
+            saved ? saved+pos : nullptr, Backward ? seeds+pos : nullptr, word,
+            degree, dim, length, ta, ll, time, prefixes, !saved, Dynamic ? workspace + worker * stride_per_worker : scratch,
+            scatter, stride_per_worker);
     }
 }
 
@@ -318,7 +333,8 @@ void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
         index_count = pc::add(index_count, degree);
         width = pc::add(width, !terminal && (Backward || prefixes) ? std::max<uint64_t>(degree, 1) : 1);
     }
-    if (max_degree > SIG_COEF_CUDA_MAX_DEGREE) throw std::invalid_argument("CUDA coefficients support word lengths through 20");
+    const bool deep = max_degree > SIG_COEF_CUDA_MAX_DEGREE;
+    if (deep && device_metadata) throw std::invalid_argument("CUDA Horner device metadata supports word lengths through 20");
     if (index_count && !indices) throw std::invalid_argument("Missing coefficient word indices");
     std::stable_sort(metadata.begin() + 2 * count, metadata.end(), [&](uint64_t a, uint64_t b) { return host_degrees[a] < host_degrees[b]; });
     if (!device_metadata) {
@@ -330,9 +346,10 @@ void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
     const uint64_t output_elements = Backward ? pc::mul(batch, pc::mul(length, dimension)) : pc::mul(batch, width);
     const uint64_t output_bytes = pc::mul(output_elements, sizeof(T));
     const uint64_t workspace = pc::add(pc::mul(metadata.size(), sizeof(uint64_t)), prefix_suffix && Backward ? sizeof(int) : 0);
-    if (prefix_suffix) {
-        if (workspace > pc::workspace_limit()) throw std::runtime_error("Coefficient workspace limit is too small");
-        if (length > 1 && prefix_suffix_coef_cuda<T, Backward>(path, out, coefs, deriv, indices,
+    if (prefix_suffix || deep) {
+        const uint64_t budget = pc::workspace_limit();
+        if (workspace > budget) throw std::runtime_error("Coefficient workspace limit is too small");
+        if (!deep && length > 1 && prefix_suffix_coef_cuda<T, Backward>(path, out, coefs, deriv, indices,
             host_degrees.data(), metadata.data(), count, batch, dimension, length, width, prefixes, time_aug,
             lead_lag, end_time, stream)) return;
         CudaBuf<uint64_t> info(workspace);
@@ -340,8 +357,24 @@ void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
         if constexpr (Backward) if (output_bytes) CUDA_CHECK(cudaMemsetAsync(out, 0, output_bytes, stream));
         const uint64_t jobs = pc::mul(batch, count);
         const auto blocks = unsigned(std::min<uint64_t>(1 + (jobs-1)/128, CUDA_GRID_X_LIMIT));
-        divided_horner_words<T, Backward><<<blocks, 128, 0, stream>>>(path, out, coefs, deriv, info.get(), count,
-            width, dimension, length, time_aug, lead_lag, end_time, prefixes, jobs, index_count);
+        CudaBuf<T> scratch;
+        if (deep) {
+            const uint64_t available = (budget - workspace) / sizeof(T);
+            uint64_t stride = pc::add(pc::mul(6, max_degree), 1);
+            if (stride > available) throw std::runtime_error("Coefficient workspace limit is too small");
+            if constexpr (Backward) if (length > 1) {
+                const uint64_t segments = pc::mul(length - 1, lead_lag ? 2 : 1);
+                stride += std::min(segments - 1, (available - stride) / max_degree) * max_degree;
+            }
+            const uint64_t workers = std::min<uint64_t>({jobs, available / stride, uint64_t(blocks) * 128});
+            scratch = CudaBuf<T>(workers * stride * sizeof(T));
+            divided_horner_words<T, Backward, true><<<unsigned(1 + (workers-1)/128), 128, 0, stream>>>(path, out,
+                coefs, deriv, info.get(), count, width, dimension, length, time_aug, lead_lag, end_time,
+                prefixes, jobs, index_count, scratch.get(), stride, workers);
+        } else {
+            divided_horner_words<T, Backward><<<blocks, 128, 0, stream>>>(path, out, coefs, deriv, info.get(), count,
+                width, dimension, length, time_aug, lead_lag, end_time, prefixes, jobs, index_count);
+        }
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return;
@@ -445,23 +478,39 @@ void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const T* deri
             batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false, true);
     else
         sig_coef_horner_cuda<T, Backward>(path, out, coefs, deriv, indices, words, degrees,
-            batch, dimension, length, time_aug, lead_lag, end_time, prefixes, !time_aug && !lead_lag);
+            batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false);
 }
 
 extern "C" {
-	CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug, bool lead_lag, float end_time, int method) noexcept {
+	CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes) noexcept {
+		CUDA_SAFE_CALL((sig_coef_horner_cuda<float, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., prefixes, true)));
+	}
+
+	CUSIG_API int sig_coef_method_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug, bool lead_lag, float end_time, int method) noexcept {
 		CUDA_SAFE_CALL((sig_coef_dispatch_cuda<float, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, time_aug, lead_lag, end_time, prefixes, method)));
 	}
 
-	CUSIG_API int sig_coef_backprop_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, float end_time, int method) noexcept {
+	CUSIG_API int sig_coef_backprop_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length) noexcept {
+		CUDA_SAFE_CALL((sig_coef_horner_cuda<float, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., true, true)));
+	}
+
+	CUSIG_API int sig_coef_backprop_method_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, float end_time, int method) noexcept {
 		CUDA_SAFE_CALL((sig_coef_dispatch_cuda<float, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, time_aug, lead_lag, end_time, true, method)));
 	}
 
-	CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug, bool lead_lag, double end_time, int method) noexcept {
+	CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes) noexcept {
+		CUDA_SAFE_CALL((sig_coef_horner_cuda<double, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., prefixes, true)));
+	}
+
+	CUSIG_API int sig_coef_method_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug, bool lead_lag, double end_time, int method) noexcept {
 		CUDA_SAFE_CALL((sig_coef_dispatch_cuda<double, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, time_aug, lead_lag, end_time, prefixes, method)));
 	}
 
-	CUSIG_API int sig_coef_backprop_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, double end_time, int method) noexcept {
+	CUSIG_API int sig_coef_backprop_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length) noexcept {
+		CUDA_SAFE_CALL((sig_coef_horner_cuda<double, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., true, true)));
+	}
+
+	CUSIG_API int sig_coef_backprop_method_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, double end_time, int method) noexcept {
 		CUDA_SAFE_CALL((sig_coef_dispatch_cuda<double, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, time_aug, lead_lag, end_time, true, method)));
 	}
 }

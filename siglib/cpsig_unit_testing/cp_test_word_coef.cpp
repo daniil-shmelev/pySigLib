@@ -27,14 +27,14 @@ TEST(PrefixSuffixCoefficient, AllPrefixAdjoints) {
         for (int method : {0, 1}) {
             double seeds[] = {1, 2, 3, 4};
             double result[4];
-            ASSERT_EQ(sig_coef_d(path.data(), result, word, 1, &degree, 1, 1, length,
+            ASSERT_EQ(sig_coef_method_d(path.data(), result, word, 1, &degree, 1, 1, length,
                 false, false, 1., true, 1, method), 0);
             double fact = 1;
             for (int j = 0; j < 4; ++j) {
                 fact *= j + 1;
                 EXPECT_NEAR(result[j], 1. / fact, 1e-12);
             }
-            ASSERT_EQ(sig_coef_backprop_d(path.data(), grad.data(), result, seeds, word, 1, &degree,
+            ASSERT_EQ(sig_coef_backprop_method_d(path.data(), grad.data(), result, seeds, word, 1, &degree,
                 1, 1, length, false, false, 1., 1, method), 0);
             EXPECT_NEAR(grad.front(), -(1. + 2. + 1.5 + 4. / 6.), 1e-10);
             EXPECT_NEAR(grad.back(), -grad.front(), 1e-10);
@@ -45,12 +45,12 @@ TEST(PrefixSuffixCoefficient, AllPrefixAdjoints) {
 TEST(PrefixSuffixCoefficient, IdentityAndCheckedSizes) {
     const uint64_t degrees[] = {0, 1}, word = 0;
     float path = 0, out[2];
-    ASSERT_EQ(sig_coef_f(&path, out, &word, 2, degrees, 1, 1, 1,
+    ASSERT_EQ(sig_coef_method_f(&path, out, &word, 2, degrees, 1, 1, 1,
         false, false, 1.f, false, 1, 1), 0);
     EXPECT_EQ(out[0], 1);
     EXPECT_EQ(out[1], 0);
     for (uint64_t length : {0, 1}) {
-        ASSERT_EQ(sig_coef_f(&path, out, &word, 2, degrees, 1, 1, length,
+        ASSERT_EQ(sig_coef_method_f(&path, out, &word, 2, degrees, 1, 1, length,
             false, false, 1.f, true, 1), 0);
         EXPECT_EQ(out[0], 1);
         EXPECT_EQ(out[1], 0);
@@ -58,9 +58,9 @@ TEST(PrefixSuffixCoefficient, IdentityAndCheckedSizes) {
     EXPECT_THROW(word_coefficient::mul(UINT64_MAX, 2), std::overflow_error);
     for (int method : {-1, 2, 3, 4, 5, 6}) {
         EXPECT_THROW(word_coefficient::check_method(method), std::invalid_argument);
-        EXPECT_NE(sig_coef_f(&path, out, &word, 2, degrees, 1, 1, 1,
+        EXPECT_NE(sig_coef_method_f(&path, out, &word, 2, degrees, 1, 1, 1,
             false, false, 1.f, true, 1, method), 0);
-        EXPECT_NE(sig_coef_backprop_f(&path, out, out, out, &word, 2, degrees, 1, 1, 1,
+        EXPECT_NE(sig_coef_backprop_method_f(&path, out, out, out, &word, 2, degrees, 1, 1, 1,
             false, false, 1.f, 1, method), 0);
     }
 }
@@ -70,7 +70,7 @@ TEST(PrefixSuffixCoefficient, GuardedTinyLink) {
     const double path[] = {0, 0, 1e300, 0, 1e300, 3 * tiny};
     const uint64_t word[] = {0, 1}, degree = 2;
     double result[2];
-    ASSERT_EQ(sig_coef_d(path, result, word, 1, &degree, 1, 2, 3,
+    ASSERT_EQ(sig_coef_method_d(path, result, word, 1, &degree, 1, 2, 3,
         false, false, 1., true, 1, 1), 0);
     EXPECT_NEAR(result[1] / (1e300 * (3 * tiny)), 1., 1e-14);
 }
@@ -80,9 +80,9 @@ TEST(PrefixSuffixCoefficient, SimdScratchAlignment) {
     for (uint64_t batch : {6, 8, 9}) {
         std::vector<double> path(batch * 16, 0), result(batch * 7), seeds(batch * 7, 1), gradient(path.size());
         for (int repeat = 0; repeat < 20; ++repeat) {
-            ASSERT_EQ(sig_coef_d(path.data(), result.data(), word, 4, degrees, batch, 2, 8,
+            ASSERT_EQ(sig_coef_method_d(path.data(), result.data(), word, 4, degrees, batch, 2, 8,
                 false, false, 1., true, 1), 0);
-            ASSERT_EQ(sig_coef_backprop_d(path.data(), gradient.data(), result.data(), seeds.data(),
+            ASSERT_EQ(sig_coef_backprop_method_d(path.data(), gradient.data(), result.data(), seeds.data(),
                 word, 4, degrees, batch, 2, 8, false, false, 1., 1), 0);
             for (uint64_t b = 0; b < batch; ++b) {
                 EXPECT_EQ(result[b * 7], 1);

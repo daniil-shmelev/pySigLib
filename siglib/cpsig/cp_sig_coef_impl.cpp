@@ -26,7 +26,6 @@
 #include "cp_path.h"
 #include "cp_simd-inl.h"
 #include <array>
-#include <optional>
 
 HWY_BEFORE_NAMESPACE();
 namespace cpsig {
@@ -274,13 +273,10 @@ void sig_coef_(
 					? heap_workspace.data() : local_workspace.data();
 				T* const increments = coefs + (max_degree + 1) * lanes;
 				std::fill_n(increments, max_degree * lanes, T(0));
-				std::array<std::optional<Path<T>>, lanes> paths;
 				for (uint64_t group = start; group < end; ++group) {
 					const uint64_t first = group * lanes;
 					const uint64_t count = std::min(lanes, batch_size - first);
-					for (uint64_t lane = 0; lane < count; ++lane)
-						paths[lane].emplace(path + (first + lane) * flat_path_length,
-							dimension, length, time_aug, lead_lag, end_time);
+					const T* group_path = path + first * flat_path_length;
 					const uint64_t* indices = multi_idx;
 					uint64_t out_offset = 0;
 					for (uint64_t word = 0; word < num_multi_idx; ++word) {
@@ -291,16 +287,25 @@ void sig_coef_(
 							++out_offset;
 							continue;
 						}
-						std::array<Point<T>, lanes> previous, next;
-						for (uint64_t lane = 0; lane < count; ++lane) {
-							previous[lane] = paths[lane]->begin();
-							next[lane] = previous[lane];
-							++next[lane];
-						}
+						T clock = T(0) * dummy_path_obj.time_step();
 						for (uint64_t time = 1; time < dummy_path_obj.length(); ++time) {
-							for (uint64_t i = 0; i < degree; ++i)
+							const T next_clock = clock + dummy_path_obj.time_step();
+							for (uint64_t i = 0; i < degree; ++i) {
+								const uint64_t c = indices[i];
+								if (time_aug && c == dummy_path_obj.dimension() - 1) {
+									std::fill_n(increments + i * lanes, count, next_clock - clock);
+									continue;
+								}
+								const bool lead = lead_lag && c >= dimension;
+								const uint64_t col = lead ? c - dimension : c;
+								const uint64_t prev = lead_lag ? (time - 1 + lead) / 2 : time - 1;
+								const uint64_t next = lead_lag ? (time + lead) / 2 : time;
+								const T* previous_channel = group_path + prev * dimension + col;
+								const T* next_channel = group_path + next * dimension + col;
 								for (uint64_t lane = 0; lane < count; ++lane)
-									increments[i * lanes + lane] = next[lane][indices[i]] - previous[lane][indices[i]];
+									increments[i * lanes + lane] = next_channel[lane * flat_path_length] - previous_channel[lane * flat_path_length];
+							}
+							clock = next_clock;
 							if (time == 1) {
 								auto product = hn::Set(d, T(1));
 								for (uint64_t i = 0; i < degree; ++i) {
@@ -318,10 +323,6 @@ void sig_coef_(
 									hn::StoreU(hn::Add(hn::LoadU(d, result),
 										hn::Mul(acc, hn::LoadU(d, increments + (i - 1) * lanes))), d, result);
 								}
-							}
-							for (uint64_t lane = 0; lane < count; ++lane) {
-								++previous[lane];
-								++next[lane];
 							}
 						}
 						const uint64_t output_size = prefixes ? degree : 1;

@@ -55,8 +55,6 @@ def _sig_coef_reference(path, words, time_aug=False, lead_lag=False, end_time=1.
 @pytest.mark.parametrize("degree", [1, 2, 5, 12, 20, 21])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_sig_coef_backprop_horner_reference(device, dtype, degree, mixed):
-    if device == "cuda" and degree > 20:
-        pytest.skip("CUDA coefficient degree limit is 20")
     path = torch.tensor(
         [[0., 0.], [0.7, -0.4], [0.7, 0.3], [-0.2, 0.3], [0.1, -0.1]],
         dtype=dtype, device=device, requires_grad=True)

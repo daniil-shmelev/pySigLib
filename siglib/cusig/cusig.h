@@ -459,9 +459,9 @@ extern "C" {
 	*
 	* @param path Pointer to input batch path data (row-major, on device), size = `batch_size * length * dimension`.
 	* @param out Pointer to output buffer (on device, preallocated).
-	* @param multi_idx Pointer to flattened multi-indices (on device for method 0 without augmentation, on host otherwise).
+	* @param multi_idx Pointer to flattened multi-indices (on host).
 	* @param num_multi_idx Number of multi-indices (words).
-	* @param degrees Pointer to degree of each multi-index (on device for method 0 without augmentation, on host otherwise), size = `num_multi_idx`.
+	* @param degrees Pointer to degree of each multi-index (on host), size = `num_multi_idx`.
 	* @param batch_size Batch size.
 	* @param dimension Dimension of the paths.
 	* @param length Length of the paths.
@@ -472,9 +472,13 @@ extern "C" {
 	* @param method Coefficient algorithm: 0 for Horner, 1 for prefix-suffix (default).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug = false, bool lead_lag = false, float end_time = 1., int method = 1) noexcept;
+	[[nodiscard]] CUSIG_API int sig_coef_method_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug = false, bool lead_lag = false, float end_time = 1., int method = 1) noexcept;
+	/** @copydoc sig_coef_method_cuda_f */
+	[[nodiscard]] CUSIG_API int sig_coef_method_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug = false, bool lead_lag = false, double end_time = 1., int method = 1) noexcept;
+	/** Uses Horner with device word metadata. */
+	[[nodiscard]] CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes) noexcept;
 	/** @copydoc sig_coef_cuda_f */
-	[[nodiscard]] CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug = false, bool lead_lag = false, double end_time = 1., int method = 1) noexcept;
+	[[nodiscard]] CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes) noexcept;
 	/** @} */
 
 	/** @defgroup sig_coef_backprop_cuda_functions Sig coef backprop CUDA functions
@@ -488,9 +492,9 @@ extern "C" {
 	* @param out Pointer to output buffer (on device, preallocated), size = `batch_size * length * dimension`.
 	* @param coefs Device pointer to prefix coefficients. The prefix-suffix method accepts nullptr for one derivative per complete word.
 	* @param derivs Device pointer to one derivative per prefix coefficient, or one per requested word and path when coefs is nullptr.
-	* @param multi_idx Pointer to flattened multi-indices (on device for method 0 without augmentation, on host otherwise).
+	* @param multi_idx Pointer to flattened multi-indices (on host).
 	* @param num_multi_idx Number of multi-indices (words).
-	* @param degrees Pointer to degree of each multi-index (on device for method 0 without augmentation, on host otherwise), size = `num_multi_idx`.
+	* @param degrees Pointer to degree of each multi-index (on host), size = `num_multi_idx`.
 	* @param batch_size Batch size.
 	* @param dimension Dimension of the paths.
 	* @param length Length of the paths.
@@ -500,9 +504,13 @@ extern "C" {
 	* @param method Coefficient algorithm: 0 for Horner, 1 for prefix-suffix (default).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int sig_coef_backprop_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug = false, bool lead_lag = false, float end_time = 1., int method = 1) noexcept;
+	[[nodiscard]] CUSIG_API int sig_coef_backprop_method_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug = false, bool lead_lag = false, float end_time = 1., int method = 1) noexcept;
+	/** @copydoc sig_coef_backprop_method_cuda_f */
+	[[nodiscard]] CUSIG_API int sig_coef_backprop_method_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug = false, bool lead_lag = false, double end_time = 1., int method = 1) noexcept;
+	/** Uses Horner with device word metadata. */
+	[[nodiscard]] CUSIG_API int sig_coef_backprop_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length) noexcept;
 	/** @copydoc sig_coef_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int sig_coef_backprop_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug = false, bool lead_lag = false, double end_time = 1., int method = 1) noexcept;
+	[[nodiscard]] CUSIG_API int sig_coef_backprop_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length) noexcept;
 	/** @} */
 
 	/** @defgroup log_sig_combine_cuda_functions Log sig combine CUDA functions

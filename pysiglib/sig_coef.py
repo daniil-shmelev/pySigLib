@@ -14,7 +14,7 @@
 # =========================================================================
 
 from typing import Union
-from ctypes import c_uint64, POINTER, cast
+from ctypes import c_uint64, POINTER
 
 import numpy as np
 import torch
@@ -237,15 +237,8 @@ def sig_coef(
 
     flat_indices = [i for idx in words for i in idx]
 
-    if data.device == "cpu" or method_code != 0 or time_aug or lead_lag:
-        words_t = torch.tensor(flat_indices, dtype=torch.uint64)
-        degrees_t = torch.tensor(degrees, dtype=torch.uint64)
-    else:
-        words_t = torch.tensor(flat_indices, dtype=torch.uint64, device=path.device)
-        degrees_t = torch.tensor(degrees, dtype=torch.uint64, device=path.device)
-
-    multi_indices_ptr = cast(words_t.data_ptr(), POINTER(c_uint64))
-    degrees_ptr = cast(degrees_t.data_ptr(), POINTER(c_uint64))
+    multi_indices_ptr = np.asarray(flat_indices, dtype=np.uint64).ctypes.data_as(POINTER(c_uint64))
+    degrees_ptr = np.asarray(degrees, dtype=np.uint64).ctypes.data_as(POINTER(c_uint64))
 
     result = SigOutputHandler(data, result_length)
 
