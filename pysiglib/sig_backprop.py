@@ -136,9 +136,9 @@ def sig_backprop(
         lead_lag : bool = False,
         end_time : float = 1.,
         correction = None,
-        n_jobs : int = 1,
         method = "auto",
         ps_split = None,
+        n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     """
     This function is required to backpropagate through the signature computation.
@@ -170,10 +170,6 @@ def sig_backprop(
         returned with respect to ``correction``. Cannot be combined with
         ``lead_lag=True``.
     :type correction: numpy.ndarray | torch.Tensor | None
-    :param n_jobs: Number of threads to run in parallel. If n_jobs = 1, the computation is run serially.
-        If set to -1, all available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs)
-        threads are used. For example if n_jobs = -2, all threads but one are used.
-    :type n_jobs: int
     :param method: ``"auto"`` (default) selects the method automatically. Use ``"horner"`` for Horner's backpropagation
         algorithm or ``"ps"`` for the prefix-suffix backpropagation algorithm.
     :type method: str
@@ -181,6 +177,10 @@ def sig_backprop(
         ``method="ps"``, from 1 to ``degree``. The corresponding suffix has maximum
         degree ``degree - ps_split``.
     :type ps_split: int | None
+    :param n_jobs: Number of threads to run in parallel. If n_jobs = 1, the computation is run serially.
+        If set to -1, all available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs)
+        threads are used. For example if n_jobs = -2, all threads but one are used.
+    :type n_jobs: int
     :return: Derivatives of the scalar function :math:`F` with respect to the path(s), :math:`\\partial F / \\partial x`.
         This is an array of the same shape as the provided path(s).
     :rtype: numpy.ndarray | torch.Tensor

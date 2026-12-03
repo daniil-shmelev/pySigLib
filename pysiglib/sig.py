@@ -150,9 +150,9 @@ def sig(
         end_time : float = 1.,
         scalar_term : bool = False,
         correction = None,
-        n_jobs : int = 1,
         method = "auto",
         ps_split = None,
+        n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     """
     Computes the truncated signature of single path or a batch of paths. For

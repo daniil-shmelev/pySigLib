@@ -272,9 +272,9 @@ def sig(
     end_time: float = 1.0,
     scalar_term: bool = False,
     correction=None,
-    n_jobs: int = 1,
     method="auto",
     ps_split=None,
+    n_jobs: int = 1,
 ):
     ensure_registered()
 
@@ -572,9 +572,9 @@ def log_sig(
     method: int = 1,
     scalar_term: bool = False,
     correction=None,
-    n_jobs: int = 1,
     sig_method="auto",
     ps_split=None,
+    n_jobs: int = 1,
 ):
     ensure_registered()
 

@@ -338,9 +338,9 @@ def log_sig(
         method : int = 1,
         scalar_term : bool = False,
         correction = None,
-        n_jobs : int = 1,
         sig_method = "auto",
-        ps_split = None
+        ps_split = None,
+        n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     """
     Computes the log signature using the specified method. For details,
@@ -378,11 +378,6 @@ def log_sig(
         Ito level-2 diagonal terms, use ``method=0`` to retain the full tensor
         logarithm. Cannot be combined with ``lead_lag=True``.
     :type correction: numpy.ndarray | torch.Tensor | None
-    :param n_jobs: Number of threads to run in parallel.
-        If n_jobs = 1, the computation is run serially. If set to -1, all available threads
-        are used. For n_jobs below -1, (max_threads + 1 + n_jobs) threads are used. For example
-        if n_jobs = -2, all threads but one are used.
-    :type n_jobs: int
     :param sig_method: Signature algorithm for methods ``0``, ``1`` and ``2``.
         ``"auto"`` (default) selects automatically, ``"horner"`` uses Horner, and
         ``"ps"`` uses prefix-suffix factorisation. Ignored for method ``3``.
@@ -392,6 +387,11 @@ def log_sig(
         degree ``degree - ps_split``. Requires ``sig_method="ps"``.
         ``None`` selects the split automatically. Ignored for method ``3``.
     :type ps_split: int | None
+    :param n_jobs: Number of threads to run in parallel.
+        If n_jobs = 1, the computation is run serially. If set to -1, all available threads
+        are used. For n_jobs below -1, (max_threads + 1 + n_jobs) threads are used. For example
+        if n_jobs = -2, all threads but one are used.
+    :type n_jobs: int
     :return: Log signature or a batch of log signatures.
     :rtype: numpy.ndarray | torch.Tensor
 

@@ -113,9 +113,9 @@ def sig(
         end_time : float = 1.,
         scalar_term : bool = False,
         correction = None,
-        n_jobs : int = 1,
         method = "auto",
         ps_split = None,
+        n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     if not isinstance(path, torch.Tensor):
         return sig_forward(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,
@@ -287,9 +287,9 @@ def log_sig(
         method : int = 1,
         scalar_term : bool = False,
         correction = None,
-        n_jobs : int = 1,
         sig_method = "auto",
-        ps_split = None
+        ps_split = None,
+        n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     if method == 3:
         if not isinstance(path, torch.Tensor) or _has_non_empty_correction(correction):
