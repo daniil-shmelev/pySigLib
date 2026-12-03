@@ -46,6 +46,14 @@ void signature_prefix_suffix_backprop_(const T* path, T* out, const T* deriv, co
 template<bool Backward, std::floating_point T>
 void signature_prefix_suffix_correction_(const T* path, T* out, const T* deriv, uint64_t batch, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug, T end_time, bool scalar, int n_jobs, uint64_t ps_split, const T* correction, uint64_t correction_len, uint64_t batch_stride, uint64_t segment_stride);
 
+// Keep changes to the selector from changing how the forward kernels are inlined.
+template<std::floating_point T>
+HWY_NOINLINE bool select_forward_prefix_suffix(int method, uint64_t ps_split, uint64_t batch, uint64_t dimension,
+    uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, uint64_t correction_len, int n_jobs) {
+    return signature_method::use_prefix_suffix<T>(method, ps_split, batch, dimension, length, degree,
+        time_aug, lead_lag, correction_len, false, false, n_jobs);
+}
+
 template<std::floating_point T, uint64_t dim = 0>
 void sig_backprop_inplace_(const Path<T>& path, T* out, T* sig_derivs, T* sig, uint64_t degree);
 
@@ -712,8 +720,8 @@ void signature_(
 	uint64_t ps_split = 0
 )
 {
-	if (signature_method::use_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
-		time_aug, lead_lag, correction_len, false, false, n_jobs)) {
+	if (select_forward_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
+		time_aug, lead_lag, correction_len, n_jobs)) {
 		if (correction_len) {
 			if (!dimension) throw std::invalid_argument("signature received path of dimension 0");
 			validate_signature_correction_args_(correction, correction_len, dimension, degree, lead_lag);
