@@ -69,16 +69,18 @@ Clone the repository before following the source-build instructions:
 Base package (CPU only)
 +++++++++++++++++++++++++++++++
 
-The base package requires a C++20 toolchain. CMake downloads and builds
-OpenBLAS with Ninja for the prefix-suffix method. Pip installs Ninja in the
-isolated build environment. Install Ninja yourself for a manual CMake build.
+This requires a C++20 compiler toolchain. The base wheel is CPU-only - it does
+not build CUDA. Use the ``pysiglib-cuda`` plugin for that (next section).
+
+CMake builds OpenBLAS with Ninja. Pip supplies Ninja for isolated builds.
+For manual CMake builds, install Ninja yourself.
 
 .. tab-set::
 
    .. tab-item:: Windows
 
-      Install MSVC and LLVM's ``clang-cl`` compiler, which builds OpenBLAS.
-      Then run this command from the repository root:
+      Requires MSVC and LLVM's ``clang-cl``. Once installed, run from the
+      repository root:
 
       .. code-block:: console
 
@@ -115,8 +117,8 @@ the ``plugins/cuda`` subdirectory:
 
 Install both packages from the same checkout so their versions match.
 
-This requires CUDA Toolkit 12 or later with the cuBLAS library and development headers
-(``nvcc`` on ``PATH`` or
+This requires CUDA Toolkit 12 or later with cuBLAS and its development
+headers (``nvcc`` on ``PATH`` or
 ``CUDAToolkit_ROOT`` set to its install prefix; on Linux this is typically
 ``/usr/local/cuda``, and on Windows the ``CUDA_PATH`` environment variable
 set by the NVIDIA installer is also picked up).
