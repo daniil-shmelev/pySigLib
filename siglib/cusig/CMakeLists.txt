@@ -165,7 +165,7 @@ if(MSVC)
     target_compile_definitions(cusig PRIVATE _USRDLL _UNICODE UNICODE)
 endif()
 
-target_link_libraries(cusig PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt pysiglib_preparation)
+target_link_libraries(cusig PRIVATE CUDA::cudart CUDA::cublas pysiglib_preparation)
 get_target_property(_pysiglib_cublas_library CUDA::cublas IMPORTED_LOCATION)
 get_filename_component(_pysiglib_cublas_libdir "${_pysiglib_cublas_library}" DIRECTORY)
 find_path(PYSIGLIB_CUBLAS_INCLUDE_DIR cublas_v2.h
@@ -175,7 +175,7 @@ find_path(PYSIGLIB_CUBLAS_INCLUDE_DIR cublas_v2.h
     REQUIRED)
 set(_pysiglib_cublas_headers "${CMAKE_CURRENT_BINARY_DIR}/cublas-include")
 file(MAKE_DIRECTORY "${_pysiglib_cublas_headers}")
-foreach(_header cublas.h cublas_v2.h cublas_api.h cublasLt.h)
+foreach(_header cublas.h cublas_v2.h cublas_api.h)
     configure_file("${PYSIGLIB_CUBLAS_INCLUDE_DIR}/${_header}" "${_pysiglib_cublas_headers}/${_header}" COPYONLY)
 endforeach()
 target_include_directories(cusig PRIVATE "${_pysiglib_cublas_headers}")
@@ -214,6 +214,7 @@ if(PYSIGLIB_CUDA_LICENSE)
 endif()
 
 if(WIN32)
+    # The cuBLAS DLL depends on cuBLASLt.
     foreach(_blas_name cublas cublasLt)
         find_file(_pysiglib_${_blas_name}_dll
             NAMES "${_blas_name}64_${CUDAToolkit_VERSION_MAJOR}.dll"

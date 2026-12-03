@@ -112,8 +112,8 @@ void small_forward(const T* path, T* out, const Layout& l, int device, uint64_t 
     const uint64_t rows = l.power[3], cols = l.d + (Quintic ? l.power[2] : 0), terms = Quintic ? 3 : 2;
     const uint64_t stride = (n * terms * (rows + cols) + 63) / 64 * 64, pitch = l.offset[l.m + 1] - !scalar;
     const uint64_t paths = std::clamp<uint64_t>((256ULL << 20) / (stride * sizeof(T)), 1, 64);
-    with_factor_workspace<T, false>(l, device, batch, paths, stride, 0, 0, false, "prefix-suffix moments", stream, false,
-        [&](cublasHandle_t, Fp64Emulation*, uint64_t capacity, T* left, uint64_t*, uint64_t*) {
+    with_factor_workspace<T, false>(l, device, batch, paths, stride, 0, 0, false, "prefix-suffix moments", stream,
+        [&](cublasHandle_t, uint64_t capacity, T* left, uint64_t*, uint64_t*) {
         T* right = left + n * terms * rows;
         for (uint64_t i = 0; i < batch; i += capacity) {
             const uint64_t count = std::min(batch - i, capacity);

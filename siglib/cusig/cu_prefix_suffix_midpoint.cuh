@@ -151,7 +151,7 @@ void cubic_forward(const T* path, T* out, const Layout& l, int device, uint64_t 
     const uint64_t width = d + d * d, stride = (mul(chunks, width * d) + 63) / 64 * 64;
     const uint64_t sig_stride = l.offset.back() - !scalar;
     with_factor_workspace<T, false>(l, device, batch, 64, stride, 0,
-        0, false, "prefix-suffix", stream, false, [&](cublasHandle_t, Fp64Emulation*, uint64_t capacity,
+        0, false, "prefix-suffix", stream, [&](cublasHandle_t, uint64_t capacity,
             T* partial, uint64_t*, uint64_t*) {
         for (uint64_t first = 0; first < batch; first += capacity) {
             const uint64_t count = std::min(capacity, batch - first);
@@ -293,7 +293,7 @@ void compute(const T* path, const T* deriv, T* out, const Layout& l, int device,
     const uint64_t used = add(add(matrix_size, nf), mul(Backward ? 3 : 1, nd));
     const uint64_t stride = mul(add(add(used, mul(splits, matrix_size)), 63) / 64, 64);
     with_factor_workspace<T>(l, device, batch, 64, stride, 0, 4ULL << 20, true,
-        "prefix-suffix", stream, false, [&](cublasHandle_t handle, Fp64Emulation* emulation,
+        "prefix-suffix", stream, [&](cublasHandle_t handle,
             uint64_t capacity, T* memory, uint64_t*, uint64_t*) {
         T* matrix = memory;
         T* f = matrix + matrix_size;
@@ -303,7 +303,7 @@ void compute(const T* path, const T* deriv, T* out, const Layout& l, int device,
             const T* input = path + first * path_stride;
             factors<<<make_cuda_1d_grid(mul(count, nf), 128), 128, 0, stream>>>(input, f, v, count, n, d, width, stride);
             CUDA_CHECK(cudaGetLastError());
-            CudaMatrices<T> matrices{handle, count, emulation};
+            CudaMatrices<T> matrices{handle, count};
             const unsigned grid = make_cuda_1d_grid(mul(count, matrix_size), 128);
             if constexpr (!Backward) {
                 T* result = out + first * sig_stride;

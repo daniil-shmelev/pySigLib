@@ -281,8 +281,8 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     const uint64_t paths = std::clamp<uint64_t>((512ULL << 20) / (stride * sizeof(T)), 1, 32);
     int unsafe = 0;
     with_factor_workspace<T>(l, device, batch, paths, stride, packed_metadata.size(),
-        4ULL << 20, true, "prefix-suffix moments", stream, false,
-        [&](cublasHandle_t handle, Fp64Emulation*, uint64_t capacity, T* memory, uint64_t* metadata_buffer, uint64_t*) {
+        4ULL << 20, true, "prefix-suffix moments", stream,
+        [&](cublasHandle_t handle, uint64_t capacity, T* memory, uint64_t* metadata_buffer, uint64_t*) {
         auto* terms = reinterpret_cast<uint4*>(metadata_buffer);
         auto* ids = terms + derivatives.size();
         auto* indices = reinterpret_cast<unsigned*>(ids + words.size());
