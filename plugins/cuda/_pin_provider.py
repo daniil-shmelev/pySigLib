@@ -14,10 +14,8 @@
 # =========================================================================
 """scikit-build-core dynamic-metadata provider.
 
-Returns ``dependencies = ["pysiglib==<version>"]`` for pysiglib-cuda's wheel
-metadata, where ``<version>`` is read from ``pysiglib/_version.py`` (the
-single source of truth). This keeps the cusig <-> cpsig ABI lockstep without
-a literal version string in pyproject.toml.
+Pins the base package to the same version as the plugin and includes the
+CUDA 12 cuBLAS runtime.
 
 PEP 621 forbids expressions in ``[project] dependencies``, hence the build
 backend's ``[tool.scikit-build.metadata.dependencies]`` indirection.
@@ -45,7 +43,7 @@ def _read_pysiglib_version() -> str:
 def dynamic_metadata(field: str, _settings: dict[str, Any] | None) -> list[str]:
     if field != "dependencies":
         raise ValueError("only 'dependencies' is supported, got " + repr(field))
-    return ["pysiglib==" + _read_pysiglib_version()]
+    return ["pysiglib==" + _read_pysiglib_version(), "nvidia-cublas-cu12>=12,<13"]
 
 
 def get_requires_for_dynamic_metadata(_settings: dict[str, Any] | None) -> list[str]:

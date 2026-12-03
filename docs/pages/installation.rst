@@ -23,6 +23,9 @@ ships the CUDA shared library (``cusig``) and the CUDA JAX FFI bindings as a
 sibling package. ``pysiglib`` discovers it at import time; if the plugin is
 absent, ``pysiglib`` runs CPU-only.
 
+Pip also installs NVIDIA's CUDA 12 cuBLAS runtime for the plugin. A compatible
+NVIDIA driver is required to run on the GPU.
+
 JAX support
 ++++++++++++++++++++++++++++++
 

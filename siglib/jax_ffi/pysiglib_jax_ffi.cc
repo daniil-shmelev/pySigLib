@@ -343,8 +343,8 @@ struct CpuFns<float> {
     static constexpr auto bsig = branched_sig_f;
     static constexpr auto bsig_backprop = branched_sig_backprop_f;
     static constexpr auto bsig_coef = branched_sig_coef_f;
-    static constexpr auto coef = sig_coef_method_f;
-    static constexpr auto coef_backprop = sig_coef_backprop_method_f;
+    static constexpr auto coef = sig_coef_f;
+    static constexpr auto coef_backprop = sig_coef_backprop_f;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_f;
 
     static constexpr auto blogsig_join = branched_log_sig_join_f;
@@ -396,8 +396,8 @@ struct CpuFns<double> {
     static constexpr auto bsig = branched_sig_d;
     static constexpr auto bsig_backprop = branched_sig_backprop_d;
     static constexpr auto bsig_coef = branched_sig_coef_d;
-    static constexpr auto coef = sig_coef_method_d;
-    static constexpr auto coef_backprop = sig_coef_backprop_method_d;
+    static constexpr auto coef = sig_coef_d;
+    static constexpr auto coef_backprop = sig_coef_backprop_d;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_d;
 
     static constexpr auto blogsig_join = branched_log_sig_join_d;
@@ -459,8 +459,8 @@ struct CudaFns<float> {
     static constexpr auto bsig = branched_sig_cuda_f;
     static constexpr auto bsig_backprop = branched_sig_backprop_cuda_f;
     static constexpr auto bsig_coef = branched_sig_coef_cuda_f;
-    static constexpr auto coef = sig_coef_method_cuda_f;
-    static constexpr auto coef_backprop = sig_coef_backprop_method_cuda_f;
+    static constexpr auto coef = sig_coef_cuda_f;
+    static constexpr auto coef_backprop = sig_coef_backprop_cuda_f;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_cuda_f;
 
     static constexpr auto blogsig_join = branched_log_sig_join_cuda_f;
@@ -512,8 +512,8 @@ struct CudaFns<double> {
     static constexpr auto bsig = branched_sig_cuda_d;
     static constexpr auto bsig_backprop = branched_sig_backprop_cuda_d;
     static constexpr auto bsig_coef = branched_sig_coef_cuda_d;
-    static constexpr auto coef = sig_coef_method_cuda_d;
-    static constexpr auto coef_backprop = sig_coef_backprop_method_cuda_d;
+    static constexpr auto coef = sig_coef_cuda_d;
+    static constexpr auto coef_backprop = sig_coef_backprop_cuda_d;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_cuda_d;
 
     static constexpr auto blogsig_join = branched_log_sig_join_cuda_d;
