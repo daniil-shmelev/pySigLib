@@ -425,6 +425,18 @@ __global__ void summary_scan_kernel(const T* in, T* out, uint64_t batch, uint64_
 }
 
 // The reverse pass also needs the signature of each chunk for its adjoint scan.
+template<typename F>
+void dispatch_factor_adjoint_dimension(uint64_t d, F run) {
+    switch (d) {
+    case 2: run.template operator()<2>(); break;
+    case 3: run.template operator()<3>(); break;
+    case 4: run.template operator()<4>(); break;
+    case 8: run.template operator()<8>(); break;
+    case 16: run.template operator()<16>(); break;
+    default: run.template operator()<0>(); break;
+    }
+}
+
 template<typename T>
 void prepare_scans(const T* path, T* increments, T* prefixes, T* suffixes, T* output,
     T* summary, T* pscan, T* qscan, T* swap, T* work, uint64_t count, uint64_t dimension,
@@ -716,8 +728,8 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
     const uint64_t chunk_length = option("PYSIGLIB_PS_SCAN_CHUNK", l.scan_degree == 1 ? n : 16), chunks = (n - 1) / chunk_length + 1;
     const uint64_t maxp = l.power[l.left_degree(degree)], maxq = l.power[l.right_degree(degree)];
     const uint64_t factor_bytes = option("PYSIGLIB_PS_FACTOR_BYTES", (batch >= 8 ? 32ULL : 128ULL) << 20);
-    const uint64_t rows = l.scan_degree < l.m ? std::max<uint64_t>(1, std::min(mul(n, l.left_degree(degree)),
-        factor_bytes / mul(mul(2, add(maxp, maxq)), sizeof(T)))) : 0;
+    const uint64_t rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(degree)),
+        factor_bytes / mul(mul(2, add(maxp, maxq)), sizeof(T))));
     const uint64_t temporary = l.offset[std::max(l.scan_degree, l.left_degree(degree)) + 1];
     const uint64_t slots = std::max<uint64_t>(1, std::min({n, uint64_t(256), factor_bytes / mul(mul(4, temporary), sizeof(T))}));
     const uint64_t inc_count = mul(n, d), scan_count = mul(add(n, 1), qlen), summary_count = mul(chunks, qlen);
@@ -793,14 +805,7 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
                         auto fill = [&]<int D>() { coefficient_factors_kernel<T, D><<<make_cuda_1d_grid(mul(count, nr), 8), 256, 0, stream>>>(
                             prefixes, suffixes, inc, left, right, count, unsigned(d), qlen, qlen,
                             unsigned(a), unsigned(b), unsigned(p), unsigned(q), base, nr, stride, q, offset, coefficients); };
-                        switch (d) {
-                        case 2: fill.template operator()<2>(); break;
-                        case 3: fill.template operator()<3>(); break;
-                        case 4: fill.template operator()<4>(); break;
-                        case 8: fill.template operator()<8>(); break;
-                        case 16: fill.template operator()<16>(); break;
-                        default: fill.template operator()<0>(); break;
-                        }
+                        dispatch_factor_adjoint_dimension(d, fill);
                     } else {
                         const uint64_t width = std::max(q, l.power[a - 1]);
                         const bool shared = mul(2, mul(width, sizeof(T))) <= 32768;
@@ -847,14 +852,7 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
                         cuda_detail::factors_backprop_kernel<T, D><<<make_cuda_1d_grid(mul(count, active_slots), 1), 128, 0, stream>>>(
                         prefixes, suffixes, inc, dleft, dright, dprefix, dsuffix, dinc, work,
                         count, d, qlen, a, b, base, nr, active_slots, temporary, stride, power, offset); };
-                    switch (d) {
-                    case 2: reverse_factors.template operator()<2>(); break;
-                    case 3: reverse_factors.template operator()<3>(); break;
-                    case 4: reverse_factors.template operator()<4>(); break;
-                    case 8: reverse_factors.template operator()<8>(); break;
-                    case 16: reverse_factors.template operator()<16>(); break;
-                    default: reverse_factors.template operator()<0>(); break;
-                    }
+                    dispatch_factor_adjoint_dimension(d, reverse_factors);
                     CUDA_CHECK(cudaGetLastError());
                 }
             }
@@ -955,7 +953,7 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
     const bool local_scan = mul(add(qlen, mul(2, scan_power)), sizeof(T)) <= 32768;
     const uint64_t scan_shared = local_scan ? mul(add(qlen, mul(2, scan_power)), sizeof(T)) : 0;
     const unsigned scan_threads = scan_power <= 64 ? 32 : 128;
-    const uint64_t summary_count = low && l.scan_degree == 1 ? 0 : mul(chunks, qlen);
+    const uint64_t summary_count = l.scan_degree == 1 ? 0 : mul(chunks, qlen);
     const bool custom_work = option("PYSIGLIB_PS_WORKSPACE_BYTES", 0, true) != 0;
     const bool compress = !custom_work && (std::is_same_v<T, double> || n >= 512 || (d == 2 && n >= 128));
     const gpu_symmetric::Maps maps(l, n, compress ? rows : 0, sizeof(T));
@@ -1086,7 +1084,7 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
                 }
                 if (paired) ++k;
             }
-            if (fused && l.scan_degree < degree) {
+            if (fused) {
                 const uint64_t first = l.offset[l.scan_degree + 1] - (scalar ? 0 : 1);
                 sum_partials_kernel<<<make_cuda_1d_grid(mul(count, output_stride - first), 256), 256, 0, stream>>>(
                     partial, output, count, contract_chunks, stride, output_stride, first);

@@ -57,7 +57,7 @@ struct StreamGroup {
 struct CpuPlan {
     uint64_t n, plen, qlen, maxp, rows, psize, qsize, count, workspace_count, powers;
     uint64_t stream_segments = 0, stream_factor_count = 0, stream_elements_per_segment = 0;
-    bool low, fused, paired;
+    bool fused;
     PreparationStrategy strategy = PreparationStrategy::stored;
     std::array<StreamGroup, 3> stream_groups{};
     uint64_t stream_group_count = 0;
@@ -67,25 +67,18 @@ struct CpuPlan {
         maxp = l.power[l.left_degree(l.m)];
         const uint64_t maxq = l.power[l.right_degree(l.m)];
         const uint64_t factor_bytes = option("PYSIGLIB_PS_FACTOR_BYTES", 64ULL << 20);
-        rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(l.m)), factor_bytes / mul(add(maxp, maxq), itemsize)));
-        const uint64_t stored_rows = rows;
+        const uint64_t stored_rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(l.m)),
+            factor_bytes / mul(add(maxp, maxq), itemsize)));
 
-        low = l.m <= 6;
-        paired = !l.ps_split;
-        const bool specialized = !l.ps_split && low && (l.d == 2 || l.d == 3 || l.d == 4 || l.d == 8);
-        const bool direct_eligible = specialized && l.scan_degree == l.h && l.scan_degree == 1
-            && (l.m == 2 || l.m == 3);
-        const bool stream_shape_eligible = specialized && l.scan_degree == l.h && l.m >= 4 && l.m <= 6;
-        const bool automatic_stream = stream_shape_eligible && (
+        const bool specialized = !l.ps_split && l.m <= 6 && (l.d == 2 || l.d == 3 || l.d == 4 || l.d == 8);
+        const bool direct_eligible = specialized && l.m <= 3;
+        const bool automatic_stream = specialized && l.m >= 4 && (
             (l.d == 2 && l.m == 6)
             || (l.d == 3 && (l.m >= 5 || batch >= 32))
             || (l.d == 4 && (l.m >= 5 || itemsize == sizeof(double) || batch >= 32))
             || (l.d == 8 && (l.m >= 5 || itemsize == sizeof(float) || batch >= 32)));
         if (direct_eligible) strategy = PreparationStrategy::direct;
         else if (automatic_stream) strategy = PreparationStrategy::streamed;
-        fused = specialized && l.power[l.m] <= 1024 && (jobs == 1 || mul(n, l.power[l.m]) < 65536);
-        if (strategy != PreparationStrategy::stored) { fused = false; rows = 0; }
-        if (fused) rows = 0;
         psize = mul(add(n, 1), plen); qsize = mul(add(n, 1), qlen);
         powers = l.offset[l.left_degree(l.m) + 1];
         if (strategy == PreparationStrategy::streamed) {
@@ -94,7 +87,7 @@ struct CpuPlan {
                 StreamGroup& group = stream_groups[stream_group_count++];
                 group.level = k; group.a = (k + 1) / 2; group.b = k / 2;
                 group.p = l.power[group.a]; group.q = l.power[group.b];
-                group.paired = paired && k % 2 && k < l.m;
+                group.paired = k % 2 && k < l.m;
                 group.qnext = group.paired ? l.power[group.b + 1] : 0;
                 stream_elements_per_segment = add(stream_elements_per_segment,
                     mul(group.a, add(add(group.p, group.q), group.qnext)));
@@ -106,10 +99,6 @@ struct CpuPlan {
             if (!stream_segments) {
                 strategy = PreparationStrategy::stored;
                 stream_group_count = stream_elements_per_segment = 0;
-                rows = stored_rows;
-                fused = specialized && l.power[l.m] <= 1024
-                    && (jobs == 1 || mul(n, l.power[l.m]) < 65536);
-                if (fused) rows = 0;
             }
             for (uint64_t index = 0; index < stream_group_count; ++index) {
                 StreamGroup& group = stream_groups[index];
@@ -122,9 +111,11 @@ struct CpuPlan {
                     group.next_offset = stream_factor_count;
                     stream_factor_count = add(stream_factor_count, mul(group_rows, group.qnext));
                 }
-                rows = std::max(rows, group_rows);
             }
         }
+        fused = strategy == PreparationStrategy::stored && specialized && l.power[l.m] <= 1024
+            && (jobs == 1 || mul(n, l.power[l.m]) < 65536);
+        rows = strategy == PreparationStrategy::stored && !fused ? stored_rows : 0;
         if (strategy == PreparationStrategy::direct) {
             count = workspace_count = 0;
         } else if (strategy == PreparationStrategy::streamed) {
@@ -236,8 +227,7 @@ template<typename T, int D, int A>
 void small_powers(const T* v, T* powers) {
     powers[0] = 1;
     for (int x = 0; x < D; ++x) powers[1 + x] = v[x];
-    if constexpr (A >= 2)
-        for (int x = 0; x < D * D; ++x) powers[1 + D + x] = v[x / D] * v[x % D];
+    for (int x = 0; x < D * D; ++x) powers[1 + D + x] = v[x / D] * v[x % D];
     if constexpr (A >= 3)
         for (int x = 0; x < D * D * D; ++x) powers[1 + D + D * D + x] = powers[1 + D + x / D] * v[x % D];
 }
@@ -314,7 +304,7 @@ void stream_fill_segment(const T* prefix, const T* suffix, const T* v, const T* 
         small_right_values<T, D, B, J>(suffix, v, right + row * Q);
     };
     pack.template operator()<0>();
-    if constexpr (A >= 2) pack.template operator()<1>();
+    pack.template operator()<1>();
     if constexpr (A >= 3) pack.template operator()<2>();
     if constexpr (Paired) {
         T* next = factors + group.next_offset;
@@ -329,7 +319,7 @@ void stream_fill_segment(const T* prefix, const T* suffix, const T* v, const T* 
             extend_right_factor(next + row * Q * D, previous, suffix, v, J, B, l);
         };
         extend.template operator()<0>();
-        if constexpr (A >= 2) extend.template operator()<1>();
+        extend.template operator()<1>();
         if constexpr (A >= 3) extend.template operator()<2>();
     }
 }
@@ -382,19 +372,14 @@ void streamed_low_path(const Path<T>& path, T* output, bool scalar, int jobs,
             small_powers<T, D, Amax>(v, powers);
             for (uint64_t index = 0; index < plan.stream_group_count; ++index) {
                 const StreamGroup& group = plan.stream_groups[index];
-                auto fill = [&]<int K>() {
-                    if (group.paired)
-                        stream_fill_segment<T, D, K, true>(prefixes + i * plan.plen, state, v, powers,
-                            factors, temporary, i - first, group, l);
-                    else
-                        stream_fill_segment<T, D, K, false>(prefixes + i * plan.plen, state, v, powers,
-                            factors, temporary, i - first, group, l);
+                auto fill = [&]<int K, bool Paired>() {
+                    stream_fill_segment<T, D, K, Paired>(prefixes + i * plan.plen, state, v, powers,
+                        factors, temporary, i - first, group, l);
                 };
                 switch (group.level) {
-                case 3: fill.template operator()<3>(); break;
-                case 4: fill.template operator()<4>(); break;
-                case 5: fill.template operator()<5>(); break;
-                case 6: fill.template operator()<6>(); break;
+                case 3: fill.template operator()<3, true>(); break;
+                case 4: fill.template operator()<4, false>(); break;
+                case 5: fill.template operator()<5, M == 6>(); break;
                 }
             }
             cpu_detail::prepend(state, v, l, work);
@@ -423,28 +408,25 @@ void streamed_low_path(const Path<T>& path, T* output, bool scalar, int jobs,
 
 template<typename T, int D, int K>
 void fused_level(const T* increments, const T* prefixes, const T* suffixes, T* output,
-    int jobs, const CpuPlan& plan) {
+    const CpuPlan& plan) {
     constexpr int A = (K + 1) / 2, B = K / 2, P = small_power(D, A), Q = small_power(D, B);
     constexpr int powers_size = small_offset(D, A + 1);
-    const int workers = mul(plan.n, uint64_t(P) * Q) >= 65536 ? jobs : 1;
-    parallel_range(P, workers, [&](uint64_t first, uint64_t end) {
-        std::fill(output + first * Q, output + end * Q, T(0));
-        T powers[powers_size], r[Q];
-        for (uint64_t i = 0; i < plan.n; ++i) {
-            const T* v = increments + i * D;
-            small_powers<T, D, A>(v, powers);
-            auto accumulate = [&]<int J>() {
-                small_right_values<T, D, B, J>(suffixes + (i + 1) * plan.qlen, v, r);
-                for (uint64_t x = first; x < end; ++x) {
-                    const T value = small_left_value<T, D, A, J>(prefixes + i * plan.plen, powers, x);
-                    for (int y = 0; y < Q; ++y) output[x * Q + y] += value * r[y];
-                }
-            };
-            accumulate.template operator()<0>();
-            if constexpr (A >= 2) accumulate.template operator()<1>();
-            if constexpr (A >= 3) accumulate.template operator()<2>();
-        }
-    });
+    std::fill_n(output, P * Q, T(0));
+    T powers[powers_size], r[Q];
+    for (uint64_t i = 0; i < plan.n; ++i) {
+        const T* v = increments + i * D;
+        small_powers<T, D, A>(v, powers);
+        auto accumulate = [&]<int J>() {
+            small_right_values<T, D, B, J>(suffixes + (i + 1) * plan.qlen, v, r);
+            for (uint64_t x = 0; x < P; ++x) {
+                const T value = small_left_value<T, D, A, J>(prefixes + i * plan.plen, powers, x);
+                for (int y = 0; y < Q; ++y) output[x * Q + y] += value * r[y];
+            }
+        };
+        accumulate.template operator()<0>();
+        accumulate.template operator()<1>();
+        if constexpr (A >= 3) accumulate.template operator()<2>();
+    }
 }
 
 template<typename T>
@@ -452,19 +434,11 @@ void one_path(const T* input, T* output, uint64_t dimension, uint64_t length, bo
     bool lead_lag, T end_time, bool scalar, int jobs, const Layout& l, const CpuPlan& plan,
     const SymmetricPlan& symmetric, T* storage) {
     Path<T> path(input, dimension, length, time_aug, lead_lag, end_time);
-    if (plan.strategy == PreparationStrategy::direct) {
-        auto run = [&]<int D>() { direct_low_path<T, D>(path, output, plan.n, l.m, scalar, l); };
-        switch (l.d) {
-        case 2: run.template operator()<2>(); break;
-        case 3: run.template operator()<3>(); break;
-        case 4: run.template operator()<4>(); break;
-        case 8: run.template operator()<8>(); break;
-        }
-        return;
-    }
-    if (plan.strategy == PreparationStrategy::streamed) {
+    if (plan.strategy != PreparationStrategy::stored) {
         auto run = [&]<int D>() {
-            switch (l.m) {
+            if (plan.strategy == PreparationStrategy::direct)
+                direct_low_path<T, D>(path, output, plan.n, l.m, scalar, l);
+            else switch (l.m) {
             case 4: streamed_low_path<T, D, 4>(path, output, scalar, jobs, l, plan, storage); break;
             case 5: streamed_low_path<T, D, 5>(path, output, scalar, jobs, l, plan, storage); break;
             case 6: streamed_low_path<T, D, 6>(path, output, scalar, jobs, l, plan, storage); break;
@@ -486,7 +460,7 @@ void one_path(const T* input, T* output, uint64_t dimension, uint64_t length, bo
     T* state = storage + count;
     T* work = state + qlen;
     T* factor_work = work + l.power[l.scan_degree];
-    if (plan.low && l.scan_degree == 1) {
+    if (l.scan_degree == 1) {
         const auto first = path[0], last = path[n];
         for (uint64_t i = 0; i <= n; ++i) {
             const auto current = path[i];
@@ -511,10 +485,9 @@ void one_path(const T* input, T* output, uint64_t dimension, uint64_t length, bo
             auto run = [&]<int D>() {
                 T* result = output + l.offset[k] - (scalar ? 0 : 1);
                 auto level = [&]<int K>() {
-                    fused_level<T, D, K>(increments, prefixes, suffixes, result, jobs, plan);
+                    fused_level<T, D, K>(increments, prefixes, suffixes, result, plan);
                 };
                 switch (k) {
-                case 2: level.template operator()<2>(); break;
                 case 3: level.template operator()<3>(); break;
                 case 4: level.template operator()<4>(); break;
                 case 5: level.template operator()<5>(); break;
@@ -525,12 +498,11 @@ void one_path(const T* input, T* output, uint64_t dimension, uint64_t length, bo
             case 2: run.template operator()<2>(); break;
             case 3: run.template operator()<3>(); break;
             case 4: run.template operator()<4>(); break;
-            case 8: run.template operator()<8>(); break;
             }
             continue;
         }
         const uint64_t a = l.left_degree(k), b = l.right_degree(k), p = l.power[a], q = l.power[b], total = mul(n, a);
-        const bool paired = plan.paired && k % 2 && k < l.m;
+        const bool paired = !l.ps_split && k % 2 && k < l.m;
         const uint64_t pitch = paired ? l.power[b + 1] : q;
         for (uint64_t base = 0; base < total; base += row_count) {
             const uint64_t count_rows = std::min(row_count, total - base);
