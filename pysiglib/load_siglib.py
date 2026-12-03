@@ -19,7 +19,7 @@ import os
 import sys
 import platform
 import ctypes
-from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, c_void_p, POINTER
+from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, POINTER
 from collections.abc import Callable
 
 ######################################################

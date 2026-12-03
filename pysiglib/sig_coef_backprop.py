@@ -35,8 +35,8 @@ def sig_coef_backprop(
         time_aug : bool = False,
         lead_lag : bool = False,
         end_time : float = 1.,
-        n_jobs : int = 1,
-        method = "prefix_suffix"
+        method = "prefix_suffix",
+        n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     """
     This function is required to backpropagate through signature coefficient computation.
@@ -65,13 +65,13 @@ def sig_coef_backprop(
     :type lead_lag: bool
     :param end_time: End time for time-augmentation, :math:`t_L`.
     :type end_time: float
+    :param method: ``"prefix_suffix"`` (default) contracts word-restricted prefix and suffix factors.
+        ``"horner"`` evaluates the coefficient by Horner recursion.
+    :type method: str
     :param n_jobs: Number of threads to run in parallel. If n_jobs = 1, the computation is run serially.
         If set to -1, all available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs)
         threads are used. For example if n_jobs = -2, all threads but one are used.
     :type n_jobs: int
-    :param method: ``"prefix_suffix"`` (default) contracts word-restricted prefix and suffix factors.
-        ``"horner"`` evaluates the coefficient by Horner recursion.
-    :type method: str
     :return: Derivatives of the scalar function :math:`F` with respect to the path(s), :math:`\\partial F / \\partial x`.
         This is an array of the same shape as the provided path(s).
     :rtype: numpy.ndarray | torch.Tensor

@@ -439,10 +439,10 @@ void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const T* deri
     const uint64_t* indices, uint64_t words, const uint64_t* degrees, uint64_t batch,
     uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, T end_time,
     bool prefixes, int method) {
-    if (method < 0 || method > word_coefficient::prefix_suffix) throw std::invalid_argument("Invalid coefficient method");
-    if (method != word_coefficient::horner)
+    word_coefficient::check_method(method);
+    if (method == word_coefficient::prefix_suffix)
         sig_coef_cuda_impl<T, Backward>(path, out, coefs, deriv, indices, words, degrees,
-            batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false, method == word_coefficient::prefix_suffix);
+            batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false, true);
     else
         sig_coef_horner_cuda<T, Backward>(path, out, coefs, deriv, indices, words, degrees,
             batch, dimension, length, time_aug, lead_lag, end_time, prefixes, !time_aug && !lead_lag);

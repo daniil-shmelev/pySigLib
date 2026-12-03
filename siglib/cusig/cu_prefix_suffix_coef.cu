@@ -806,17 +806,17 @@ bool prefix_suffix_coef_cuda(const T* path, T* out, const T* coefs, const T* see
             if constexpr (Backward) if (!degree) continue;
             const uint64_t jobs = pc::mul(batch, words);
             const bool paired = !Backward && !prefixes && degree >= 2 && !axis;
+            const bool can_group = !axis && !time_aug && !lead_lag && words <= 16;
             const unsigned path_threads = segments <= (degree <= 10 ? 512 : 256) ? unsigned((segments + 31) / 32) * 32 : 0;
             const uint64_t increments_bytes = (path_threads + 1) * dimension * sizeof(T);
             const bool direct = Backward && dimension >= 32 && 2 * increments_bytes + 64 * sizeof(T) > (48u << 10);
             const uint64_t path_bytes = increments_bytes * (Backward && !direct ? 2 : 1);
-            const bool path_group = !axis && (Backward || paired) && !time_aug && !lead_lag && path_threads &&
-                words <= 16 && path_bytes <= budget &&
+            const bool path_group = can_group && (Backward || paired) && path_threads && path_bytes <= budget &&
                 (path_bytes + 64 * sizeof(T) <= (48u << 10) ||
                     cuda_shared_memory_fits(64 * sizeof(T), path_bytes, cuda_shared_memory_limits()));
             const unsigned warp_items = segments <= 128 ? 4 : segments <= 256 ? 8 : segments <= 512 ? 16 : 32;
             const uint64_t warp_bytes = dimension * (32 * warp_items + 1) * sizeof(T);
-            const bool warp_forward = paired && !time_aug && !lead_lag && words <= 16 && segments > 64 &&
+            const bool warp_forward = can_group && paired && segments > 64 &&
                 (words >= 4 || warp_items == 8 || (warp_items >= 16 && dimension <= 4 && degree >= 8)) &&
                 segments <= (degree <= 8 ? 1024 : degree <= 16 ? 512 : 256) && warp_bytes <= budget &&
                 (warp_bytes <= (48u << 10) || cuda_shared_memory_fits(0, warp_bytes, cuda_shared_memory_limits()));

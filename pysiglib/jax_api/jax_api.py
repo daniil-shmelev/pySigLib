@@ -83,7 +83,6 @@ from ..branched_sig_metrics import (
     expected_branched_sig_score as expected_branched_sig_score_forward,
     branched_sig_mmd as branched_sig_mmd_forward,
 )
-from ..words import word_to_idx
 from ..param_checks import check_type, check_non_neg, check_word_or_word_list, parse_dyadic_order, check_n_jobs
 from ..sig_length import sig_length as _sig_length, log_sig_length as _log_sig_length
 from ._ffi import (
@@ -1662,8 +1661,8 @@ def sig_coef(
     lead_lag: bool = False,
     end_time: float = 1.0,
     prefixes: bool = False,
-    n_jobs: int = 1,
     method = "prefix_suffix",
+    n_jobs: int = 1,
 ):
     ensure_registered()
 
