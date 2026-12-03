@@ -1114,13 +1114,16 @@ def test_jax_ps_log_sig_forward_and_grad(device, dtype, jitted, method, sig_meth
     path = np.random.default_rng(27).normal(scale=0.05, size=(2, 7, 2)).astype(dtype)
     correction = None if lead_lag else np.array([0.0, 0.001, -0.001, 0.0], dtype=dtype)
     options = dict(time_aug=time_aug, lead_lag=lead_lag, correction=correction)
-    pysiglib.prepare_log_sig(2, 3, method, time_aug=time_aug, lead_lag=lead_lag, device=device)
-    signature = pysiglib.sig(path, 3, scalar_term=True, **options)
     projection_options = dict(time_aug=time_aug, lead_lag=lead_lag, method=method)
+    # The NumPy reference uses the CPU basis cache regardless of the JAX device.
+    pysiglib.prepare_log_sig(2, 3, device="cpu", **projection_options)
+    signature = pysiglib.sig(path, 3, scalar_term=True, **options)
     expected = pysiglib.sig_to_log_sig(signature, 2, 3, **projection_options)
     seeds = np.random.default_rng(28).normal(size=expected.shape).astype(dtype)
     sig_derivs = pysiglib.sig_to_log_sig_backprop(signature, seeds, 2, 3, **projection_options)
     reference_grad = pysiglib.sig_backprop(path, signature, sig_derivs, 3, **options)
+    if device != "cpu":
+        pysiglib.prepare_log_sig(2, 3, device=device, **projection_options)
     x = _as_jax_array(path, device, dtype)
     weights = _as_jax_array(seeds, device, dtype)
 

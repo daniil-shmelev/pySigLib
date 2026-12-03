@@ -337,6 +337,11 @@ jobs:
               # resolve `pysiglib` from site-packages (installed wheel) rather
               # than from the checked-out /workspace/pysiglib/ source tree.
               cd /tmp
+              # Record the actual hardware and resolved packages for native crashes.
+              uname -sm
+              grep -m1 -E "^model name" /proc/cpuinfo || true
+              grep -m1 -E "^flags" /proc/cpuinfo || true
+              $PY -m pip list
               $PY -c "import os, pysiglib; expected=os.environ[\"EXPECTED_VERSION\"]; actual=pysiglib.__version__; assert actual==expected, \"Version mismatch: built wheel reports \"+actual+\", workflow input expected \"+expected; print(\"Version verified:\", actual)"
               $PY -m pytest /workspace/tests/ -v
             '
@@ -521,6 +526,8 @@ jobs:
           "PYSIGLIB_TEST_VENV=$venv" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           Write-Host "venv: $venv"
       - name: Install wheels + test deps
+        env:
+          PIP_NO_CACHE_DIR: "1"
         run: |
           $ErrorActionPreference = "Stop"
           function Invoke-Checked {
@@ -537,6 +544,16 @@ jobs:
               Write-Host "$Name failed (attempt $i), retrying in 15s..."
               Start-Sleep -Seconds 15
             }
+          }
+
+          # CUDA PyTorch downloads a multi-GB wheel; avoid caching a second copy
+          # on this persistent runner and surface the space available to pip.
+          $installDrives = @($env:TEMP, $env:PYSIGLIB_TEST_VENV) |
+            ForEach-Object { [System.IO.Path]::GetPathRoot($_) } |
+            Select-Object -Unique
+          foreach ($root in $installDrives) {
+            $drive = [System.IO.DriveInfo]::new($root)
+            Write-Host ("Available on {0}: {1:N1} GiB" -f $root, ($drive.AvailableFreeSpace / 1GB))
           }
 
           Invoke-Checked { python -m pip install --upgrade pip }
@@ -1043,6 +1060,7 @@ jobs:
       - name: Install from TestPyPI + test deps
         env:
           EXPECTED_VERSION: ${{ inputs.version }}
+          PIP_NO_CACHE_DIR: "1"
         run: |
           $ErrorActionPreference = "Stop"
           function Invoke-Checked {
@@ -1059,6 +1077,16 @@ jobs:
               Write-Host "$Name failed (attempt $i), retrying in 15s..."
               Start-Sleep -Seconds 15
             }
+          }
+
+          # CUDA PyTorch downloads a multi-GB wheel; avoid caching a second copy
+          # on this persistent runner and surface the space available to pip.
+          $installDrives = @($env:TEMP, $env:PYSIGLIB_TEST_VENV) |
+            ForEach-Object { [System.IO.Path]::GetPathRoot($_) } |
+            Select-Object -Unique
+          foreach ($root in $installDrives) {
+            $drive = [System.IO.DriveInfo]::new($root)
+            Write-Host ("Available on {0}: {1:N1} GiB" -f $root, ($drive.AvailableFreeSpace / 1GB))
           }
 
           Invoke-Checked { python -m pip install --upgrade pip }
