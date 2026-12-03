@@ -175,7 +175,7 @@ def test_prefix_suffix_ranges(device, dtype):
 def test_prefix_suffix_empty_batch_and_invalid_method(device):
     x = torch.empty((2, 0, 5, 2), device=device)
     assert pysiglib.sig_coef(x, [(), (0, 1)], method="ps").shape == (2, 0, 2)
-    for method in (None, "unknown", "auto", "pascal", "prefix_suffix"):
+    for method in (None, "unknown", "auto", "prefix_suffix"):
         with pytest.raises(ValueError, match="method"):
             pysiglib.sig_coef(x, (0,), method=method)
         with pytest.raises(ValueError, match="method"):
@@ -185,7 +185,7 @@ def test_prefix_suffix_empty_batch_and_invalid_method(device):
             torch_api.sig_coef(x, (0,), method=method)
 
 
-@pytest.mark.parametrize("method", [None, "unknown", "auto", "pascal", "prefix_suffix"])
+@pytest.mark.parametrize("method", [None, "unknown", "auto", "prefix_suffix"])
 def test_prefix_suffix_jax_invalid_method(jax_cpu, method):
     jax = pytest.importorskip("jax")
     import pysiglib.jax_api as jax_api
@@ -206,6 +206,20 @@ def test_prefix_suffix_generic_cpu_and_workspace(monkeypatch):
     monkeypatch.setenv("PYSIGLIB_COEFFICIENT_WORKSPACE_BYTES", "1")
     with pytest.raises(Exception, match="workspace"):
         pysiglib.sig_coef_backprop(x, word, y, np.ones_like(y), method="ps")
+
+
+@pytest.mark.skipif("cuda" not in AVAILABLE_DEVICES, reason="CUDA required")
+@pytest.mark.parametrize("length", [2, 3])
+def test_prefix_suffix_cuda_metadata_only_workspace(length, monkeypatch):
+    x = torch.tensor([[0., 0.], [2., 3.], [3., 4.]], device="cuda")[:length].clone()
+    word = (0, 1)
+    y = pysiglib.sig_coef(x, word, method="ps")
+    seeds = torch.ones_like(y)
+    expected = pysiglib.sig_coef_backprop(x, word, y, seeds, method="ps")
+    metadata_bytes = (3 + len(word)) * np.dtype(np.uint64).itemsize
+    monkeypatch.setenv("PYSIGLIB_COEFFICIENT_WORKSPACE_BYTES", str(metadata_bytes))
+    actual = pysiglib.sig_coef_backprop(x, word, y, seeds, method="ps")
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.skipif("cuda" not in AVAILABLE_DEVICES, reason="CUDA required")

@@ -307,10 +307,10 @@ __global__ void divided_horner_words(const T* path, T* out, const T* saved, cons
 }
 
 template<class T, bool Backward>
-void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
+static void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
     const uint64_t* indices, uint64_t count, const uint64_t* degrees, uint64_t batch,
     uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, T end_time,
-    bool prefixes, bool device_metadata, bool prefix_suffix = false) {
+    bool prefixes, bool device_metadata, bool prefix_suffix) {
     namespace pc = word_coefficient;
     if (!dimension) throw std::invalid_argument("Invalid coefficient dimension");
     if (!batch || !count) return;
@@ -345,21 +345,23 @@ void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
     }
     const uint64_t output_elements = Backward ? pc::mul(batch, pc::mul(length, dimension)) : pc::mul(batch, width);
     const uint64_t output_bytes = pc::mul(output_elements, sizeof(T));
-    const uint64_t workspace = pc::add(pc::mul(metadata.size(), sizeof(uint64_t)), prefix_suffix && Backward ? sizeof(int) : 0);
+    const uint64_t metadata_bytes = pc::mul(metadata.size(), sizeof(uint64_t));
     if (prefix_suffix || deep) {
         const uint64_t budget = pc::workspace_limit();
-        if (workspace > budget) throw std::runtime_error("Coefficient workspace limit is too small");
-        if (!deep && length > 1 && prefix_suffix_coef_cuda<T, Backward>(path, out, coefs, deriv, indices,
+        if (metadata_bytes > budget) throw std::runtime_error("Coefficient workspace limit is too small");
+        const uint64_t remaining = budget - metadata_bytes;
+        if (!deep && length > 1 && (!Backward || remaining >= sizeof(int)) &&
+            prefix_suffix_coef_cuda<T, Backward>(path, out, coefs, deriv, indices,
             host_degrees.data(), metadata.data(), count, batch, dimension, length, width, prefixes, time_aug,
             lead_lag, end_time, stream)) return;
-        CudaBuf<uint64_t> info(workspace);
-        CUDA_CHECK(cudaMemcpyAsync(info.get(), metadata.data(), metadata.size()*sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CudaBuf<uint64_t> info(metadata_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(info.get(), metadata.data(), metadata_bytes, cudaMemcpyHostToDevice, stream));
         if constexpr (Backward) if (output_bytes) CUDA_CHECK(cudaMemsetAsync(out, 0, output_bytes, stream));
         const uint64_t jobs = pc::mul(batch, count);
         const auto blocks = unsigned(std::min<uint64_t>(1 + (jobs-1)/128, CUDA_GRID_X_LIMIT));
         CudaBuf<T> scratch;
         if (deep) {
-            const uint64_t available = (budget - workspace) / sizeof(T);
+            const uint64_t available = remaining / sizeof(T);
             uint64_t stride = pc::add(pc::mul(6, max_degree), 1);
             if (stride > available) throw std::runtime_error("Coefficient workspace limit is too small");
             if constexpr (Backward) if (length > 1) {
@@ -379,10 +381,10 @@ void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return;
     }
-    CudaBuf<uint64_t> device_words(workspace);
+    CudaBuf<uint64_t> device_words(metadata_bytes);
     std::lock_guard<std::mutex> lock(c_one_over_fact_mu);
     try {
-        CUDA_CHECK(cudaMemcpyAsync(device_words.get(), metadata.data(), metadata.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(device_words.get(), metadata.data(), metadata_bytes, cudaMemcpyHostToDevice, stream));
         const uint64_t* device_indices = device_metadata ? indices : device_words.get() + 3 * count;
         void* symbol = nullptr;
         {
@@ -451,39 +453,19 @@ void sig_coef_cuda_impl(const T* path, T* out, const T* coefs, const T* deriv,
 }
 
 template<class T, bool Backward>
-void sig_coef_horner_cuda(const T* path, T* out, const T* coefs, const T* deriv,
-    const uint64_t* indices, uint64_t count, const uint64_t* degrees, uint64_t batch,
-    uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, T end_time,
-    bool prefixes, bool device_metadata) {
-    sig_coef_cuda_impl<T, Backward>(path, out, coefs, deriv, indices, count, degrees,
-        batch, dimension, length, time_aug, lead_lag, end_time, prefixes, device_metadata);
-}
-
-#define INSTANTIATE_HORNER(T, B) \
-template void sig_coef_horner_cuda<T, B>(const T*, T*, const T*, const T*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, T, bool, bool)
-INSTANTIATE_HORNER(float, false);
-INSTANTIATE_HORNER(float, true);
-INSTANTIATE_HORNER(double, false);
-INSTANTIATE_HORNER(double, true);
-#undef INSTANTIATE_HORNER
-
-template<class T, bool Backward>
-void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const T* deriv,
+static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const T* deriv,
     const uint64_t* indices, uint64_t words, const uint64_t* degrees, uint64_t batch,
     uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, T end_time,
     bool prefixes, int method) {
     word_coefficient::check_method(method);
-    if (method == word_coefficient::prefix_suffix)
-        sig_coef_cuda_impl<T, Backward>(path, out, coefs, deriv, indices, words, degrees,
-            batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false, true);
-    else
-        sig_coef_horner_cuda<T, Backward>(path, out, coefs, deriv, indices, words, degrees,
-            batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false);
+    sig_coef_cuda_impl<T, Backward>(path, out, coefs, deriv, indices, words, degrees,
+        batch, dimension, length, time_aug, lead_lag, end_time, prefixes, false,
+        method == word_coefficient::prefix_suffix);
 }
 
 extern "C" {
 	CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes) noexcept {
-		CUDA_SAFE_CALL((sig_coef_horner_cuda<float, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., prefixes, true)));
+		CUDA_SAFE_CALL((sig_coef_cuda_impl<float, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., prefixes, true, false)));
 	}
 
 	CUSIG_API int sig_coef_method_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug, bool lead_lag, float end_time, int method) noexcept {
@@ -491,7 +473,7 @@ extern "C" {
 	}
 
 	CUSIG_API int sig_coef_backprop_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length) noexcept {
-		CUDA_SAFE_CALL((sig_coef_horner_cuda<float, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., true, true)));
+		CUDA_SAFE_CALL((sig_coef_cuda_impl<float, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., true, true, false)));
 	}
 
 	CUSIG_API int sig_coef_backprop_method_cuda_f(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, float end_time, int method) noexcept {
@@ -499,7 +481,7 @@ extern "C" {
 	}
 
 	CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes) noexcept {
-		CUDA_SAFE_CALL((sig_coef_horner_cuda<double, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., prefixes, true)));
+		CUDA_SAFE_CALL((sig_coef_cuda_impl<double, false>(path, out, nullptr, nullptr, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., prefixes, true, false)));
 	}
 
 	CUSIG_API int sig_coef_method_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug, bool lead_lag, double end_time, int method) noexcept {
@@ -507,7 +489,7 @@ extern "C" {
 	}
 
 	CUSIG_API int sig_coef_backprop_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length) noexcept {
-		CUDA_SAFE_CALL((sig_coef_horner_cuda<double, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., true, true)));
+		CUDA_SAFE_CALL((sig_coef_cuda_impl<double, true>(path, out, coefs, derivs, multi_idx, num_multi_idx, degrees, batch_size, dimension, length, false, false, 1., true, true, false)));
 	}
 
 	CUSIG_API int sig_coef_backprop_method_cuda_d(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, double end_time, int method) noexcept {
