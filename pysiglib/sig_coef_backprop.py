@@ -35,7 +35,7 @@ def sig_coef_backprop(
         time_aug : bool = False,
         lead_lag : bool = False,
         end_time : float = 1.,
-        method = "prefix_suffix",
+        method = "ps",
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     """
@@ -52,7 +52,7 @@ def sig_coef_backprop(
         of lists of integers in :math:`[0, d-1]`, where :math:`d` is the dimension of the path(s).
     :type words: tuple[int, ...] | list[tuple[int, ...]]
     :param coefs: Coefficients from ``pysiglib.sig_coef`` with ``prefixes=True``.
-        With ``method="prefix_suffix"``, ``prefixes=False`` is also supported and
+        With ``method="ps"``, ``prefixes=False`` is also supported and
         uses one coefficient and one derivative per requested word.
     :type coefs: numpy.ndarray | torch.Tensor
     :param derivs: Derivatives of the scalar function :math:`F` with respect to the signature coefficients,
@@ -65,7 +65,7 @@ def sig_coef_backprop(
     :type lead_lag: bool
     :param end_time: End time for time-augmentation, :math:`t_L`.
     :type end_time: float
-    :param method: ``"prefix_suffix"`` (default) contracts word-restricted prefix and suffix factors.
+    :param method: ``"ps"`` (default) contracts word-restricted prefix and suffix factors.
         ``"horner"`` evaluates the coefficient by Horner recursion.
     :type method: str
     :param n_jobs: Number of threads to run in parallel. If n_jobs = 1, the computation is run serially.
@@ -89,10 +89,10 @@ def sig_coef_backprop(
 
         path = np.random.default_rng(0).normal(size=(10, 100, 2))
         word = (0, 1, 0)
-        coefs = pysiglib.sig_coef(path, word, prefixes=True, method="prefix_suffix")
+        coefs = pysiglib.sig_coef(path, word, prefixes=True, method="ps")
         derivs = np.zeros_like(coefs)
         derivs[..., -1] = 1
-        path_derivs = pysiglib.sig_coef_backprop(path, word, coefs, derivs, method="prefix_suffix")
+        path_derivs = pysiglib.sig_coef_backprop(path, word, coefs, derivs, method="ps")
         print(path_derivs)
 
     .. code-block:: python
@@ -103,10 +103,10 @@ def sig_coef_backprop(
 
         path = torch.rand((10, 100, 5))
         words = [(0,), (1, 2)]
-        coefs = pysiglib.sig_coef(path, words, time_aug=True, lead_lag=True, method="prefix_suffix")
+        coefs = pysiglib.sig_coef(path, words, time_aug=True, lead_lag=True, method="ps")
         derivs = torch.ones_like(coefs)
         path_derivs = pysiglib.sig_coef_backprop(
-            path, words, coefs, derivs, time_aug=True, lead_lag=True, method="prefix_suffix",
+            path, words, coefs, derivs, time_aug=True, lead_lag=True, method="ps",
         )
         print(path_derivs)
 

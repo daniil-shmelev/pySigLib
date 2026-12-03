@@ -1661,7 +1661,7 @@ def sig_coef(
     lead_lag: bool = False,
     end_time: float = 1.0,
     prefixes: bool = False,
-    method = "prefix_suffix",
+    method = "ps",
     n_jobs: int = 1,
 ):
     ensure_registered()
@@ -1684,8 +1684,8 @@ def sig_coef(
         raise ValueError("words must be a non-empty list of multi-indices.")
     words = tuple(tuple(w) for w in words)
     coefs = _sig_coef(path, words, time_aug, lead_lag, end_time, n_jobs, method_code,
-                      prefixes or method != "prefix_suffix")
-    if prefixes or method == "prefix_suffix":
+                      prefixes or method != "ps")
+    if prefixes or method == "ps":
         return coefs
     offsets = np.cumsum([max(len(w), 1) for w in words]) - 1
     return coefs[..., jnp.asarray(offsets)]

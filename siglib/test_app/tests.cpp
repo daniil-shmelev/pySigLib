@@ -1188,8 +1188,8 @@ void profile_coefficient(const std::string& directory, const std::map<std::strin
         return it == options.end() ? std::string(fallback) : it->second;
     };
     const bool gpu = value("backend", "cpu") == "cuda";
-    const auto phase = value("phase", "both"), method_name = value("method", "prefix_suffix");
-    const std::map<std::string, int> methods{{"horner", 0}, {"prefix_suffix", 1}};
+    const auto phase = value("phase", "both"), method_name = value("method", "ps");
+    const std::map<std::string, int> methods{{"horner", 0}, {"ps", 1}};
     const int method = methods.at(method_name), threads = std::stoi(value("threads", "1"));
     const uint64_t m = std::stoull(value("degree", "16")), n = std::stoull(value("segments", "256"));
     const uint64_t batch = std::stoull(value("batch", "32")), words = std::stoull(value("words", "8"));

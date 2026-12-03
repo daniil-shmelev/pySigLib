@@ -28,9 +28,9 @@ from .data_handlers import SigInputHandler, PathInputHandler, SigOutputHandler
 
 
 def _check_coef_method(method):
-    if method not in ("horner", "prefix_suffix"):
-        raise ValueError("method must be 'horner' or 'prefix_suffix'")
-    return {"horner": 0, "prefix_suffix": 1}[method]
+    if method not in ("horner", "ps"):
+        raise ValueError("method must be 'horner' or 'ps'")
+    return {"horner": 0, "ps": 1}[method]
 
 
 def extract_sig_coef(
@@ -120,7 +120,7 @@ def sig_coef(
         lead_lag : bool = False,
         end_time : float = 1.,
         prefixes : bool = False,
-        method = "prefix_suffix",
+        method = "ps",
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     """
@@ -155,7 +155,7 @@ def sig_coef(
         For example, passing ``words=[(1,2), (3,2,1)]`` with ``prefixes=True`` returns an
         output equivalent to passing ``words=[(1,), (1,2), (3,), (3,2), (3,2,1)]`` with ``prefixes=False``.
     :type prefixes: bool
-    :param method: ``"prefix_suffix"`` (default) contracts word-restricted prefix and suffix factors.
+    :param method: ``"ps"`` (default) contracts word-restricted prefix and suffix factors.
         ``"horner"`` evaluates the coefficient by Horner recursion.
     :type method: str
     :param n_jobs: Number of threads to run in parallel. If n_jobs = 1, the computation is run serially.

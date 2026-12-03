@@ -208,10 +208,10 @@ def sig_coef(
         lead_lag: bool = False,
         end_time: float = 1.,
         prefixes: bool = False,
-        method = "prefix_suffix",
+        method = "ps",
         n_jobs: int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
-    save_prefixes = prefixes or method != "prefix_suffix"
+    save_prefixes = prefixes or method != "ps"
     coefs_ = SigCoef.apply(path, words, time_aug, lead_lag, end_time, n_jobs, method, save_prefixes)
     return _get_coef_from_prefixes(words, coefs_, prefixes) if save_prefixes else coefs_
 
