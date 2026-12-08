@@ -808,7 +808,8 @@ public:
         prepare_alphabet();
         if (options.order == SignatureOrder::outside && options.degree >= 3 && l) prepare_endpoint_geometry();
         terminal_sample_norms_ = alloc(siglasso::multiply(n, alphabet.size()));
-        if (joint_search_enabled() && options.order == SignatureOrder::outside && options.degree > 4 && !options.memory_limit && l)
+        if (joint_search_enabled() && options.order == SignatureOrder::outside && options.degree > 4 &&
+            d >= 24 && !options.memory_limit && l)
             tail_bounds_ = alloc(siglasso::multiply(2 * d, n));
         if (options.terminal == TerminalBound::projected && l)
             projection_boxes_ = alloc(siglasso::multiply(box_planes * alphabet.size(), n));
@@ -1206,8 +1207,8 @@ public:
                 bool found = false;
                 for (size_t target = 0; target < queries.size(); ++target) {
                     auto* q = queries[target];
-                    if (std::abs(b_.bound_dot(values, q->residual.data, n)) * factor + allowance[target] < q->penalty ||
-                        q->active.count(word)) continue;
+                    if (q->active.count(word) ||
+                        std::abs(b_.bound_dot(values, q->residual.data, n)) * factor + allowance[target] < q->penalty) continue;
                     const double score = siglasso::finite(std::abs(b_.dot(values, q->residual.data, n)) * factor);
                     if (score <= q->penalty) continue;
                     found = true;
@@ -1358,7 +1359,7 @@ public:
             hn::StoreU(hn::Mul(hn::Abs(hn::LoadU(tag, residual + i)), norm), tag, norms + i);
         }
     }
-    void project_terminal(const double* factors, const siglasso::Array& residual, double rounding, double tiny) {
+    void project_terminal(const double* factors, double rounding, double tiny) {
         const size_t n = options.samples, l = options.length - 1, targets = std::max<size_t>(1, batch_signed.size());
         constexpr size_t stride = projection_panels + 1;
         const size_t size = stride * (1 + targets) * n;
@@ -1382,13 +1383,6 @@ public:
             for (size_t p = 0; p < projection_panels; ++p)
                 project += sum[p * n + i] * sum[p * n + i] * inverse_length[p];
             perpendicular[i] = std::sqrt(std::max(0., squared - project) + rounding * squared + tiny);
-        }
-        for (size_t t = 0; t < targets; ++t) {
-            const auto* r = batch_signed.empty() ? residual.data : batch_signed[t].data;
-            auto* v = sum + stride * (1 + t) * n;
-            for (size_t p = 0; p < projection_panels; ++p)
-                for (size_t i = 0; i < n; ++i) v[p * n + i] = r[i] * sum[p * n + i];
-            for (size_t i = 0; i < n; ++i) v[projection_panels * n + i] = std::abs(r[i]) * perpendicular[i];
         }
     }
     // The group intervals enclose the signed projection on panel-constant
@@ -1494,26 +1488,29 @@ public:
             }
             return norms;
         };
-        using ResponseGroups = std::array<std::array<double, sample_groups>, siglasso::max_response_batch>;
-        const auto response_groups = [&](const double* v) {
-            ResponseGroups groups{};
-            for (size_t t = 0; t < batch_ratios.size(); ++t) for (size_t g = 0; g < sample_groups; ++g) {
-                const size_t first = n * g / sample_groups, end = n * (g + 1) / sample_groups;
-                const double squared = weighted_square(v + first, batch_ratios[t].data + first, end - first);
-                groups[t][g] = std::sqrt(squared + tiny);
-            }
-            return groups;
+        struct ResponseGroups {
+            const double* values;
+            std::array<std::array<double, sample_groups>, siglasso::max_response_batch> norms;
+            size_t ready = 0;
         };
         const auto coarse = [&](const auto& group, size_t a) {
             double sum = 0;
             for (size_t g = 0; g < sample_groups; ++g) sum += group[g] * channel_group_norms_.data[a * sample_groups + g];
             return sum;
         };
-        const auto separated = [&](const ResponseGroups& groups, size_t a, size_t q) {
+        const auto separated = [&](ResponseGroups& groups, size_t a, size_t q) {
             if (batch_ratios.size() < 2) return false;
             double largest = 0.;
             for (size_t t = 0; t < batch_ratios.size(); ++t) {
-                largest = std::max(largest, coarse(groups[t], a));
+                if (t == groups.ready) {
+                    for (size_t g = 0; g < sample_groups; ++g) {
+                        const size_t first = n * g / sample_groups, end = n * (g + 1) / sample_groups;
+                        const double squared = weighted_square(groups.values + first, batch_ratios[t].data + first, end - first);
+                        groups.norms[t][g] = std::sqrt(squared + tiny);
+                    }
+                    ++groups.ready;
+                }
+                largest = std::max(largest, coarse(groups.norms[t], a));
                 if ((largest + tiny) * (1 + rounding) * weights[k + q] / n + slack >= cutoff()) return false;
             }
             return excluded(largest, q);
@@ -1547,7 +1544,7 @@ public:
         // Test a dyadic alphabet block using the largest channel norm in each
         // sample group. Leaves share the exact signed contraction below.
         const auto screened_channels = [&](size_t first, size_t end, size_t block, const auto& group,
-                const auto& separate, size_t q, auto&& refine, auto&& visit_range) {
+                ResponseGroups& separate, size_t q, auto&& refine, auto&& visit_range) {
             if (!Grouped || end <= first + 3) {
                 visit_range(first, end);
                 return;
@@ -1580,8 +1577,9 @@ public:
             if (inner_mask && !inner_mask->any(first, end)) return;
             if (excluded(bound_dot(norms, ForwardPair && pair ? inner_norm : first_norm, n), q)) return;
             const auto group = grouped_norm(norms);
-            const auto separate = response_groups(norms);
+            ResponseGroups separate{norms, {}};
             bool projected = false;
+            size_t weighted_targets = 0;
             const auto projection = [&](size_t index) {
                 if (primitive_norms_.owner) {
                     if (!projected) {
@@ -1619,11 +1617,21 @@ public:
                 // path. Several panel tests per target can exceed that work.
                 if (index < d && targets * (projection_panels + 1) > l) return false;
                 if (!projected) {
-                    project_terminal(factors, residual, rounding, tiny);
+                    project_terminal(factors, rounding, tiny);
                     projected = true;
                 }
                 double maximum = 0.;
                 for (size_t t = 0; t < targets; ++t) {
+                    if (t == weighted_targets) {
+                        const auto* r = batch_signed.empty() ? residual.data : batch_signed[t].data;
+                        const auto* sums = projection_workspace_.data;
+                        auto* weighted = projection_workspace_.data + (projection_panels + 1) * (1 + t) * n;
+                        for (size_t p = 0; p < projection_panels; ++p)
+                            for (size_t i = 0; i < n; ++i) weighted[p * n + i] = r[i] * sums[p * n + i];
+                        for (size_t i = 0; i < n; ++i)
+                            weighted[projection_panels * n + i] = std::abs(r[i]) * sums[projection_panels * n + i];
+                        ++weighted_targets;
+                    }
                     const double value = projected_radius(index, t);
                     if (!std::isfinite(value) || !((value + tiny) * (1 + rounding) * weights[k + q] / n + slack < cutoff())) return false;
                     maximum = std::max(maximum, value);
@@ -1662,7 +1670,7 @@ public:
         if (levels == 2 && (!Grouped || !last[1] || last[1]->any(0, d))) {
             word.push_back(0);
             const auto group = grouped_norm(operators);
-            const auto separate = response_groups(operators);
+            ResponseGroups separate{operators, {}};
             const size_t first_b = Grouped && floor.length && task.high == floor_a + 1 ? floor_b + 1 : 0;
             const size_t end_b = Grouped && ceiling.length && task.low == ceiling_a ? ceiling_b + 1 : d;
             bool tail_ready = false;
