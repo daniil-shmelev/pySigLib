@@ -281,8 +281,12 @@ maxima use upward-rounded bfloat16 and tensor-log norms use upward-rounded
 8-bit integers with a scale per channel. The tensor-log search can exclude
 all admissible final letters using group norms before fetching their paths.
 Workers share read-only geometry. Between restricted solves, the solver can
-retain the lower triangle of the Gram matrix for surviving terms. An explicit
-memory limit uses the individually budgeted search.
+retain the lower triangle of the Gram matrix for surviving terms. With an
+explicit memory limit, response batches, subtree workers and output share
+the same native budget. If search exhausts that budget, the solver retries
+the current penalty with smaller batches and fewer subtree workers, down to
+one response and one subtree at a time. Each response retains its own
+optimality check. A fit that still exceeds the limit raises ``MemoryError``.
 
 ``kkt_violation`` gives the maximum stationarity error or a conservative upper
 bound. Squared fits also return a primal-dual gap. Each target has its own

@@ -67,6 +67,8 @@ struct WordHash {
 };
 inline bool word_less(const Word& a, const Word& b) { return a.size() == b.size() ? a < b : a.size() < b.size(); }
 
+class BudgetExceeded : public std::bad_alloc {};
+
 class Budget {
     size_t used_ = 0, peak_ = 0, limit_;
     mutable std::mutex mutex_;
@@ -74,8 +76,8 @@ public:
     explicit Budget(size_t limit) : limit_(limit) {}
     void acquire(size_t bytes) {
         std::lock_guard lock(mutex_);
-        if (bytes > std::numeric_limits<size_t>::max() - used_ || (limit_ && bytes > limit_ - used_))
-            throw std::bad_alloc();
+        if (limit_ && bytes > limit_ - used_) throw BudgetExceeded();
+        if (bytes > std::numeric_limits<size_t>::max() - used_) throw std::bad_alloc();
         used_ += bytes;
         peak_ = std::max(peak_, used_);
     }
@@ -229,6 +231,8 @@ struct SearchOptions : SigLassoOptions {
     bool selected_only;
     bool accelerate_solver;
     bool lyndon_products = false;
+    size_t response_batch_size = 1;
+    size_t subtree_workers = 1;
     SignatureOrder order = SignatureOrder::prefix;
     TerminalBound terminal = TerminalBound::norm;
     bool grouped_terminals() const {

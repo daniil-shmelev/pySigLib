@@ -344,7 +344,7 @@ class LogSearch final : public FeatureSearch {
         // Each worker holds a segment operator for one child. Use a smaller
         // concurrency limit on narrow alphabets, where there are fewer siblings.
         const size_t limit = d_ >= 96 ? 4 : (d_ >= 24 ? 3 : 1);
-        const size_t workers = std::min({limit, static_cast<size_t>(b_.options.n_jobs), letters.size()});
+        const size_t workers = std::min({limit, b_.options.subtree_workers, letters.size()});
         terminal_geometry(32. * (n_ + 1) * (l_ + 1) * std::numeric_limits<double>::min());
         while (terminal_workers_.size() < workers) {
             auto backend = b_.terminal_worker();
@@ -756,7 +756,7 @@ public:
             for (size_t q = 0; q <= last; ++q) {
                 const size_t next = h ? u->word[q % h] : 0;
                 const bool terminal = m_ - h - q == 3;
-                const bool parallel = terminal && b_.visit_column && b_.options.n_jobs != 1 && d_ >= 12 && !capacity;
+                const bool parallel = terminal && b_.visit_column && b_.options.subtree_workers > 1 && d_ >= 12 && !capacity;
                 std::vector<size_t> letters;
                 const auto descend = [&](size_t a) {
                     auto child = search_child(stem, a);

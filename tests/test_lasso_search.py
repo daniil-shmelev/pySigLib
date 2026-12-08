@@ -23,7 +23,27 @@ import pysiglib
 
 
 @pytest.mark.parametrize("fit", [pysiglib.sig_lasso, pysiglib.log_sig_lasso])
-def test_equal_scores_on_independent_columns(fit):
+def test_response_search_under_memory_limit(fit):
+    rng = np.random.default_rng(7321)
+    paths = rng.normal(size=(96, 8, 5)).cumsum(axis=1)
+    targets = np.repeat((paths[:, -1, 0] - paths[:, 0, 0])[:, None], 6, axis=1)
+    reference = fit(paths, targets, 3, .06, n_jobs=4)
+    for limit in (8 << 20, 192 << 10):
+        model = fit(paths, targets, 3, .06, n_jobs=4, memory_limit=limit)
+        assert model["stats"]["output_bytes"] <= model["stats"]["peak_bytes"] <= limit
+        assert np.all(model["converged"]) and np.max(model["kkt_violation"]) <= 1e-8
+        assert model["words"] == reference["words"]
+        np.testing.assert_allclose(model["coef"], reference["coef"], atol=1e-8)
+        np.testing.assert_allclose(model["intercept"], reference["intercept"], atol=1e-8)
+        if limit >= reference["stats"]["peak_bytes"]:
+            assert model["stats"]["search_passes"] == reference["stats"]["search_passes"]
+    with pytest.raises(MemoryError):
+        fit(paths, targets, 3, .06, n_jobs=4, memory_limit=1024)
+
+
+@pytest.mark.parametrize("fit", [pysiglib.sig_lasso, pysiglib.log_sig_lasso])
+@pytest.mark.parametrize("degree,jobs,limit", [(1, 1, None), (2, 4, 8 << 20)])
+def test_equal_scores_on_independent_columns(fit, degree, jobs, limit):
     dimension = 20
     basis = np.eye(dimension)
     endpoints = np.concatenate((basis, -basis))
@@ -32,11 +52,11 @@ def test_equal_scores_on_independent_columns(fit):
     alpha = 0.5 / dimension
 
     with pytest.warns(RuntimeWarning, match="global KKT check"):
-        first = fit(paths, y, 1, alpha, max_iter=1)
+        first = fit(paths, y, degree, alpha, max_iter=1, n_jobs=jobs, memory_limit=limit)
     assert not first["converged"]
     assert first["words"] == [(j,) for j in range(16)]
 
-    model = fit(paths, y, 1, alpha)
+    model = fit(paths, y, degree, alpha, n_jobs=jobs, memory_limit=limit)
     assert model["converged"]
     assert model["words"] == [(j,) for j in range(dimension)]
     np.testing.assert_allclose(model["coef"], 0.5)
