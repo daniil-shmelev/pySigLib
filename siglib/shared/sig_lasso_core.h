@@ -111,7 +111,7 @@ struct Column {
 
 struct Node {
     Word word;
-    Array coefficients, moments, integrals, values, linear_integrals, tt_state;
+    Array coefficients, moments, moment_norms, integrals, values, linear_integrals, tt_state, terminal_norms;
     std::shared_ptr<void> metadata;
 };
 using NodePtr = std::shared_ptr<Node>;

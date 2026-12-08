@@ -613,6 +613,9 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
     };
     std::map<Word, SharedColumn, decltype(&word_less)> live(&word_less);
     const bool share = search->response_batch() > 1;
+    const bool share_initial = share && !o.lyndon_products && !o.memory_limit && !previous && !initial.empty();
+    std::vector<Column> initial_columns;
+    auto initial_metadata = share_initial ? b.account(multiply(initial.size(), 192 + 16 * degree)) : nullptr;
     SharedGram shared_gram;
     if (previous) shared_gram.next_id = previous->words.size() + 1;
     std::vector<std::vector<std::pair<Word, double>>> coefs(o.targets);
@@ -641,8 +644,13 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
             }
         } else {
             s.intercept = s.initial_intercept();
-            for (const auto& w : initial)
-                s.add(w, search->selected(w)->values);
+            if (share_initial && target) {
+                for (const auto& column : initial_columns) s.add_column(column);
+            } else {
+                for (const auto& w : initial)
+                    s.add(w, search->selected(w, !share_initial)->values);
+                if (share_initial) for (const auto& term : s.terms) initial_columns.push_back(term.column);
+            }
         }
         uint64_t updates = 0;
         constexpr size_t admission_limit = 16;
