@@ -316,6 +316,35 @@ def test_cv_shares_native_memory_with_prediction(monkeypatch):
     assert all(0 < available < limit for available in budgets)
 
 
+def test_budgeted_grid_visits_each_penalty_once():
+    rng = np.random.default_rng(7321)
+    x = rng.normal(size=(96, 8, 5)).cumsum(axis=1)
+    y = np.repeat((x[:, -1, 0] - x[:, 0, 0])[:, None], 6, axis=1)
+    y[:, :3] += .4 * (x[:, -1, 1] - x[:, 0, 1])[:, None]
+    ratios = np.repeat([[1.1], [.3], [.08]], 6, axis=1)
+    module = import_module('pysiglib.sig_lasso')
+    outputs = []
+    for limit in (None, 352 << 10):
+        rows = []
+
+        def visit(index, model, scale_degree, available):
+            assert index == len(rows) and np.all(model['converged'])
+            if limit is not None:
+                assert model['stats']['peak_bytes'] <= limit and 0 < available < limit
+            rows.append((scale_degree, model['alpha'], model['objective']))
+
+        module._fit_lasso(x, y, 3, ratios, 'sig', loss='squared', fit_intercept=True, tol=1e-8,
+                          max_iter=1000, initial_words=(), memory_limit=limit, time_aug=False,
+                          lead_lag=False, end_time=1., n_jobs=4, tree_order='outside',
+                          terminal_bound='projected', visit=visit, relative=True)
+        assert len(rows) == len(ratios)
+        outputs.append(rows)
+    for reference, limited in zip(*outputs):
+        assert limited[0] == reference[0]
+        np.testing.assert_allclose(limited[1], reference[1], rtol=1e-12)
+        np.testing.assert_allclose(limited[2], reference[2], rtol=1e-8)
+
+
 @pytest.mark.parametrize('loss', ['logistic', 'poisson'])
 def test_cv_rejects_invalid_training_folds_and_targets(loss):
     x = np.zeros((8, 3, 1))
