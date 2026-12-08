@@ -263,8 +263,9 @@ The discrete identity is given in the
 Multiple responses and numerical checks
 ---------------------------------------
 
-For the default double-precision, multi-response squared-loss search at degrees
-two through four, targets can share a traversal. The signature search builds
+For double-precision, multi-response squared loss, targets can share a traversal
+at degrees two through eight for ordinary signatures and two through four for
+products of log-signature coordinates. The signature search builds
 a bound for each path and tests it against the individual penalty-scaled
 residuals. On larger dictionaries, both solvers can first search through one
 degree below the requested truncation. A lower-degree violation gives a valid
@@ -276,8 +277,13 @@ Each target keeps its own signed correlations and dual certificate. A 16-bit
 approximation and its rounding error can prioritise candidates between
 searches. The solver evaluates activated columns in double precision. On
 wider inputs it keeps high-energy channels in memory and reconstructs
-neighbouring cold channels together. For time panels, signature increment
-maxima use upward-rounded bfloat16 and tensor-log norms use upward-rounded
+neighbouring cold channels together. At ordinary-signature degrees five through
+eight, an uncapped joint search keeps all normalised channels on wider inputs.
+It can also screen alphabet blocks using Cauchy-Schwarz bounds over groups of
+training rows and reuse a parent's integrals across its terminal children.
+For the outside-in order, the largest suffix excursion and increment of a
+last channel provide a further norm bound before the terminal contraction.
+For time panels, signature increment maxima use upward-rounded bfloat16 and tensor-log norms use upward-rounded
 8-bit integers with a scale per channel. The tensor-log search can exclude
 all admissible final letters using group norms before fetching their paths.
 Workers share read-only geometry. Between restricted solves, the solver can

@@ -93,6 +93,33 @@ def test_signature_tree_against_complete_design(degree, dimension, targets, jobs
                                    design[:, cols] @ model['coef'] + model['intercept'], atol=1e-12)
 
 
+@pytest.mark.parametrize("degree,dimension,jobs,order,limit", [(5, 24, 4, "outside", None), (5, 24, 4, "outside", 8 << 20),
+                                                               (6, 2, 1, "suffix", None), (8, 2, 2, "lyndon", None)])
+def test_high_degree_joint_search_with_warm_words(degree, dimension, jobs, order, limit):
+    rng = np.random.default_rng(220731)
+    paths = rng.normal(size=(2**degree + 64, 9, 2)).cumsum(axis=1)
+    variation = abs(np.diff(paths, axis=1)).max(axis=2).sum(axis=1)
+    words = [w for k in range(1, degree + 1) for w in product(range(2), repeat=k)]
+    design = pysiglib.sig(paths / variation[:, None, None], degree) * [factorial(len(w)) for w in words]
+    lower = np.column_stack((np.ones(len(paths)), design[:, :-2**degree]))
+    basis, _ = np.linalg.qr(lower)
+    residual = rng.normal(size=(len(paths), 3))
+    residual -= basis @ (basis.T @ residual)
+    cor = design.T @ residual / len(paths)
+    cols = abs(cor).argmax(axis=0)
+    assert len(set(cols)) > 1 and all(len(words[c]) == degree for c in cols)
+    peaks = cor[cols, np.arange(len(cols))]
+    y = residual + design[:, cols] * np.sign(peaks)
+    paths = np.pad(paths, ((0, 0), (0, 0), (0, dimension - 2)))
+    warm = [(0,)] if degree == 5 else [(0,), words[cols[0]]]
+    model = pysiglib.sig_lasso(paths, y, degree, abs(peaks), tree_order=order,
+                               terminal_bound="projected", initial_words=warm, n_jobs=jobs, memory_limit=limit)
+    fitted = pysiglib.sig_lasso_predict(paths, model)
+    assert np.all(model["converged"]) and set(model["words"]) == {words[c] for c in cols}
+    np.testing.assert_allclose(fitted, y - residual, atol=2e-8)
+    assert np.all(np.max(abs(design.T @ (y - fitted) / len(y)), axis=0) <= abs(peaks) + 1e-8)
+
+
 @pytest.mark.parametrize("order,bound", [("prefix", "projected"), ("lyndon", "norm"), ("lyndon", "projected"),
                                         ("suffix", "primitive"), ("energy", "projected"), ("profile", "norm"),
                                         ("forward", "norm"), ("grouped", "primitive"), ("outside", "projected"),

@@ -60,6 +60,9 @@ class LassoCPU final : public siglasso::Backend {
     std::array<ColdChannels, 8> cold_;
     size_t cold_shards_ = 1;
     siglasso::Array terminal_workspace_, terminal_child_storage_;
+    siglasso::Array tail_bounds_, tail_workspace_;
+    std::weak_ptr<siglasso::Node> terminal_parent_;
+    siglasso::Array terminal_basis_;
     static double normalized_position(double delta, double total, double reciprocal) {
         // A subnormal variation can have an infinite reciprocal.
         return siglasso::finite(std::isfinite(reciprocal) ? delta * reciprocal : delta / total);
@@ -199,7 +202,8 @@ class LassoCPU final : public siglasso::Backend {
         pinned_.resize(d);
         cold_shards_ = std::clamp<size_t>(d / 16, 1, cold_.size());
         const size_t hot_channels = options.lyndon_products ? std::min<size_t>(8, d / 4) : std::min<size_t>(48, d / 2);
-        const size_t keep = std::max<size_t>(1, hot_channels);
+        const size_t keep = !options.memory_limit && !options.lyndon_products && options.degree > 4
+            ? d : std::max<size_t>(1, hot_channels);
         auto bank = alloc(siglasso::multiply(keep, n * l));
         for (size_t pos = 0; pos < keep; ++pos) {
             const size_t a = rank[pos].second;
@@ -261,7 +265,7 @@ class LassoCPU final : public siglasso::Backend {
     std::vector<std::unique_ptr<siglasso::Search>> searches_;
     std::vector<size_t> frontier_;
     LassoCPU* channel_source_ = nullptr;
-    siglasso::Array terminal_sample_norms_, panel_scratch_;
+    siglasso::Array terminal_sample_norms_, panel_scratch_, panel_response_norms_;
     siglasso::Array channel_group_norms_;
     siglasso::Array primitive_norms_, difference_norms_;
     siglasso::Array projection_boxes_, projection_workspace_;
@@ -286,6 +290,7 @@ class LassoCPU final : public siglasso::Backend {
     siglasso::Array endpoint_weights_;
     std::vector<double> root_work_;
     std::array<double, 2> terminal_caps_{};
+    double residual_mass_ = 0.;
     // Independent SIMD accumulators shorten the dependency chain. Terminal
     // bounds include their reduction error. Exact correlations still use dot().
     template<bool square = false, class T> double reduction(const T* a, const double* b, size_t n) {
@@ -360,6 +365,7 @@ public:
         endpoints_ = source.endpoints_;
         projection_boxes_ = source.projection_boxes_;
         terminal_sample_norms_ = source.terminal_sample_norms_;
+        tail_bounds_ = source.tail_bounds_;
         compact_panels_ = source.compact_panels_;
     }
     template<typename T>
@@ -524,6 +530,39 @@ public:
         } else for (const auto& r : batch_absolute)
             maximum = std::max(maximum, bound_dot(r.data, majorant, n));
         return maximum;
+    }
+    bool grouped_panels() const {
+        return compact_panels_ && !options.memory_limit && options.degree > 4 && options.samples >= 64;
+    }
+    void prepare_panel_response_norms() {
+        if (!grouped_panels()) return;
+        const size_t n = options.samples, count = panels(), targets = batch_absolute.size();
+        const size_t stride = siglasso::multiply(targets, count * sample_groups);
+        panel_response_norms_ = alloc(siglasso::multiply(alphabet.size(), stride));
+        const double tiny = 32. * (n + 1) * std::numeric_limits<double>::min();
+        batch(alphabet.size(), [&](size_t begin, size_t end) {
+            auto step = alloc(n);
+            for (size_t block = begin; block < end; ++block) {
+                if (alphabet[block].second != alphabet[block].first + 1) continue;
+                for (size_t p = 0; p < count; ++p) {
+                    const auto* codes = compact_panels_->codes.data() + (block * count + p) * n;
+                    for (size_t i = 0; i < n; ++i) step.data[i] = panel_value(codes[i]);
+                    for (size_t t = 0; t < targets; ++t) for (size_t g = 0; g < sample_groups; ++g) {
+                        const size_t first = n * g / sample_groups, last = n * (g + 1) / sample_groups;
+                        auto& out = panel_response_norms_.data[block * stride + (t * count + p) * sample_groups + g];
+                        out = std::sqrt(weighted_square(step.data + first, batch_absolute[t].data + first, last - first) + tiny);
+                    }
+                }
+            }
+        });
+        for (size_t block = alphabet.size(); block-- > 0;) {
+            const auto [lo, hi] = alphabet[block];
+            if (hi - lo == 1) continue;
+            const auto* left = panel_response_norms_.data + (block + 1) * stride;
+            const auto* right = panel_response_norms_.data + (block + 2 * ((hi - lo) / 2)) * stride;
+            auto* out = panel_response_norms_.data + block * stride;
+            for (size_t i = 0; i < stride; ++i) out[i] = std::max(left[i], right[i]);
+        }
     }
     void prepare_compact_panels() {
         const size_t n = options.samples, l = options.length - 1, count = panels();
@@ -724,7 +763,7 @@ public:
         }
         const double error = siglasso::terminal_roundoff(degree, n, options.length - 1);
         const double scale = double(degree * (degree - 1)) / n * (1. + error);
-        const double slack = error * absolute_sum(r) / n + 1e-15;
+        const double slack = error * residual_mass_ / n + 1e-15;
         if (!std::isfinite(scale) || !std::isfinite(slack)) { mask.anchor = SIZE_MAX; return nullptr; }
         for (size_t block = 0; block < alphabet.size();) {
             const auto [lo, hi] = alphabet[block];
@@ -769,6 +808,8 @@ public:
         prepare_alphabet();
         if (options.order == SignatureOrder::outside && options.degree >= 3 && l) prepare_endpoint_geometry();
         terminal_sample_norms_ = alloc(siglasso::multiply(n, alphabet.size()));
+        if (joint_search_enabled() && options.order == SignatureOrder::outside && options.degree > 4 && !options.memory_limit && l)
+            tail_bounds_ = alloc(siglasso::multiply(2 * d, n));
         if (options.terminal == TerminalBound::projected && l)
             projection_boxes_ = alloc(siglasso::multiply(box_planes * alphabet.size(), n));
         if (options.terminal == TerminalBound::primitive && l)
@@ -785,6 +826,21 @@ public:
                 }
                 for (size_t i = begin; i < end; ++i)
                     norms[i] = std::sqrt(norms[i] + 32. * (l + 1) * std::numeric_limits<double>::min()) * (1 + error);
+                if (tail_bounds_.owner) {
+                    double* tail_bound = tail_bounds_.data + 2 * a * n;
+                    double* step_bound = tail_bound + n;
+                    for (size_t i = begin; i < end; ++i) {
+                        double tail = 0., maximum = 0., largest_step = 0.;
+                        for (size_t j = l; j-- > 0;) {
+                            const double step = steps.values.data[j * steps.dimension * n + i];
+                            maximum = std::max(maximum, std::abs(tail));
+                            largest_step = std::max(largest_step, std::abs(step));
+                            tail += step;
+                        }
+                        tail_bound[i] = maximum + error * std::sqrt(double(l)) * norms[i];
+                        step_bound[i] = largest_step;
+                    }
+                }
                 if (primitive_norms_.owner) {
                     double* endpoint = primitive_norms_.data + 2 * a * n;
                     double* norm = endpoint + n;
@@ -1111,6 +1167,7 @@ public:
             auto envelope = b_.alloc(n); b_.fill(envelope, 0.);
             const auto clear_batch = [&] {
                 b_.visit_column = {}; b_.batch_absolute.clear(); b_.batch_ratios.clear(); b_.batch_signed.clear();
+                b_.panel_response_norms_ = {};
             };
             // The dual residual needs the maximum above alpha, even for a word
             // inside the stationarity tolerance that will not enter the fit.
@@ -1164,15 +1221,18 @@ public:
                 }
                 return found;
             };
-            try { tree_->query(envelope, threshold, {}, 0); }
+            try {
+                b_.prepare_panel_response_norms();
+                tree_->query(envelope, threshold, {}, 0);
+            }
             catch (...) { clear_batch(); throw; }
             clear_batch();
             for (auto* q : queries) std::sort(q->found.candidates.begin(), q->found.candidates.end(), siglasso::better);
         }
         double feature_cap() const override { return tree_->feature_cap(); }
         siglasso::NodePtr selected(const siglasso::Word& word, bool keep) override {
-            if (keep && lower_degree_ && word.size() >= b_.options.degree) complete_dictionary();
-            if (keep || b_.options.lyndon_products) return tree_->selected(word, keep);
+            if (lower_degree_ && word.size() >= b_.options.degree) complete_dictionary();
+            if (keep || b_.options.lyndon_products || word.size() > 4) return tree_->selected(word, keep);
             return b_.selected_word<false>(word);
         }
         siglasso::SearchResult query(const siglasso::Array& r, double alpha,
@@ -1184,7 +1244,7 @@ public:
     std::unique_ptr<siglasso::FeatureSearch> make_search() override {
         if (endpoint_input_) return std::make_unique<EndpointSearch>(*this);
         const bool joint = joint_search_enabled();
-        const bool lower = joint && ((options.degree == 4 && (options.lyndon_products || options.dimension >= 24)) ||
+        const bool lower = joint && ((options.degree >= 4 && (options.lyndon_products || options.dimension >= 24)) ||
             (!options.lyndon_products && options.degree == 3 && options.dimension >= 96));
         if (lower && !options.lyndon_products) proposal_degree = options.degree - 1;
         auto tree = options.lyndon_products ? product_tree(options.degree - size_t(lower)) : Backend::make_search();
@@ -1194,6 +1254,16 @@ public:
     void moments(siglasso::Node& node) override {
         const size_t n = options.samples, l = options.length - 1, k = node.word.size(), levels = options.degree - k;
         if (!terminal_only_) node.moments = tt_moments(node);
+        if (grouped_panels() && levels >= 3 && l) {
+            const size_t planes = levels * panels();
+            node.moment_norms = alloc(planes * sample_groups);
+            const double tiny = 32. * (n + 1) * std::numeric_limits<double>::min();
+            for (size_t p = 0; p < planes; ++p) for (size_t g = 0; g < sample_groups; ++g) {
+                const size_t first = n * g / sample_groups, last = n * (g + 1) / sample_groups;
+                const auto* v = node.moments.data + p * n + first;
+                node.moment_norms.data[p * sample_groups + g] = std::sqrt(bound_dot(v, v, last - first) + tiny);
+            }
+        }
         // For the empty word the polynomial and its segment integral both equal one.
         node.integrals = !k ? node.coefficients : alloc(n * l);
         if (levels == 2) node.linear_integrals = alloc(n * l);
@@ -1220,6 +1290,7 @@ public:
         if (levels == 1) { node.coefficients = {}; node.tt_state = {}; }
     }
     void begin_query(const siglasso::Array& residual) override {
+        residual_mass_ = absolute_sum(residual);
         if (endpoints_) for (auto& mask : endpoint_masks_) mask.anchor = SIZE_MAX;
         const size_t n = options.samples, m = options.degree;
         terminal_caps_ = {};
@@ -1253,6 +1324,38 @@ public:
             double value = 0.;
             for (size_t j = 0; j < l; ++j) value += channel.values.data[j * stride + i] * factors[j * n + i];
             values[i] = value;
+        }
+    }
+    template<bool Forward, size_t Blocks, class D>
+    void pair_factors(D tag, size_t first, const siglasso::Node& node, const siglasso::Channel& channel,
+                      const double* residual, double tiny, double* products, double* norms) {
+        const size_t n = options.samples, l = options.length - 1, lanes = hn::Lanes(tag);
+        using V = decltype(hn::Zero(tag));
+        std::array<V, Blocks> tail, squared;
+        tail.fill(hn::Zero(tag)); squared.fill(hn::Zero(tag));
+        for (size_t s = 0; s < l; ++s) {
+            const size_t j = Forward ? s : l - 1 - s;
+            for (size_t b = 0; b < Blocks; ++b) {
+                const size_t i = first + b * lanes, pos = j * n + i;
+                const auto step = hn::LoadU(tag, channel.values.data + j * channel.dimension * n + i);
+                const auto integral = hn::LoadU(tag, node.integrals.data + pos);
+                const auto linear = hn::LoadU(tag, node.linear_integrals.data + pos);
+                V h;
+                if constexpr (Forward) {
+                    h = hn::Add(tail[b], hn::Mul(hn::Sub(integral, linear), step));
+                    tail[b] = hn::Add(tail[b], hn::Mul(integral, step));
+                } else {
+                    tail[b] = hn::Add(tail[b], step);
+                    h = hn::Sub(hn::Mul(integral, tail[b]), hn::Mul(linear, step));
+                }
+                hn::StoreU(h, tag, products + pos);
+                squared[b] = hn::Add(squared[b], hn::Mul(h, h));
+            }
+        }
+        for (size_t b = 0; b < Blocks; ++b) {
+            const size_t i = first + b * lanes;
+            const auto norm = hn::Sqrt(hn::Add(squared[b], hn::Set(tag, tiny)));
+            hn::StoreU(hn::Mul(hn::Abs(hn::LoadU(tag, residual + i)), norm), tag, norms + i);
         }
     }
     void project_terminal(const double* factors, const siglasso::Array& residual, double rounding, double tiny) {
@@ -1346,14 +1449,13 @@ public:
         const double rounding = siglasso::terminal_roundoff(options.degree, n, l);
         const double slack = rounding * std::max(terminal_caps_[0], terminal_caps_[1]) / n + 1e-15;
         const double tiny = 32. * (n + 1) * (l + 1) * std::numeric_limits<double>::min();
-        const size_t size = (levels == 2 ? l + 4 : 2) * n;
+        const size_t size = (levels == 2 ? l + 3 : 2) * n;
         if (visit_column && terminal_workspace_.size < size) terminal_workspace_ = alloc(size);
         auto buffer = visit_column ? terminal_workspace_ : alloc(size);
         double* values = buffer.data;
         double* norms = values + n;
         double* operators = norms + n;
         double* products = levels == 2 ? operators + n : nullptr;
-        double* tail = levels == 2 ? products + n * l : nullptr;
         const auto cutoff = [&] {
             return capacity && result.candidates.size() == capacity ? std::max(alpha, result.candidates.front().score) : alpha;
         };
@@ -1363,9 +1465,9 @@ public:
             result.omitted = std::max(result.omitted, bound);
             return true;
         };
-        std::fill_n(norms, n, 0.);
-        if (levels == 2) std::fill_n(operators, n, 0.);
-        for (size_t j = 0; j < l; ++j) {
+        if (node.terminal_norms.owner) copy(node.terminal_norms.data, norms, n * levels);
+        else std::fill_n(norms, n * levels, 0.);
+        for (size_t j = 0; !node.terminal_norms.owner && j < l; ++j) {
             const double* integral = node.integrals.data + j * n;
             for (size_t i = 0; i < n; ++i) norms[i] += integral[i] * integral[i];
             if (levels == 2) {
@@ -1563,6 +1665,30 @@ public:
             const auto separate = response_groups(operators);
             const size_t first_b = Grouped && floor.length && task.high == floor_a + 1 ? floor_b + 1 : 0;
             const size_t end_b = Grouped && ceiling.length && task.low == ceiling_a ? ceiling_b + 1 : d;
+            bool tail_ready = false;
+            const auto exclude_tail = [&](size_t b) {
+                if (ForwardPair || !tail_bounds_.owner || !node.terminal_norms.owner || batch_ratios.empty()) return false;
+                if (tail_workspace_.size < 2 * n) tail_workspace_ = alloc(2 * n);
+                double* left = tail_workspace_.data;
+                double* diagonal = left + n;
+                if (!tail_ready) {
+                    for (size_t i = 0; i < n; ++i) {
+                        const double weight = std::abs(residual.data[i]) * first_norm[i];
+                        left[i] = weight * std::sqrt(node.terminal_norms.data[i] + tiny);
+                        diagonal[i] = weight * std::sqrt(node.terminal_norms.data[2 * n + i] + tiny);
+                    }
+                    tail_ready = true;
+                }
+                // h_j = I_j * tail_{j+1} + (I_j - J_j) * step_j.
+                const double* bounds = tail_bounds_.data + 2 * b * n;
+                for (size_t i = 0; i < n; ++i) values[i] = left[i] * bounds[i] + diagonal[i] * bounds[n + i];
+                double maximum = 0.;
+                for (const auto& ratio : batch_ratios) {
+                    maximum = std::max(maximum, bound_dot(values, ratio.data, n));
+                    if (!((maximum + tiny) * (1 + rounding) * weights[k + 2] / n + slack < cutoff())) return false;
+                }
+                return excluded(maximum, 2);
+            };
             const auto second_letters = [&](size_t low, size_t high) {
                 for (size_t rank = low; rank < high; ++rank) {
                     const size_t b = Grouped ? letter(rank) : rank;
@@ -1570,27 +1696,18 @@ public:
                     if (excluded(coarse(group, b), 2) || separated(separate, b, 2)) continue;
                     if (excluded(bound_dot(operators, terminal_sample_norms_.data + b * n, n), 2) ||
                         individual(operators, terminal_sample_norms_.data + b * n, 2)) continue;
+                    if (exclude_tail(b)) continue;
                     word[k + (ForwardPair ? 0 : 1)] = b;
                     const auto dx = channel(b);
-                    std::fill_n(tail, n, 0.); std::fill_n(norms, n, 0.);
-                    for (size_t s = 0; s < l; ++s) {
-                        const size_t j = ForwardPair ? s : l - 1 - s;
-                        const double* step = dx.values.data + j * dx.dimension * n;
-                        const double* integral = node.integrals.data + j * n;
-                        const double* linear = node.linear_integrals.data + j * n;
-                        for (size_t i = 0; i < n; ++i) {
-                            double h;
-                            if constexpr (ForwardPair) {
-                                h = tail[i] + (integral[i] - linear[i]) * step[i];
-                                tail[i] += integral[i] * step[i];
-                            } else {
-                                tail[i] += step[i];
-                                h = integral[i] * tail[i] - linear[i] * step[i];
-                            }
-                            products[j * n + i] = h; norms[i] += h * h;
-                        }
-                    }
-                    for (size_t i = 0; i < n; ++i) norms[i] = std::abs(residual.data[i]) * std::sqrt(norms[i] + tiny);
+                    const hn::ScalableTag<double> tag;
+                    const size_t lanes = hn::Lanes(tag);
+                    size_t i = 0;
+                    for (; i + 4 * lanes <= n; i += 4 * lanes)
+                        pair_factors<ForwardPair, 4>(tag, i, node, dx, residual.data, tiny, products, norms);
+                    for (; i + lanes <= n; i += lanes)
+                        pair_factors<ForwardPair, 1>(tag, i, node, dx, residual.data, tiny, products, norms);
+                    for (; i < n; ++i)
+                        pair_factors<ForwardPair, 1>(hn::CappedTag<double, 1>(), i, node, dx, residual.data, tiny, products, norms);
                     visit(2, products);
                 }
             };
@@ -1630,7 +1747,7 @@ public:
         const size_t n = options.samples, k = task.node->word.size();
         const size_t first = highest_degree_only && visit_column ? options.degree - k - 1 : 0;
         const size_t levels = (proposal_degree ? proposal_degree : options.degree) - k;
-        const double slack = siglasso::terminal_roundoff(options.degree, n, options.length - 1) * absolute_sum(residual) / n;
+        const double slack = siglasso::terminal_roundoff(options.degree, n, options.length - 1) * residual_mass_ / n;
         double best = 0.;
         for (size_t q = levels; q-- > first;) {
             if (endpoints_ && k) {
@@ -1640,6 +1757,18 @@ public:
                     continue;
                 }
             }
+            // On each sample group, use Cauchy-Schwarz for a fixed channel,
+            // then take the maximum channel norm within the alphabet block.
+            if (panel_response_norms_.owner && task.node->moment_norms.owner) {
+                const size_t stride = panels() * sample_groups, targets = batch_absolute.size();
+                const auto* norms = task.node->moment_norms.data + q * stride;
+                const auto* block = panel_response_norms_.data + task.block * targets * stride;
+                double upper = 0.;
+                for (size_t t = 0; t < targets && upper < threshold; ++t)
+                    upper = std::max(upper, bound_dot(norms, block + t * stride, stride));
+                upper = upper * (1. + siglasso::terminal_roundoff(options.degree, n, options.length - 1)) + slack;
+                if (upper < threshold) { best = std::max(best, upper); continue; }
+            }
             double total = panel_bound(task, task.node->moments.at(q * panels() * n), residual) + slack;
             if (q == 0 && total >= threshold && task.high - task.low > 1 && increments.owner)
                 total = std::min(total, siglasso::finite(energy_bound(task, residual) * weights[k + 1] / n));
@@ -1647,6 +1776,45 @@ public:
             if (best >= threshold) break;
         }
         return best;
+    }
+    void child_basis(const siglasso::Node& parent, size_t j, double* integral, double* linear) {
+        const size_t n = options.samples, l = options.length - 1;
+        const auto* start = prefix_start(parent, j);
+        for (size_t i = 0; i < n; ++i) integral[i] = start[i] * .5;
+        if (linear) for (size_t i = 0; i < n; ++i) linear[i] = start[i] / 3.;
+        for (size_t a = 1; a <= parent.word.size(); ++a) {
+            const auto* plane = parent.tt_state.data + ((a - 1) * l + j) * n;
+            const double scale = 1. / weights[a + 1];
+            axpy(scale / (a + 2), plane, integral, n);
+            if (linear) axpy(scale / (a + 3), plane, linear, n);
+        }
+    }
+    template<bool Two, class D>
+    void terminal_child_block(D tag, size_t i, const siglasso::Node& parent, const siglasso::Channel& steps,
+                              siglasso::Node& child) {
+        const size_t n = options.samples, l = options.length - 1;
+        auto carry = hn::Zero(tag), squared = carry, op = carry, diagonal = carry;
+        for (size_t j = 0; j < l; ++j) {
+            const size_t pos = j * n + i;
+            const auto dx = hn::LoadU(tag, steps.values.data + j * steps.dimension * n + i);
+            const auto integral = hn::Add(carry, hn::Mul(dx, hn::LoadU(tag, terminal_basis_.data + pos)));
+            hn::StoreU(integral, tag, child.integrals.data + pos);
+            squared = hn::Add(squared, hn::Mul(integral, integral));
+            if constexpr (Two) {
+                const auto linear = hn::Add(hn::Mul(hn::Set(tag, .5), carry), hn::Mul(dx, hn::LoadU(tag, terminal_basis_.data + n * l + pos)));
+                hn::StoreU(linear, tag, child.linear_integrals.data + pos);
+                const auto diag = hn::Sub(integral, linear);
+                if (tail_bounds_.owner) diagonal = hn::Add(diagonal, hn::Mul(diag, diag));
+                op = hn::Add(op, hn::Add(hn::Mul(diag, diag), hn::Mul(hn::Mul(hn::Set(tag, double(l - j - 1)), integral), integral)));
+            }
+            carry = hn::Add(carry, hn::Mul(dx, hn::LoadU(tag, parent.integrals.data + pos)));
+        }
+        hn::StoreU(carry, tag, child.values.data + i);
+        hn::StoreU(squared, tag, child.terminal_norms.data + i);
+        if constexpr (Two) {
+            hn::StoreU(op, tag, child.terminal_norms.data + n + i);
+            if (tail_bounds_.owner) hn::StoreU(diagonal, tag, child.terminal_norms.data + 2 * n + i);
+        }
     }
     // Only I=integral(P) and J=integral(sP) are consumed by a terminal query.
     // For the child Q(s)=carry+D*integral_0^s P(t)dt, a parent monomial
@@ -1659,33 +1827,49 @@ public:
         child->word = parent.word; child->word.push_back(letter);
         child->metadata = account(512 + child->word.size() * 64);
         const bool two = (proposal_degree ? proposal_degree : options.degree) - k - 1 == 2;
+        const bool reuse = visit_column && !options.memory_limit && options.degree > 4;
         if (visit_column) {
-            const size_t size = n + (two ? 2 : 1) * n * l;
+            const size_t norm_planes = reuse ? (two ? 2 + size_t(bool(tail_bounds_.owner)) : 1) : 0;
+            const size_t size = n + (two ? 2 : 1) * n * l + norm_planes * n;
             if (terminal_child_storage_.size < size || terminal_child_storage_.owner.use_count() != 1)
                 terminal_child_storage_ = alloc(size);
             auto& slab = terminal_child_storage_;
             child->values = {slab.data, n, slab.owner};
             child->integrals = {slab.data + n, n * l, slab.owner};
             if (two) child->linear_integrals = {slab.data + n + n * l, n * l, slab.owner};
+            if (reuse) child->terminal_norms = {slab.data + n + (two ? 2 : 1) * n * l, norm_planes * n, slab.owner};
         } else {
             child->values = alloc(n); child->integrals = alloc(n * l);
             if (two) child->linear_integrals = alloc(n * l);
         }
-        fill(child->values, 0.);
         const auto steps = channel(letter);
+        if (reuse) {
+            const size_t size = (two ? 2 : 1) * n * l;
+            if (terminal_parent_.lock() != task.node || terminal_basis_.size != size) {
+                if (terminal_basis_.size != size) terminal_basis_ = alloc(size);
+                for (size_t j = 0; j < l; ++j) {
+                    auto* I = terminal_basis_.data + j * n;
+                    child_basis(parent, j, I, two ? I + l * n : nullptr);
+                }
+                terminal_parent_ = task.node;
+            }
+            const auto compute = [&]<bool Two>() {
+                const hn::ScalableTag<double> tag;
+                const size_t width = hn::Lanes(tag);
+                size_t i = 0;
+                for (; i + width <= n; i += width) terminal_child_block<Two>(tag, i, parent, steps, *child);
+                for (; i < n; ++i) terminal_child_block<Two>(hn::CappedTag<double, 1>(), i, parent, steps, *child);
+            };
+            if (two) compute.template operator()<true>();
+            else compute.template operator()<false>();
+            return child;
+        }
+        fill(child->values, 0.);
         for (size_t j = 0; j < l; ++j) {
             const double* dx = steps.values.data + j * steps.dimension * n;
             double* I = child->integrals.data + j * n;
             double* J = child->linear_integrals.owner ? child->linear_integrals.data + j * n : nullptr;
-            const double* start = prefix_start(parent, j);
-            for (size_t i = 0; i < n; ++i) I[i] = start[i] * .5;
-            if (J) for (size_t i = 0; i < n; ++i) J[i] = start[i] / 3.;
-            for (size_t a = 1; a <= k; ++a) {
-                const double* F = parent.tt_state.data + ((a - 1) * l + j) * n;
-                const double scale = 1. / weights[a + 1];
-                axpy(scale / (a + 2), F, I, n);
-                if (J) axpy(scale / (a + 3), F, J, n);
-            }
+            child_basis(parent, j, I, J);
             if (J) for (size_t i = 0; i < n; ++i) J[i] = .5 * child->values.data[i] + dx[i] * J[i];
             for (size_t i = 0; i < n; ++i) {
                 I[i] = child->values.data[i] + dx[i] * I[i];
@@ -1778,7 +1962,7 @@ public:
         for (auto& shard : cold_) shard.values = {};
         increments = {}; variation = {}; after = {}; alphabet_ratios = {}; compact_panels_.reset(); tt_suffix_ = {};
         responses_ = {}; normalization_ = {}; endpoint_variation_ = {}; terminal_workspace_ = {}; terminal_child_storage_ = {}; terminal_sample_norms_ = {}; channel_group_norms_ = {};
-        panel_scratch_ = {};
+        panel_scratch_ = {}; terminal_basis_ = {}; terminal_parent_.reset(); tail_bounds_ = {}; tail_workspace_ = {};
         projection_boxes_ = {}; projection_workspace_ = {};
         primitive_norms_ = {}; difference_norms_ = {};
         endpoints_.reset(); endpoint_weights_ = {}; endpoint_masks_ = {};
@@ -1837,9 +2021,11 @@ public:
                 worker.proposal_degree = proposal_degree;
                 worker.highest_degree_only = highest_degree_only;
                 worker.visit_column = visit_column; worker.batch_absolute = batch_absolute; worker.batch_ratios = batch_ratios; worker.batch_signed = batch_signed;
+                worker.panel_response_norms_ = panel_response_norms_;
                 for (size_t j = next.fetch_add(1); j < frontier_.size(); j = next.fetch_add(1))
                     found[j] = searches_[worker_id]->query_block(residual, alpha, active, capacity, frontier_[j]);
                 worker.visit_column = {}; worker.batch_absolute.clear(); worker.batch_ratios.clear(); worker.batch_signed.clear();
+                worker.panel_response_norms_ = {};
             }
         });
         for (size_t j = 0; j < searches_.size(); ++j) {
@@ -1898,7 +2084,8 @@ static siglasso::SearchOptions search_options(const SigLassoOptions* options, ui
     if (jobs < 1 || jobs > std::numeric_limits<int>::max()) throw std::invalid_argument("Invalid n_jobs");
     result.n_jobs = static_cast<int>(jobs);
     if (!predict && result.degree > 1) result.subtree_workers = std::min<size_t>(jobs, result.dimension);
-    if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= 4) {
+    const size_t joint_degree = result.lyndon_products ? 4 : 8;
+    if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= joint_degree) {
         size_t batch = siglasso::max_response_batch;
         if (result.degree == 2 && result.dimension < 96) batch = result.lyndon_products ? 6 : 5;
         if (!result.lyndon_products && result.degree == 3 && result.dimension < 96) batch = 5;
