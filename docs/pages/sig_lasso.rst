@@ -7,6 +7,8 @@ Signature and log-signature Lasso
 
 .. autofunction:: pysiglib.sig_lasso_cv
 
+.. autofunction:: pysiglib.sig_lasso_select
+
 .. autofunction:: pysiglib.sig_lasso_predict
 
 Feature dictionaries

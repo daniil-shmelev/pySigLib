@@ -420,3 +420,56 @@ def test_nonlinear_solver_with_dependent_columns(loss):
     assert fit['converged'] and abs(residual.mean()) < 1e-9
     assert np.max(abs(corr)) <= .001 + 1e-9
     np.testing.assert_allclose(corr[active], .001 * np.sign(fit['coef']), atol=1e-9)
+
+
+@pytest.mark.parametrize('relative', [False, True, 'target'])
+@pytest.mark.parametrize('exact_degree', [False, True])
+def test_sig_lasso_select_modes_and_exact_kkt(relative, exact_degree):
+    rng = np.random.default_rng(515)
+    x = rng.normal(size=(48, 8, 5)).cumsum(axis=1)
+    words, full_design = dense_features(x, 3)
+    if exact_degree:
+        idx = [i for i, w in enumerate(words) if len(w) == 3]
+        words = [words[i] for i in idx]
+        design = full_design[:, idx]
+        y = np.column_stack([
+            design[:, words.index((0, 1, 2))] + 0.05 * rng.normal(size=len(x)),
+            2.0 * design[:, words.index((4, 3, 0))] + 0.05 * rng.normal(size=len(x)),
+        ])
+    else:
+        design = full_design
+        y = np.column_stack([
+            design[:, words.index((0, 1))] + 0.05 * rng.normal(size=len(x)),
+            2.0 * design[:, words.index((4, 3))] + 0.05 * rng.normal(size=len(x)),
+        ])
+    max_corr = np.abs(design.T @ (y - y.mean(axis=0))).max(axis=0) / len(x)
+    ratios = np.array([0.85, 0.55, 0.30, 0.15])
+    if relative is False:
+        grid = np.outer(ratios, max_corr)
+    else:
+        grid = np.repeat(ratios[:, None], y.shape[1], axis=1)
+    model = ps.sig_lasso_select(
+        x, y, 3, grid, relative=relative, min_words=2, max_words=30,
+        tree_order='adaptive', terminal_bound='projected',
+        exact_degree=exact_degree, n_jobs=4, tol=1e-8,
+    )
+    assert np.all(model['converged'])
+    assert 2 <= len(model['words']) <= 30
+    if exact_degree:
+        assert all(len(w) == 3 for w in model['words'])
+    cols = [words.index(w) for w in model['words']]
+    pred = design[:, cols] @ model['coef'] + model['intercept']
+    residual = y - pred
+    corr = design.T @ residual / len(x)
+    # Reconstruct the exact per-target penalty vector used for the selected step.
+    if relative is False:
+        step_idx = int(np.argmin(np.abs(grid[:, 0] - np.atleast_1d(model['alpha'])[0])))
+        penalties = grid[step_idx]
+    elif relative is True:
+        step_idx = int(np.argmin(np.abs(ratios * max_corr.max() - np.atleast_1d(model['alpha'])[0])))
+        penalties = np.full(y.shape[1], ratios[step_idx] * max_corr.max())
+    else:
+        step_idx = int(np.argmin(np.abs(ratios * max_corr.max() - np.atleast_1d(model['alpha'])[0])))
+        penalties = ratios[step_idx] * max_corr
+    assert np.all(np.abs(corr).max(axis=0) <= penalties + 1e-6)
+    np.testing.assert_allclose(ps.sig_lasso_predict(x, model, n_jobs=4), pred, atol=1e-11)

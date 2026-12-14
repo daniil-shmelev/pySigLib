@@ -89,7 +89,7 @@ def _check_status(status, device):
 def sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
               tol=None, max_iter=1000, initial_words=(), memory_limit=None, time_aug=False,
               lead_lag=False, end_time=1.0, n_jobs=1, tree_order="prefix", terminal_bound="norm",
-              max_words=None):
+              max_words=None, exact_degree=False):
     r"""Fit a sparse linear predictor on normalized signature coordinates on CPU.
 
     Minimise the mean loss at ``intercept + X @ coef`` plus ``alpha * ||coef||_1``.
@@ -145,9 +145,55 @@ def sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
     The result is independent of any autograd graph.
     """
     _check_search_options(tree_order, terminal_bound)
+    check_type(exact_degree, 'exact_degree', bool)
     return _fixed_fit(path, y, degree, alpha, 'sig', max_words, tree_order=tree_order, terminal_bound=terminal_bound,
                       loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter, initial_words=initial_words,
-                      memory_limit=memory_limit, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+                      memory_limit=memory_limit, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+                      exact_degree=exact_degree)
+
+
+def sig_lasso_select(path, y, degree, alpha_grid, *, relative=False, min_words=None, max_words=None,
+                     loss="squared", fit_intercept=True, tol=None, max_iter=1000, initial_words=(),
+                     memory_limit=None, time_aug=False, lead_lag=False, end_time=1.0, n_jobs=1,
+                     tree_order="prefix", terminal_bound="norm", exact_degree=False):
+    """Select a sparse signature Lasso model by walking a warm-started penalty grid within a word budget.
+
+    Evaluates ``alpha_grid`` (shape ``(n_steps, n_targets)``) in a single native
+    branch-and-bound session, warm-starting each step from the previous fit and
+    stopping early once the union support reaches ``min_words`` or before it
+    exceeds ``max_words``. Set ``relative=True`` to scale the grid by the global
+    null-residual correlation maximum, or ``relative="target"`` for per-target
+    scaling. Set ``exact_degree=True`` to restrict selection to words of length
+    exactly ``degree``.
+    """
+    _check_search_options(tree_order, terminal_bound)
+    _check_fit_options(loss, max_words)
+    check_type(exact_degree, 'exact_degree', bool)
+    if isinstance(relative, bool):
+        rel_mode = 1 if relative else 0
+    elif relative == 'target':
+        rel_mode = 2
+    else:
+        raise ValueError("relative must be a bool or 'target'")
+    best = None
+
+    def _visit(index, model, scale_degree, available):
+        nonlocal best
+        n_w = len(model['words'])
+        if max_words is not None and n_w > max_words:
+            if best is None:
+                best = model
+            return True
+        best = model
+        if min_words is not None and n_w >= min_words:
+            return True
+        return False
+
+    _fit_lasso(path, y, degree, alpha_grid, 'sig', tree_order=tree_order, terminal_bound=terminal_bound,
+               loss=loss, fit_intercept=fit_intercept, tol=tol, max_iter=max_iter, initial_words=initial_words,
+               memory_limit=memory_limit, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+               visit=_visit, relative=rel_mode, exact_degree=exact_degree)
+    return best
 
 
 def log_sig_lasso(path, y, degree, alpha, *, loss="squared", fit_intercept=True,
@@ -272,7 +318,7 @@ def _response_shape(path, y, inputs):
 
 def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol, max_iter,
                initial_words, memory_limit, time_aug, lead_lag, end_time, n_jobs, tree_order=None, terminal_bound=None,
-               visit=None, relative=False):
+               visit=None, relative=False, exact_degree=False):
     for name, value in (('degree', degree), ('max_iter', max_iter)):
         if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 < value < 2**31:
             raise ValueError(name + ' must be a positive integer below 2**31')
@@ -305,7 +351,7 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
     alphas = np.ascontiguousarray(alphas)
     words = []
     for word in initial_words:
-        if not _valid_word(word, degree, inputs.dimension):
+        if not _valid_word(word, degree, inputs.dimension) or (exact_degree and len(word) != degree):
             raise ValueError('initial_words contains an invalid transformed-channel word')
         words.append(tuple(int(a) for a in word))
     words = sorted(set(words), key=lambda word: (len(word), word))
@@ -357,7 +403,7 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
                 allocation_error = error
                 return 1
 
-        dictionary_size = sum(data.dimension**k for k in range(1, degree + 1))
+        dictionary_size = data.dimension**degree if exact_degree else sum(data.dimension**k for k in range(1, degree + 1))
 
         def make_model(penalties):
             selected = [tuple(int(a) for a in out_letters[out_offsets[j]:out_offsets[j + 1]]) for j in range(result_shape.words)]
@@ -391,6 +437,10 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
             return model
 
         native_mode = _SIGNATURE_SEARCH[tree_order, terminal_bound] if feature_type == 'sig' else _FEATURE_TYPES[feature_type]
+        if exact_degree:
+            if feature_type != 'sig':
+                raise ValueError('exact_degree is only supported for ordinary signatures')
+            native_mode |= 0x100
         args = [data.data_ptr, _pointer(response, scalar), _pointer(alphas, c_double)]
         word_args = [_pointer(letters, c_uint64), _pointer(offsets, c_uint64), len(words),
                      native_mode, byref(options), allocate_output]
@@ -404,13 +454,14 @@ def _fit_lasso(path, y, degree, alpha, feature_type, *, loss, fit_intercept, tol
             def visit_model(context, index, scale, scale_degree, available):
                 nonlocal allocation_error
                 try:
-                    visit(index, make_model(alphas[index] * scale), scale_degree, available if memory_limit is not None else None)
-                    return 0
+                    stop = visit(index, make_model(alphas[index] * scale), scale_degree, available if memory_limit is not None else None)
+                    return 2 if stop else 0
                 except BaseException as error:
                     allocation_error = error
                     return 1
 
-            status = CPSIG_WORKING_SET_GRID[data.dtype](*args, len(alphas), relative, *word_args, visit_model, None)
+            rel_int = int(relative) if isinstance(relative, (bool, int, np.integer)) else (2 if relative == 'target' else 0)
+            status = CPSIG_WORKING_SET_GRID[data.dtype](*args, len(alphas), rel_int, *word_args, visit_model, None)
         if allocation_error is not None:
             raise allocation_error
         _check_status(status, 'cpu')
@@ -454,7 +505,8 @@ def sig_lasso_predict(path, model, *, n_jobs=1, memory_limit=None):
             raise ValueError('Invalid model feature word')
     if not inputs.length:
         raise ValueError('Paths must contain at least one point')
-    if not (bool(torch.isfinite(path).all()) if isinstance(path, torch.Tensor) else np.isfinite(path).all()):
+    if (not inputs.batch_size or not model['words']) and not (
+            bool(torch.isfinite(path).all()) if isinstance(path, torch.Tensor) else np.isfinite(path).all()):
         raise ValueError('path must contain only finite values')
     single = coef.ndim == 1
     targets = 1 if single else coef.shape[1]

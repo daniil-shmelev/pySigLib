@@ -173,10 +173,11 @@ class LogSearch final : public FeatureSearch {
     }
     double feature_cap_ = std::numeric_limits<double>::infinity();
     Array scaled_atom_;
+    Array scratch_integrals_, scratch_pair_products_, scratch_single_stats_, scratch_probe_vals_, scratch_sample_bounds_, scratch_pair_weights_, scratch_pair_scale_;
     bool zero_path_ = false;
 
     template<typename Function> void samples(Function action) {
-        if (b_.options.n_jobs == 1 || n_ < 32) action(0, n_);
+        if (b_.options.n_jobs == 1 || n_ < 512) action(0, n_);
         else spawn_batch_threads(n_, b_.options.n_jobs, action);
     }
     StatePtr state(const Word& word, size_t count) {
@@ -343,7 +344,7 @@ class LogSearch final : public FeatureSearch {
                                  const Array& residual, double alpha, const ActiveWords& active, SearchResult& result) {
         // Each worker holds a segment operator for one child. Use a smaller
         // concurrency limit on narrow alphabets, where there are fewer siblings.
-        const size_t limit = d_ >= 96 ? 4 : (d_ >= 24 ? 3 : 1);
+        const size_t limit = d_ >= 64 ? 8 : (d_ >= 24 ? 6 : 4);
         const size_t workers = std::min({limit, b_.options.subtree_workers, letters.size()});
         terminal_geometry(32. * (n_ + 1) * (l_ + 1) * std::numeric_limits<double>::min());
         while (terminal_workers_.size() < workers) {
@@ -424,20 +425,26 @@ class LogSearch final : public FeatureSearch {
         // At the root I=1, J=1/2 and K=-1/2. The kernels can apply these
         // constants directly without storing three copies across paths and time.
         const bool root_constants = h == 0;
+        const bool reuse_scratch = !b_.options.memory_limit;
+        auto get_scratch = [&](Array& slot, size_t sz) -> Array {
+            if (!reuse_scratch) return b_.alloc(sz);
+            if (slot.size < sz || slot.owner.use_count() != 1) slot = b_.alloc(sz);
+            return slot;
+        };
         auto integrals = u->terminal_integrals;
-        if (!root_constants && !integrals.owner) integrals = b_.alloc(multiply(3 * l_, n_));
+        if (!root_constants && !integrals.owner) integrals = get_scratch(scratch_integrals_, multiply(3 * l_, n_));
         Array pair_products;
-        auto single_stats = b_.alloc(2 * n_);
-        auto probe = std::make_shared<State>(); probe->values = b_.alloc(n_);
-        probe->metadata = b_.account(512 + m_ * 32);
-        auto sample_bounds = b_.batch_ratios.empty() ? Array{} : b_.alloc(n_);
+        auto single_stats = get_scratch(scratch_single_stats_, 2 * n_);
+        auto probe = std::make_shared<State>(); probe->values = get_scratch(scratch_probe_vals_, n_);
+        probe->metadata = reuse_scratch ? std::shared_ptr<void>{} : b_.account(512 + m_ * 32);
+        auto sample_bounds = b_.batch_ratios.empty() ? Array{} : get_scratch(scratch_sample_bounds_, n_);
         if (!root_constants && !u->terminal_integrals.owner) samples([&](uint64_t begin, uint64_t end) {
             cpsig::log_terminal_integrals(u->polynomial.data, integrals.data, n_, l_, h, levels, begin, end);
         });
         // H^b = M D^b with M[j,t] = I[j] 1(t>=j) - J[j] 1(t==j) + K[j].
         // The Frobenius norm is independent of both terminal letters.
         const bool screen_pairs = !norms && levels == 2;
-        auto pair_weights = screen_pairs ? b_.alloc(n_) : Array{};
+        auto pair_weights = screen_pairs ? get_scratch(scratch_pair_weights_, n_) : Array{};
         if (screen_pairs) {
             b_.fill(pair_weights, root_constants ? .25 * l_ * (l_ - 1.) : 0.);
             if (!root_constants) for (size_t j = 0; j < l_; ++j) {
@@ -452,7 +459,7 @@ class LogSearch final : public FeatureSearch {
             for (size_t i = 0; i < n_; ++i)
                 pair_weights.data[i] = std::abs(residual.data[i]) * std::sqrt(pair_weights.data[i] + underflow);
         }
-        const auto pair_scale = screen_pairs ? b_.alloc(n_) : Array{};
+        const auto pair_scale = screen_pairs ? get_scratch(scratch_pair_scale_, n_) : Array{};
         std::array<double, sample_groups> operator_norms{};
         if (screen_pairs) for (size_t g = 0; g < sample_groups; ++g) {
             const size_t first = n_ * g / sample_groups, end = n_ * (g + 1) / sample_groups;
@@ -585,7 +592,7 @@ class LogSearch final : public FeatureSearch {
                 if (!prepared) {
                     if (q == 1) prepare_single();
                     else {
-                        if (!pair_products.owner) pair_products = b_.alloc(multiply(l_ + 2, n_));
+                        if (!pair_products.owner) pair_products = get_scratch(scratch_pair_products_, multiply(l_ + 2, n_));
                         const auto other = b_.channel(c);
                         samples([&](uint64_t begin, uint64_t end) {
                             cpsig::log_terminal_products(integrals.data, other.values.data, residual.data, pair_products.data,
@@ -697,12 +704,12 @@ public:
             caps_[h] = 0.;
             for (size_t k = 0; k < h; ++k) caps_[h] += euler[k] / binomial[k] / h;
         }
-        zero_path_ = !l_ || b_.absolute_sum(b_.variation) == 0;
+        zero_path_ = !l_ || b_.absolute_sum(b_.total_variation) == 0;
         if (!zero_path_ && m_ > 2) prepare_channel_variations();
         prepare_letter_factors();
         double variation = 1.;
         if (l_) for (size_t i = 0; i < n_; ++i)
-            variation = std::max(variation, b_.variation.data[i] + b_.after.data[i]);
+            variation = std::max(variation, b_.total_variation.data[i]);
         feature_cap_ = 1.;
         for (size_t h = 1; h <= m_; ++h)
             feature_cap_ = std::max(feature_cap_, padded(caps_[h] * std::pow(variation, int(h)), 1e-11 * (h + 1) * (l_ + 1)));

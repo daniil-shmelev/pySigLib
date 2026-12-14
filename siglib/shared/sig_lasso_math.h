@@ -25,7 +25,7 @@ inline void prepare_sample(const double* increments, double* variation, double* 
     double tail_variation = 0;
     for (size_t j = segments; j-- > 0;) {
         double v = 0;
-        for (size_t a = 0; a < dimension; ++a) v = fmax(v, fabs(increments[(j * dimension + a) * n + i]));
+        for (size_t a = 0; a < dimension; ++a) v = fmax(v, fabs(increments[(a * segments + j) * n + i]));
         variation[j * n + i] = v;
         after[j * n + i] = tail_variation;
         tail_variation += v;
@@ -45,7 +45,7 @@ inline double energy_sample(const double* integrals, const double* increments,
         const size_t c = order ? order[a] : a;
         double value = 0, absolute = 0;
         for (size_t j = 0; j < segments; ++j) {
-            const double term = integrals[j * n + i] * increments[(j * dimension + c) * n + i];
+            const double term = (integrals ? integrals[j * n + i] : 1.0) * increments[(c * segments + j) * n + i];
             value += term; absolute += fabs(term);
         }
         squared += value * value; magnitude += absolute * absolute;

@@ -30,16 +30,17 @@ template<typename D>
 void log_polynomial_block(D tag, const double* parent, const double* increments, double* out, double* values,
     size_t n, size_t l, size_t d, size_t degree, size_t levels, size_t letter, size_t i) {
     const size_t stride = n * l;
+    const auto inv_deg = hn::Set(tag, 1.0 / static_cast<double>(degree));
     for (size_t p = 0; p <= levels; ++p) {
         auto value = hn::Zero(tag);
+        const auto root_c = hn::Set(tag, (p % 2 ? -1. : 1.) / (p + 1));
         for (size_t j = 0; j < l; ++j) {
             const size_t sample = j * n + i;
-            const auto step = hn::Div(hn::LoadU(tag, increments + (j * d + letter) * n + i), hn::Set(tag, static_cast<double>(degree)));
+            const auto step = hn::Mul(hn::LoadU(tag, increments + (j * d + letter) * n + i), inv_deg);
             if (p < levels) hn::StoreU(value, tag, out + p * (degree + 1) * stride + sample);
             for (size_t k = 0; k < degree; ++k) {
-                const auto coefficient = parent ? hn::LoadU(tag, parent + (p * degree + k) * stride + sample)
-                    : hn::Set(tag, (p % 2 ? -1. : 1.) / (p + 1));
-                value = hn::Add(value, hn::Mul(step, coefficient));
+                const auto coefficient = parent ? hn::LoadU(tag, parent + (p * degree + k) * stride + sample) : root_c;
+                value = hn::MulAdd(step, coefficient, value);
                 if (p < levels) hn::StoreU(value, tag, out + (p * (degree + 1) + k + 1) * stride + sample);
             }
         }
@@ -72,9 +73,11 @@ HWY_INLINE void log_child_integrals_block(D tag, const double* parent, const dou
     const size_t plane = n * l;
     auto first = hn::Zero(tag), second = hn::Zero(tag), third = hn::Zero(tag);
     const auto mean = hn::Set(tag, 1. / (h + 1)), moment = hn::Set(tag, 1. / ((h + 1) * (h + 2)));
+    const auto inv_h = hn::Set(tag, 1. / h);
+    const auto vhalf = hn::Set(tag, .5);
     for (size_t j = 0; j < l; ++j) {
         const size_t index = j * n + i;
-        const auto step = hn::Mul(hn::LoadU(tag, dx + j * stride * n + i), hn::Set(tag, 1. / h));
+        const auto step = hn::Mul(hn::LoadU(tag, dx + j * stride * n + i), inv_h);
         auto integral = first, linear = first, extra = second;
         for (size_t k = 0; k < h; ++k) {
             const auto a = parent ? hn::LoadU(tag, parent + k * plane + index) : hn::Set(tag, 1.);
@@ -92,7 +95,7 @@ HWY_INLINE void log_child_integrals_block(D tag, const double* parent, const dou
     for (size_t j = 0; j < l; ++j) {
         double* base = out + j * n + i;
         hn::StoreU(hn::Add(hn::LoadU(tag, base), second), tag, base);
-        hn::StoreU(hn::MulAdd(hn::Set(tag, .5), second, hn::LoadU(tag, base + plane)), tag, base + plane);
+        hn::StoreU(hn::MulAdd(vhalf, second, hn::LoadU(tag, base + plane)), tag, base + plane);
         hn::StoreU(hn::Add(hn::LoadU(tag, base + 2 * plane), third), tag, base + 2 * plane);
     }
 }
@@ -113,13 +116,15 @@ void log_child_integrals_(const double* parent, const double* dx, double* out, d
 template<typename D>
 void log_terminal_integrals_block(D tag, const double* polynomial, double* out, size_t n, size_t l, size_t degree, size_t levels, size_t i) {
     const size_t stride = n * l;
+    const auto inv_dp1 = hn::Set(tag, 1. / (degree + 1));
+    const double inv_dp2 = 1. / (degree + 2);
     for (size_t j = 0; j < l; ++j) {
         auto first = hn::Zero(tag), time = hn::Zero(tag), second = hn::Zero(tag);
         for (size_t k = 0; k <= degree; ++k) {
-            const auto value = hn::Mul(hn::LoadU(tag, polynomial + k * stride + j * n + i), hn::Set(tag, 1. / (degree + 1)));
+            const auto value = hn::Mul(hn::LoadU(tag, polynomial + k * stride + j * n + i), inv_dp1);
             first = hn::Add(first, value);
-            time = hn::Add(time, hn::Mul(value, hn::Set(tag, static_cast<double>(k + 1) / (degree + 2))));
-            if (levels == 2) second = hn::Add(second, hn::Mul(hn::LoadU(tag, polynomial + (degree + 1 + k) * stride + j * n + i), hn::Set(tag, 1. / (degree + 1))));
+            time = hn::MulAdd(value, hn::Set(tag, static_cast<double>(k + 1) * inv_dp2), time);
+            if (levels == 2) second = hn::MulAdd(hn::LoadU(tag, polynomial + (degree + 1 + k) * stride + j * n + i), inv_dp1, second);
         }
         hn::StoreU(first, tag, out + j * n + i);
         hn::StoreU(time, tag, out + stride + j * n + i);
@@ -192,6 +197,23 @@ void log_terminal_values_(const double* products, const double* increments, doub
     const hn::ScalableTag<double> tag;
     const size_t lanes = hn::Lanes(tag);
     size_t i = begin;
+    for (; i + 4 * lanes <= end; i += 4 * lanes) {
+        auto v0 = hn::Zero(tag), c0 = v0, v1 = v0, c1 = v0, v2 = v0, c2 = v0, v3 = v0, c3 = v0;
+        const auto acc = [&](auto& v, auto& c, size_t off, size_t j) {
+            const auto step = hn::LoadU(tag, increments + (j * d + letter) * n + off);
+            const auto term = products ? hn::Mul(hn::LoadU(tag, products + j * n + off), step) : step;
+            const auto adj = hn::Sub(term, c), next = hn::Add(v, adj);
+            c = hn::Sub(hn::Sub(next, v), adj); v = next;
+        };
+        for (size_t j = 0; j < l; ++j) {
+            acc(v0, c0, i, j); acc(v1, c1, i + lanes, j);
+            acc(v2, c2, i + 2 * lanes, j); acc(v3, c3, i + 3 * lanes, j);
+        }
+        if (!hn::AllTrue(tag, hn::And(hn::And(hn::IsFinite(v0), hn::IsFinite(v1)), hn::And(hn::IsFinite(v2), hn::IsFinite(v3)))))
+            throw siglasso::NonfiniteError("Nonfinite log coefficient");
+        hn::StoreU(v0, tag, out + i); hn::StoreU(v1, tag, out + i + lanes);
+        hn::StoreU(v2, tag, out + i + 2 * lanes); hn::StoreU(v3, tag, out + i + 3 * lanes);
+    }
     for (; i + lanes <= end; i += lanes) log_terminal_values_block(tag, products, increments, out, n, l, d, letter, i);
     for (; i < end; ++i) log_terminal_values_block(hn::CappedTag<double, 1>(), products, increments, out, n, l, d, letter, i);
 }

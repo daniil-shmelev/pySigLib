@@ -212,3 +212,63 @@ def test_signature_tree_on_short_scalar_paths(length, order, bound):
     np.testing.assert_allclose(model["signatures"], design[:, cols], atol=1e-12)
     r = y - design[:, cols] @ model["coef"] - model["intercept"]
     assert model["converged"] and np.max(abs(design.T @ r)) / len(y) <= .03 + 1e-8
+
+
+@pytest.mark.parametrize("order,bound", [
+    ("adaptive", "projected"),
+    ("prefix", "norm"),
+    ("outside", "projected"),
+    ("lyndon", "primitive"),
+])
+def test_exact_degree_matches_dense_kkt(order, bound):
+    rng = np.random.default_rng(2026)
+    raw = rng.normal(size=(48, 8, 5)).cumsum(axis=1)
+    variation = abs(np.diff(raw, axis=1)).max(axis=2).sum(axis=1)
+    x = (raw - raw[:, :1]) / variation[:, None, None]
+    degree = 3
+    all_words = [w for k in range(1, degree + 1) for w in product(range(5), repeat=k)]
+    full_design = pysiglib.sig(x, degree) * [factorial(len(w)) for w in all_words]
+    deg_cols = [i for i, w in enumerate(all_words) if len(w) == degree]
+    deg_words = [all_words[i] for i in deg_cols]
+    design = full_design[:, deg_cols]
+    y = np.ascontiguousarray(
+        design[:, [deg_words.index((0, 2, 4)), deg_words.index((3, 1, 0))]]
+        + 0.05 * rng.normal(size=(len(x), 2))
+    )
+    alpha = 0.25 * abs(design.T @ (y - y.mean(axis=0))).max(axis=0) / len(x)
+    model = pysiglib.sig_lasso(
+        raw, y, degree, alpha, tree_order=order, terminal_bound=bound,
+        exact_degree=True, n_jobs=4, tol=1e-9,
+    )
+    assert np.all(model["converged"])
+    assert model["words"] and all(len(w) == degree for w in model["words"])
+    assert model["stats"]["dictionary_size"] == 5 ** degree
+    cols = [deg_words.index(w) for w in model["words"]]
+    np.testing.assert_allclose(model["signatures"], design[:, cols], atol=1e-12)
+    pred = design[:, cols] @ model["coef"] + model["intercept"]
+    np.testing.assert_allclose(pysiglib.sig_lasso_predict(raw, model, n_jobs=4), pred, atol=1e-11)
+    cor = design.T @ (y - pred) / len(x)
+    assert np.all(abs(cor).max(axis=0) <= alpha + 1.1e-9)
+
+
+def test_predict_compact_channels_parallel_and_memory_limit():
+    rng = np.random.default_rng(777)
+    x_tr = rng.normal(size=(64, 12, 16)).cumsum(axis=1)
+    x_te = rng.normal(size=(600, 12, 16)).cumsum(axis=1)
+    # Signal depends only on channels 3, 7, 11 so n_used << d triggers compact channel mapping.
+    y = np.column_stack([
+        (x_tr[:, -1, 7] - x_tr[:, 0, 7]) - 0.5 * (x_tr[:, -1, 3] - x_tr[:, 0, 3]),
+        (x_tr[:, -1, 11] - x_tr[:, 0, 11]) ** 2,
+    ])
+    model = pysiglib.sig_lasso(
+        x_tr, y, 3, 0.08, tree_order="adaptive", terminal_bound="projected",
+        n_jobs=4, memory_limit=16 << 20, tol=1e-8,
+    )
+    assert np.all(model["converged"]) and len(model["words"]) > 0
+    pred_1 = pysiglib.sig_lasso_predict(x_te, model, n_jobs=1)
+    pred_4 = pysiglib.sig_lasso_predict(x_te, model, n_jobs=4)
+    np.testing.assert_allclose(pred_4, pred_1, atol=1e-12)
+    bad = x_te[:8].copy()
+    bad[3, 5, 0] = np.nan
+    with pytest.raises(ValueError):
+        pysiglib.sig_lasso_predict(bad, model, n_jobs=2)

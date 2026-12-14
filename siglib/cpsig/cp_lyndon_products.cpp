@@ -174,7 +174,7 @@ class ProductSearch final : public FeatureSearch {
         const size_t workspace = multiply(m_ + 1, n_);
         if (longer) continuation_ = b_.alloc(workspace);
         const size_t workers = b_.options.memory_limit || n_ < 32 ? 1 :
-            std::min({size_t(b_.options.n_jobs), d_, std::max<size_t>(1, d_ / 4)});
+            std::min({size_t(b_.options.n_jobs), d_, std::max<size_t>(2, d_ / 2)});
         for (size_t t = 0; t < workers; ++t) {
             auto& w = work_.emplace_back(Workspace{b_.alloc(workspace), b_.alloc(workspace)});
             w.metadata = b_.account(512 + m_ * (96 + (summaries_.empty() ? 0 : sizeof(Norms))));
@@ -297,7 +297,7 @@ class ProductSearch final : public FeatureSearch {
             word[pos] = first;
             if (pos + 1 < h) {
                 double* next = work.partial.at((total + pos + 1) * s.n_);
-                for (size_t i = 0; i < s.n_; ++i) next[i] = weight[i] * group[i];
+                s.b_.mul_float_array(group, weight, next, s.n_);
                 next_letter(word, total, h, pos + 1, !pos || first > periodic ? pos + 1 : period,
                             tied && first == (*previous)[pos]);
                 return;
@@ -328,7 +328,7 @@ class ProductSearch final : public FeatureSearch {
             const size_t degree = total + h;
             double* product = work.products.at(degree * s.n_);
             const double* prefix = work.products.at(total * s.n_);
-            for (size_t i = 0; i < s.n_; ++i) product[i] = prefix[i] * factor.data[i];
+            s.b_.mul_arrays(prefix, factor.data, product, s.n_);
             factors.push_back(&word);
             ++evaluated;
             if (total) offer(product, degree);

@@ -56,14 +56,18 @@ struct SharedGram {
     uint64_t next_id = 1;
     double entry(Backend& b, const Column& a, const Column& c, size_t n) {
         if (slots.empty()) {
-            constexpr size_t capacity = 32768;
+            const size_t max_entries = b.budget->available() / (8 * sizeof(Entry));
+            size_t capacity = 32768;
+            while (capacity > 1024 && capacity > max_entries) capacity >>= 1;
+            if (capacity > max_entries) return b.gram_dot(a.values.data, c.values.data, n) / n;
             storage = b.account(capacity * sizeof(Entry));
             slots.resize(capacity);
         }
         const auto low = std::min(a.id, c.id), high = std::max(a.id, c.id);
         if (!low || high > UINT32_MAX) return b.gram_dot(a.values.data, c.values.data, n) / n;
         const uint64_t key = (low << 32) | high;
-        const size_t index = ((low * 0x9e3779b97f4a7c15ULL) ^ (high * 0xbf58476d1ce4e5b9ULL)) >> 49;
+        const size_t mask = slots.size() - 1;
+        const size_t index = (((low * 0x9e3779b97f4a7c15ULL) ^ (high * 0xbf58476d1ce4e5b9ULL)) >> 32) & mask;
         auto& slot = slots[index];
         if (slot.key == key) return slot.value;
         slot = {key, b.gram_dot(a.values.data, c.values.data, n) / n};
@@ -446,7 +450,8 @@ struct Restricted {
         auto corr = b.alloc(k);
         const size_t offset = has_intercept();
         const double inv = 1. / y.size;
-        for (size_t j = 0; j < k; ++j) {
+        const bool use_parallel = !shared_gram && b.options.n_jobs > 1 && k >= 64 && y.size >= 1024;
+        auto fill_row = [&](size_t j) {
             const size_t row = j < offset ? 0 : terms[j - offset].gram_index;
             for (size_t l = 0; l <= j; ++l) {
                 const size_t col = l < offset ? 0 : terms[l - offset].gram_index;
@@ -459,9 +464,21 @@ struct Restricted {
                     entry = j < offset ? 1. : inv * std::accumulate(terms[j-offset].column.values.data,
                                                                   terms[j-offset].column.values.data+y.size, 0.);
                 else if (j == l) entry = inv * terms[j-offset].column.norm2;
-                else if (shared_gram && k >= 112) entry = shared_gram->entry(b, terms[j-offset].column, terms[l-offset].column, y.size);
+                else if (shared_gram && (k >= 96 || y.size >= 2048)) entry = shared_gram->entry(b, terms[j-offset].column, terms[l-offset].column, y.size);
                 else entry = inv * b.gram_dot(terms[j-offset].column.values.data, terms[l-offset].column.values.data, y.size);
-                gram.data[j*k+l] = gram.data[l*k+j] = entry;
+                gram.data[j*k+l] = entry;
+            }
+        };
+        if (use_parallel) {
+            b.parallel_for(k, [&](size_t begin, size_t end) {
+                for (size_t j = begin; j < end; ++j) fill_row(j);
+            });
+            for (size_t j = 0; j < k; ++j)
+                for (size_t l = 0; l < j; ++l) gram.data[l*k+j] = gram.data[j*k+l];
+        } else {
+            for (size_t j = 0; j < k; ++j) {
+                fill_row(j);
+                for (size_t l = 0; l < j; ++l) gram.data[l*k+j] = gram.data[j*k+l];
             }
         }
         previous_gram = {};
@@ -690,8 +707,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 for (auto& c : pool) {
                     if (c.proposal) {
                         const auto& packed = *c.proposal;
-                        double correlation = 0.;
-                        for (size_t i = 0; i < o.samples; ++i) correlation += packed.samples[i] * s.residual.data[i];
+                        const double correlation = b.quantized_dot(packed.samples.data(), s.residual.data, o.samples);
                         c.score = std::max(0., std::abs(correlation / o.samples * packed.unit + mean * packed.offset) - mass * packed.error) * b.column_scale(c.word.size());
                     } else c.score = finite(std::abs(scores[exact++]) * b.column_scale(c.word.size()));
                     if (!active.count(c.word) && c.score > s.alpha + tau * .9) found.candidates.push_back(c);
@@ -826,18 +842,60 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
     for (size_t first = 0; first < o.targets; first += batch) {
         std::vector<TargetFit> fits;
         for (size_t t = first; t < std::min<size_t>(o.targets, first + batch); ++t) fits.push_back(fit_target(t));
+        std::vector<bool> held(fits.size(), false);
         for (;;) {
             std::vector<Separation*> pending;
-            for (auto& fit : fits) if (!fit.handle.done()) {
+            std::vector<size_t> pending_idx;
+            for (size_t idx = 0; idx < fits.size(); ++idx) {
+                auto& fit = fits[idx];
+                if (fit.handle.done() || held[idx]) continue;
                 fit.handle.resume();
                 if (fit.handle.promise().error) std::rethrow_exception(fit.handle.promise().error);
-                if (!fit.handle.done()) pending.push_back(fit.handle.promise().request);
+                if (!fit.handle.done()) {
+                    pending.push_back(fit.handle.promise().request);
+                    pending_idx.push_back(idx);
+                }
             }
-            if (pending.empty()) break;
+            const bool any_held = std::any_of(held.begin(), held.end(), [](bool h) { return h; });
+            if (pending.empty() && !any_held) break;
+            if (pending.empty() || !search->lower_degree_active() ||
+                std::any_of(pending.begin(), pending.end(), [](const auto* q) { return !q->allow_lower_degree; })) {
+                // Flush all held lower-degree targets together with active ones at full degree.
+                if (any_held) {
+                    for (size_t idx = 0; idx < fits.size(); ++idx) if (held[idx]) {
+                        held[idx] = false;
+                        pending.push_back(fits[idx].handle.promise().request);
+                    }
+                }
+                const auto start = Clock::now();
+                search->flush_lower_degree(pending);
+                const double seconds = elapsed(start) / pending.size();
+                for (auto* request : pending) request->seconds += seconds;
+                continue;
+            }
             const auto start = Clock::now();
             search->query_batch(pending);
             const double seconds = elapsed(start) / pending.size();
-            for (auto* request : pending) request->seconds = seconds;
+            size_t n_deferred = 0;
+            for (size_t k = 0; k < pending.size(); ++k) {
+                pending[k]->seconds += seconds;
+                if (pending[k]->deferred_lower) {
+                    held[pending_idx[k]] = true;
+                    ++n_deferred;
+                }
+            }
+            if (n_deferred == pending.size()) {
+                // Every active target exhausted lower degree; flush the whole batch together.
+                std::vector<Separation*> all_waiting;
+                for (size_t idx = 0; idx < fits.size(); ++idx) if (held[idx]) {
+                    held[idx] = false;
+                    all_waiting.push_back(fits[idx].handle.promise().request);
+                }
+                const auto start2 = Clock::now();
+                search->flush_lower_degree(all_waiting);
+                const double seconds2 = elapsed(start2) / all_waiting.size();
+                for (auto* request : all_waiting) request->seconds += seconds2;
+            }
         }
     }
     owned_search.reset();

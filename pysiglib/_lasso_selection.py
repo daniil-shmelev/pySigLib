@@ -247,14 +247,17 @@ def cross_validate_lasso(path, y, degrees, feature_type, alpha, alpha_grid, cv, 
         _walk_grid(xt, ytrain, feature_type, degrees, grid, relative, dict(options, n_jobs=workers), record)
         return count
 
-    workers = options['n_jobs']
-    parallel = min(folds, workers, os.cpu_count() or 1) if workers > 1 and options['memory_limit'] is None else 1
+    n_jobs_opt = options['n_jobs']
+    cpu_count = os.cpu_count() or 1
+    workers = cpu_count + 1 + n_jobs_opt if n_jobs_opt < 0 else n_jobs_opt
+    parallel = min(folds, workers, cpu_count) if workers > 1 and options['memory_limit'] is None else 1
     fits = 0
     if parallel > 1:
         with ThreadPoolExecutor(parallel) as pool:
             for start in range(0, folds, parallel):
                 batch = range(start, min(start + parallel, folds))
-                futures = [pool.submit(evaluate_fold, i, workers // parallel) for i in batch]
+                base_w, rem_w = divmod(workers, len(batch))
+                futures = [pool.submit(evaluate_fold, i, base_w + (1 if slot < rem_w else 0)) for slot, i in enumerate(batch)]
                 fits += sum(future.result() for future in futures)
     else:
         fits = sum(evaluate_fold(i, workers) for i in range(folds))
