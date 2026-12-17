@@ -78,14 +78,20 @@ __global__ void scan_centres(T* centres, const uint4* words, Degrees l, ScanShap
     }
 }
 
+// Exclusive scan of one tile of segments, with a carry between tiles.
 template<unsigned Threads, typename T>
 __device__ T scan_segments(T x, T& carry, unsigned lane, T* totals) {
-    if constexpr (Threads == 32) return scan_tile(x, carry, lane);
-    const unsigned warp = threadIdx.x / 32;
     for (unsigned k = 1; k < 32; k *= 2) {
         const T v = __shfl_up_sync(0xffffffff, x, k);
         if (lane >= k) x += v;
     }
+    const T prev = __shfl_up_sync(0xffffffff, x, 1);
+    if constexpr (Threads == 32) {
+        const T before = carry + (lane ? prev : T(0));
+        carry += __shfl_sync(0xffffffff, x, 31);
+        return before;
+    }
+    const unsigned warp = threadIdx.x / 32;
     if (lane == 31) totals[warp] = x;
     __syncthreads();
     T sum = lane < Threads / 32 ? totals[lane] : T(0);
@@ -94,7 +100,6 @@ __device__ T scan_segments(T x, T& carry, unsigned lane, T* totals) {
         if (lane >= k) sum += v;
     }
     const T prefix = __shfl_sync(0xffffffff, sum, (warp + 31) % 32);
-    const T prev = __shfl_up_sync(0xffffffff, x, 1);
     const T before = (carry + (warp ? prefix : T(0))) + (lane ? prev : T(0));
     carry += __shfl_sync(0xffffffff, sum, Threads / 32 - 1);
     __syncthreads();

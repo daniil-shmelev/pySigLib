@@ -94,10 +94,9 @@ template<bool Backward, typename T>
 bool legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64_t n,
     bool scalar, int jobs, const Layout& l, uint64_t sig_stride,
     uint64_t dimension, bool ta, bool ll, T end_time, unsigned ps_split) {
-    if (!prefix_suffix_selection::automatic(l.m >= 7 && n >= 1024, ps_split != 0)
-        || option("PYSIGLIB_PS_FACTOR_BYTES", 0) || (!Backward && option("PYSIGLIB_PS_CPU_STREAM_BLOCK_BYTES", 0)))
+    if (!allow_automatic(l.m >= 5 && n >= 1024) || option("PYSIGLIB_PS_FACTOR_BYTES", 0))
         return false;
-    if (l.m < 4 || l.m > 16 || l.power[l.m] > (1ULL << 25) || n < 8
+    if (l.m < 4 || l.m > 16 || l.power[l.m] > (1ULL << 26) || n < 8
         || (l.m <= 6 && n > (256ULL << 20) / (sizeof(T) * l.offset[l.h + 1]))) return false;
     if (l.m >= 7 && n < 32 && (l.d >= 4 || (l.d == 3 && sizeof(T) == sizeof(float) && l.m >= 10))) return false;
     if (l.m == 4 && l.d >= 10 && n < 128) return false;
@@ -128,33 +127,6 @@ bool legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64
             get_tbb_arena(jobs).execute([&] { parallel_range(count, jobs, check); });
         else check(0, count);
         if (unsafe.load(std::memory_order_relaxed)) return false;
-    }
-    if ((!ps_split || ps_split == 3) && !augmented && l.m <= 6 && (l.d <= 4 || (l.d == 8 && l.m == 5))) {
-        const uint64_t rows = l.power[3], cols = l.offset[l.m - 2], terms = std::min<uint64_t>(3, l.m - 2);
-        const uint64_t block = std::min(n, std::clamp<uint64_t>((256ULL << 10) /
-            (terms * (rows + cols) * sizeof(T) * (1 + Backward)), 32, 256));
-        const uint64_t size = rows * cols + (1 + Backward) * terms * block * (rows + cols)
-            + (uint64_t(l.m >= 5) + Backward) * n * l.power[2] + (l.m == 6 ? n * rows : 0);
-        auto run = [&]<unsigned D>() {
-            for_paths<T>(batch, jobs, size, "CPU prefix-suffix", [&](uint64_t i, T* memory) {
-                const T* input = path + i * path_stride;
-                T* output = out + i * (Backward ? path_stride : sig_stride);
-                auto path_at = [&]<unsigned Degree>() {
-                    low_moment_path<Backward, Degree, D>(input, Backward ? seed + i * sig_stride : nullptr,
-                        output, n, scalar, block, inner, memory);
-                };
-                if (l.m == 6) path_at.template operator()<6>();
-                else if (l.m == 5) path_at.template operator()<5>();
-                else path_at.template operator()<4>();
-            });
-        };
-        switch (l.d) {
-        case 2: run.template operator()<2>(); break;
-        case 3: run.template operator()<3>(); break;
-        case 4: run.template operator()<4>(); break;
-        case 8: run.template operator()<8>(); break;
-        }
-        return true;
     }
     const bool shorter = (l.m == 5 && l.d >= 5) || (l.m == 7 && (l.d >= 5 ||
         (l.d >= 3 && n >= 128 && n <= 512 && (!Backward || l.d == 4))));

@@ -49,7 +49,6 @@ def test_corrected_layouts_and_empty_paths(monkeypatch, device, points):
     value = torch.tensor([0.01, -0.03, 0.02, 0.04], device=device, dtype=torch.float64)
     n = max(0, points - 1)
     corrections = (value, value.expand(n, 4), value.expand(2, n, 4))
-    monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", "1")
     monkeypatch.setenv("PYSIGLIB_PS_FACTOR_BYTES", "1")
     for correction in corrections:
         check_sig_methods(path, 4, [("ps", s) for s in (None, 1, 4)],
@@ -57,13 +56,11 @@ def test_corrected_layouts_and_empty_paths(monkeypatch, device, points):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("corrected", [False, True], ids=["endpoint", "corrected"])
-def test_autograd_and_stream(monkeypatch, device, corrected):
+@pytest.mark.parametrize("corrected", [False, True], ids=["uncorrected", "corrected"])
+def test_autograd_and_stream(device, corrected):
     path = (torch.randn(2, 5, 2, device=device, dtype=torch.float64) * 0.03).requires_grad_()
     correction = torch.tensor([0.02, -0.03, 0.04, -0.01], device=device, dtype=torch.float64, requires_grad=True)
     options = dict(correction=correction, ps_split=1) if corrected else {}
-    if not corrected:
-        monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", "3")
     operation = lambda x: torch_api.sig(x, 4, method="ps", **options)
     if device == "cuda":
         stream = torch.cuda.Stream()
@@ -343,7 +340,6 @@ def test_blocks_and_splits(monkeypatch, device, rows, a):
     rng = np.random.default_rng(703)
     path = torch.tensor(rng.normal(size=(3, 8, 3)) * 0.05, dtype=torch.float64, device=device)
     monkeypatch.setenv("PYSIGLIB_PS_FACTOR_BYTES", str(rows * 2 * (27 + 27) * 8))
-    monkeypatch.setenv("PYSIGLIB_PS_SCAN_CHUNK", "3")
     check_sig_methods(path, 6, [("ps", a)], n_jobs=3)
 
 
@@ -372,8 +368,8 @@ def test_workspace_and_partial_batches(monkeypatch, device, corrected):
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="CUDA is unavailable")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("segments,chunk", [(1, 1), (15, 16), (16, 16), (17, 16), (33, 1), (65, 3), (129, 64)])
-def test_cuda_adjoint_scan_chunks(monkeypatch, dtype, segments, chunk):
+@pytest.mark.parametrize("segments", [1, 15, 16, 17, 33, 65, 129])
+def test_cuda_generic_fallback_backprop(monkeypatch, dtype, segments):
     degree = 6
     rng = np.random.default_rng(708)
     values = rng.normal(size=(2, segments + 1, 3)).cumsum(axis=1) * (0.1 / np.sqrt(segments))
@@ -383,7 +379,7 @@ def test_cuda_adjoint_scan_chunks(monkeypatch, dtype, segments, chunk):
     deriv = torch.tensor(rng.normal(size=sig.shape), dtype=dtype, device="cuda")
     reference_sig = pysiglib.sig(reference_path, degree, scalar_term=True)
     expected = pysiglib.sig_backprop(reference_path, reference_sig, deriv.cpu().double().numpy(), degree)
-    monkeypatch.setenv("PYSIGLIB_PS_SCAN_CHUNK", str(chunk))
+    monkeypatch.setenv("PYSIGLIB_PS_FACTOR_BYTES", "4096")
     actual = pysiglib.sig_backprop(path, sig, deriv, degree, method=METHOD)
     tolerance = 1e-4 if dtype == torch.float32 else 1e-10
     np.testing.assert_allclose(actual.cpu().numpy(), expected, atol=tolerance, rtol=tolerance)
@@ -466,12 +462,10 @@ def test_concurrent_calls_and_cleanup(device, backward):
     (4, 2, "ps", None, True), (4, 2, "ps", 1, True), (4, 2, "ps", 4, True),
     (6, 4, "auto", None, False),
 ])
-def test_jax_forward_and_reverse(monkeypatch, dtype, degree, d, method, split, corrected):
+def test_jax_forward_and_reverse(dtype, degree, d, method, split, corrected):
     jax = pytest.importorskip("jax")
     import pysiglib.jax_api as api
     jax.config.update("jax_enable_x64", True)
-    if split is not None:
-        monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", "invalid")
     path = np.random.default_rng(726).normal(scale=.02, size=(2, 21, d)).astype(dtype)
     correction = np.array([.02, -.01, .03, .01], dtype=dtype) if corrected else None
     # Exercise augmentation on explicit splits and the original shape for auto dispatch.

@@ -70,12 +70,11 @@ __device__ void horner_backprop(const T* state, const T* v, T* deriv, T* dv, uin
     }
 }
 
-template<typename T, unsigned D = 0>
+template<typename T>
 __global__ __launch_bounds__(128, 6) void factors_backprop_kernel(const T* prefixes, const T* suffixes, const T* increments,
     const T* dleft, const T* dright, T* dprefix, T* dsuffix, T* dincrements, T* scratch,
-    uint64_t batch, uint64_t dimension, uint64_t qlen, uint64_t a, uint64_t b, uint64_t base, uint64_t rows,
+    uint64_t batch, uint64_t d, uint64_t qlen, uint64_t a, uint64_t b, uint64_t base, uint64_t rows,
     uint64_t slots, uint64_t temporary, uint64_t stride, const uint64_t* power, const uint64_t* offset) {
-    const uint64_t d = D ? D : dimension;
     const uint64_t first_segment = base / a, segments = (base + rows - 1) / a - first_segment + 1;
     const uint64_t p = power[a], q = power[b];
     T* powers = scratch + uint64_t(blockIdx.x) / slots * stride + (blockIdx.x % slots) * 4 * temporary;
@@ -105,48 +104,16 @@ __global__ __launch_bounds__(128, 6) void factors_backprop_kernel(const T* prefi
             const T* gr = dright + sample * stride + row * q;
             // The degree-zero prefix is constant.
             if (j + 1 < a) {
-                if (head < blockDim.x && tail >= 32) {
-                    for (uint64_t x = threadIdx.x / 32; x < head; x += blockDim.x / 32) {
-                        T value = 0;
-                        for (uint64_t y = threadIdx.x % 32; y < tail; y += 32)
-                            value += gl[x * tail + y] * powers[offset[j + 1] + y];
-                        value = warp_sum(value);
-                        if (!(threadIdx.x % 32)) dp[level + x] += value;
-                    }
-                }
-                else {
-                    for (uint64_t x = threadIdx.x; x < head; x += blockDim.x) {
-                        T value = 0;
-                        for (uint64_t y = 0; y < tail; ++y) value += gl[x * tail + y] * powers[offset[j + 1] + y];
-                        dp[level + x] += value;
-                    }
+                for (uint64_t x = threadIdx.x; x < head; x += blockDim.x) {
+                    T value = 0;
+                    for (uint64_t y = 0; y < tail; ++y) value += gl[x * tail + y] * powers[offset[j + 1] + y];
+                    dp[level + x] += value;
                 }
             }
-            if (tail >= 4 && tail < 32 && !(tail % 4) && head >= 32) {
-                for (uint64_t y = (threadIdx.x / 32) * 4 + threadIdx.x % 4; y < tail; y += blockDim.x / 8) {
-                    T value = 0;
-                    for (uint64_t x = threadIdx.x % 32 / 4; x < head; x += 8)
-                        value += gl[x * tail + y] * prefix[level + x];
-                    for (int shift = 16; shift >= 4; shift /= 2)
-                        value += __shfl_down_sync(0xffffffff, value, shift);
-                    if (threadIdx.x % 32 < 4) dpowers[offset[j + 1] + y] += value;
-                }
-            }
-            else if (tail < 32 && head >= 32) {
-                for (uint64_t y = threadIdx.x / 32; y < tail; y += blockDim.x / 32) {
-                    T value = 0;
-                    for (uint64_t x = threadIdx.x % 32; x < head; x += 32)
-                        value += gl[x * tail + y] * prefix[level + x];
-                    value = warp_sum(value);
-                    if (!(threadIdx.x % 32)) dpowers[offset[j + 1] + y] += value;
-                }
-            }
-            else {
-                for (uint64_t y = threadIdx.x; y < tail; y += blockDim.x) {
-                    T value = 0;
-                    for (uint64_t x = 0; x < head; ++x) value += gl[x * tail + y] * prefix[level + x];
-                    dpowers[offset[j + 1] + y] += value;
-                }
+            for (uint64_t y = threadIdx.x; y < tail; y += blockDim.x) {
+                T value = 0;
+                for (uint64_t x = 0; x < head; ++x) value += gl[x * tail + y] * prefix[level + x];
+                dpowers[offset[j + 1] + y] += value;
             }
             if (!threadIdx.x) history[0] = 1;
             __syncthreads();
@@ -215,97 +182,19 @@ __global__ __launch_bounds__(128, 6) void factors_backprop_kernel(const T* prefi
 }
 
 template<bool Prepend, typename T>
-__device__ void adjoint_step(T* adjoint, const T* v, T* work, uint64_t d, uint64_t h,
-    const uint64_t* power, const uint64_t* offset) {
-    for (uint64_t target = 2; target <= h; ++target) {
-        const T* upper = adjoint + offset[target];
-        for (uint64_t k = target - 1; k > 0; --k) {
-            const uint64_t size = power[k];
-            T* lower = work + offset[k];
-            for (uint64_t x = threadIdx.x; x < size; x += blockDim.x) {
-                T value = 0;
-                for (uint64_t c = 0; c < d; ++c)
-                    value += upper[Prepend ? c * size + x : x * d + c] * v[c];
-                lower[x] = value / T(target - k);
-                adjoint[offset[k] + x] += lower[x];
-            }
-            __syncthreads();
-            upper = lower;
-        }
-    }
-}
-
-template<bool Prepend, typename T>
-__global__ void scan_adjoint_seeds_kernel(const T* increments, const T* sources, const T* deriv,
-    T* summaries, T* scratch, uint64_t batch, uint64_t d, uint64_t n, uint64_t h, uint64_t qlen,
-    uint64_t chunks, uint64_t chunk_length, uint64_t stride, uint64_t sig_stride, bool scalar,
-    const uint64_t* power, const uint64_t* offset, bool shared, uint64_t words, bool seed_terminal) {
-    extern __shared__ unsigned char raw[];
-    for (uint64_t task = blockIdx.x; task < batch * chunks; task += gridDim.x) {
-        const uint64_t sample = task / chunks, chunk = task % chunks;
-        const uint64_t first = chunk * chunk_length, end = min(n, first + chunk_length);
-        T* adjoint = shared ? reinterpret_cast<T*>(raw) : scratch + sample * stride + chunk * 3 * qlen;
-        T* work = adjoint + words;
-        const bool seed = seed_terminal && (Prepend ? first == 0 : end == n);
-        for (uint64_t x = threadIdx.x; x < words; x += blockDim.x)
-            adjoint[x] = seed && x ? deriv[sample * sig_stride + x - !scalar] : T(0);
-        __syncthreads();
-        for (uint64_t t = first; t < end; ++t) {
-            const uint64_t i = Prepend ? t : end - 1 - (t - first), vertex = Prepend ? i + 1 : i;
-            adjoint_step<Prepend>(adjoint, increments + sample * stride + i * d, work, d, h, power, offset);
-            for (uint64_t x = threadIdx.x + 1; x < words; x += blockDim.x)
-                adjoint[x] += sources[sample * stride + vertex * qlen + x];
-            __syncthreads();
-        }
-        for (uint64_t x = threadIdx.x; x < words; x += blockDim.x)
-            summaries[sample * stride + chunk * qlen + x] = adjoint[x];
-        __syncthreads();
-    }
-}
-
-template<bool Prepend, typename T>
-__global__ void summary_adjoint_kernel(const T* signatures, const T* in, T* out, uint64_t batch,
-    uint64_t chunks, uint64_t qlen, uint64_t words, uint64_t stride, uint64_t shift, uint64_t h,
-    const uint64_t* power, const uint64_t* offset) {
-    const uint64_t total = batch * chunks * words;
-    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < total; x += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t sample = x / (chunks * words), chunk = x / words % chunks, word = x % words;
-        const uint64_t position = sample * stride + chunk * qlen;
-        T value = in[position + word];
-        if (word && (Prepend ? chunk >= shift : chunk + shift < chunks)) {
-            const T* other = in + sample * stride + (Prepend ? chunk - shift : chunk + shift) * qlen;
-            const T* sig = signatures + position;
-            uint64_t level = 1;
-            while (word >= offset[level + 1]) ++level;
-            const uint64_t index = word - offset[level];
-            for (uint64_t k = 0; k <= h - level; ++k)
-                for (uint64_t tail = 0; tail < power[k]; ++tail) {
-                    const uint64_t coefficient = Prepend ? tail * power[level] + index : index * power[k] + tail;
-                    value += other[offset[level + k] + coefficient] * sig[offset[k] + tail];
-                }
-        }
-        out[position + word] = value;
-    }
-}
-
-template<bool Prepend, typename T>
 __global__ void scans_backprop_kernel(const T* states, const T* increments, const T* sources,
-    const T* boundary, const T* deriv, T* dincrements, T* scratch, uint64_t batch, uint64_t d, uint64_t n,
-    uint64_t h, uint64_t qlen, uint64_t chunks, uint64_t chunk_length, uint64_t stride, uint64_t sig_stride,
+    const T* deriv, T* dincrements, T* scratch, uint64_t batch, uint64_t d, uint64_t n,
+    uint64_t h, uint64_t qlen, uint64_t stride, uint64_t sig_stride,
     bool scalar, const uint64_t* power, const uint64_t* offset, bool shared, uint64_t words, bool seed_terminal) {
     extern __shared__ unsigned char raw[];
-    for (uint64_t task = blockIdx.x; task < batch * chunks; task += gridDim.x) {
-        const uint64_t sample = task / chunks, chunk = task % chunks;
-        const uint64_t first = chunk * chunk_length, end = min(n, first + chunk_length);
-        const bool has_boundary = Prepend ? chunk != 0 : chunk + 1 < chunks;
-        T* adjoint = shared ? reinterpret_cast<T*>(raw) : scratch + sample * stride + chunk * 3 * qlen;
+    for (uint64_t sample = blockIdx.x; sample < batch; sample += gridDim.x) {
+        T* adjoint = shared ? reinterpret_cast<T*>(raw) : scratch + sample * stride;
         T* history = adjoint + words; T* work = history + words;
         for (uint64_t x = threadIdx.x; x < words; x += blockDim.x)
-            adjoint[x] = has_boundary ? boundary[sample * stride + (Prepend ? chunk - 1 : chunk + 1) * qlen + x]
-                : (seed_terminal && x ? deriv[sample * sig_stride + x - !scalar] : T(0));
+            adjoint[x] = seed_terminal && x ? deriv[sample * sig_stride + x - !scalar] : T(0);
         __syncthreads();
-        for (uint64_t t = first; t < end; ++t) {
-            const uint64_t i = Prepend ? t : end - 1 - (t - first), vertex = Prepend ? i + 1 : i;
+        for (uint64_t t = 0; t < n; ++t) {
+            const uint64_t i = Prepend ? t : n - 1 - t, vertex = Prepend ? i + 1 : i;
             horner_backprop<Prepend>(states + sample * stride + vertex * qlen, increments + sample * stride + i * d,
                 adjoint, dincrements + sample * stride + i * d, d, h, power, offset, history, work);
             for (uint64_t x = threadIdx.x + 1; x < words; x += blockDim.x)

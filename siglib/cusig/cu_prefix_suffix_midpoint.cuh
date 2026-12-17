@@ -18,7 +18,7 @@ namespace gpu_midpoint {
 template<typename T>
 bool fits(const Layout& l, uint64_t n) {
     const uint64_t width = l.m == 2 ? l.d : l.d + l.power[2];
-    return n <= (32ULL << 20) / sizeof(T) / width && l.power[l.m] <= (16ULL << 20) / sizeof(T);
+    return l.d <= 2048 && n <= (128ULL << 20) / sizeof(T) / width && l.power[l.m] <= (16ULL << 20) / sizeof(T);
 }
 
 template<typename T>
@@ -55,67 +55,84 @@ __global__ void direct(const T* path, T* out, uint64_t batch, uint64_t n, unsign
     }
 }
 
-template<unsigned D, typename T>
-__global__ void cubic_tiles(const T* path, T* partial, uint64_t batch, uint64_t n, unsigned chunks, uint64_t stride) {
-    constexpr unsigned width = D + D * D, columns = D <= 8 ? 8 : 16, row_step = 128 / columns;
-    constexpr unsigned row_tiles = (D * D + 63) / 64, col_tiles = (D + columns - 1) / columns;
-    __shared__ T v[8][D], p[8][D], q[8][D], features[8][65];
-    const unsigned x = threadIdx.x % columns, y = threadIdx.x / columns;
+template<unsigned Columns, typename T>
+__global__ void cubic_tiles(const T* path, T* partial, uint64_t batch, uint64_t n, unsigned d,
+    unsigned chunks, uint64_t stride) {
+    constexpr unsigned row_step = 128 / Columns;
+    const unsigned d2 = d * d, width = d + d2;
+    const unsigned row_tiles = (d2 + 63) / 64, col_tiles = (d + Columns - 1) / Columns;
+    extern __shared__ unsigned char raw[];
+    T* v = reinterpret_cast<T*>(raw);
+    T* p = v + 8 * d;
+    T* q = p + 8 * d;
+    T* features = q + 8 * d;
+    const unsigned x = threadIdx.x % Columns, y = threadIdx.x / Columns;
     const uint64_t block_length = (n + chunks - 1) / chunks;
+    // Precompute division indices outside the hot segment loop.
+    unsigned load_t[4], load_c[4];
+    const unsigned loads = (8 * d + 127 - threadIdx.x) / 128;
+    #pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const unsigned z = threadIdx.x + k * 128;
+        load_t[k] = z / d;
+        load_c[k] = z % d;
+    }
     for (uint64_t task = blockIdx.x; task < batch * chunks * row_tiles * col_tiles; task += gridDim.x) {
         const uint64_t group = task / (row_tiles * col_tiles), sample = group / chunks;
         const unsigned chunk = unsigned(group % chunks), row0 = unsigned(task / col_tiles % row_tiles) * 64;
-        const unsigned b = unsigned(task % col_tiles) * columns + x;
-        const T* start = path + sample * (n + 1) * D;
-        T sum[64 / row_step]{}, second[(D + row_step - 1) / row_step]{};
+        const unsigned b = unsigned(task % col_tiles) * Columns + x;
+        const T* start = path + sample * (n + 1) * d;
+        const unsigned feat_row = row0 + (threadIdx.x % 64);
+        const unsigned feat_a = feat_row < d2 ? feat_row / d : 0;
+        const unsigned feat_c = feat_row < d2 ? feat_row % d : 0;
+        const unsigned feat_t0 = threadIdx.x / 64;
+        T sum[64 / row_step]{}, second[4]{};
         const uint64_t end = min(n, (chunk + 1) * block_length);
         for (uint64_t first = chunk * block_length; first < end; first += 8) {
-            for (unsigned z = threadIdx.x; z < 8 * D; z += 128) {
-                const unsigned t = z / D, c = z % D;
+            for (unsigned k = 0; k < loads; ++k) {
+                const unsigned z = threadIdx.x + k * 128, t = load_t[k], c = load_c[k];
                 T inc = 0, left = 0, right = 0;
                 if (first + t < end) {
-                    const T* current = start + (first + t) * D;
-                    inc = current[D + c] - current[c];
+                    const T* current = start + (first + t) * d;
+                    inc = current[d + c] - current[c];
                     left = (current[c] - start[c]) + T(0.5) * inc;
-                    right = (start[n * D + c] - current[D + c]) + T(0.5) * inc;
+                    right = (start[n * d + c] - current[d + c]) + T(0.5) * inc;
                 }
-                v[t][c] = inc; p[t][c] = left; q[t][c] = right;
+                v[z] = inc; p[z] = left; q[z] = right;
             }
             __syncthreads();
             #pragma unroll
-            for (unsigned z = threadIdx.x; z < 8 * 64; z += 128) {
-                const unsigned t = z / 64, row = row0 + z % 64;
+            for (unsigned k = 0; k < 4; ++k) {
+                const unsigned t = feat_t0 + 2 * k;
                 T factor = 0;
-                if (row < D * D) {
-                    const unsigned a = row / D, c = row % D;
-                    factor = p[t][a] * q[t][c] - (v[t][a] / T(12)) * v[t][c];
-                }
-                features[t][z % 64] = factor;
+                if (feat_row < d2)
+                    factor = p[t * d + feat_a] * q[t * d + feat_c] - (v[t * d + feat_a] / T(12)) * v[t * d + feat_c];
+                features[t * 65 + (threadIdx.x % 64)] = factor;
             }
             __syncthreads();
             #pragma unroll
             for (unsigned t = 0; t < 8; ++t) {
-                const T inc = b < D ? v[t][b] : T(0);
+                const T inc = b < d ? v[t * d + b] : T(0);
                 #pragma unroll
-                for (unsigned r = 0; r < 64 / row_step; ++r) sum[r] += features[t][y + row_step * r] * inc;
+                for (unsigned r = 0; r < 64 / row_step; ++r) sum[r] += features[t * 65 + y + row_step * r] * inc;
                 if (!row0) {
                     #pragma unroll
-                    for (unsigned r = 0; r < (D + row_step - 1) / row_step; ++r)
-                        if (y + row_step * r < D) second[r] += p[t][y + row_step * r] * inc;
+                    for (unsigned r = 0; r < 4; ++r)
+                        if (y + row_step * r < d) second[r] += p[t * d + y + row_step * r] * inc;
                 }
             }
             __syncthreads();
         }
-        T* result = partial + sample * stride + uint64_t(chunk) * width * D;
+        T* result = partial + sample * stride + uint64_t(chunk) * width * d;
         #pragma unroll
         for (unsigned r = 0; r < 64 / row_step; ++r) {
             const unsigned row = row0 + y + row_step * r;
-            if (row < D * D && b < D) result[(D + row) * D + b] = sum[r];
+            if (row < d2 && b < d) result[(d + row) * d + b] = sum[r];
         }
-        if (!row0 && b < D) {
+        if (!row0 && b < d) {
             #pragma unroll
-            for (unsigned r = 0; r < (D + row_step - 1) / row_step; ++r)
-                if (y + row_step * r < D) result[(y + row_step * r) * D + b] = second[r];
+            for (unsigned r = 0; r < 4; ++r)
+                if (y + row_step * r < d) result[(y + row_step * r) * d + b] = second[r];
         }
     }
 }
@@ -147,9 +164,12 @@ __global__ void cubic_reduce(const T* path, const T* partial, T* output, uint64_
 template<typename T>
 void cubic_forward(const T* path, T* out, const Layout& l, int device, uint64_t batch, uint64_t n,
     bool scalar, cudaStream_t stream) {
-    const unsigned chunks = unsigned(std::min<uint64_t>(128, (n - 1) / 64 + 1)), d = unsigned(l.d);
-    const uint64_t width = d + d * d, stride = (mul(chunks, width * d) + 63) / 64 * 64;
+    const unsigned d = unsigned(l.d);
+    const uint64_t width = d + d * d, max_chunks = std::max<uint64_t>(1, (16ULL << 20) / sizeof(T) / (width * d));
+    const unsigned chunks = unsigned(std::min<uint64_t>({128, max_chunks, (n - 1) / 64 + 1}));
+    const uint64_t stride = (mul(chunks, width * d) + 63) / 64 * 64;
     const uint64_t sig_stride = l.offset.back() - !scalar;
+    const size_t shared = (24 * d + 8 * 65) * sizeof(T);
     with_factor_workspace<T, false>(l, device, batch, 64, stride, 0,
         0, false, "prefix-suffix", stream, [&](cublasHandle_t, uint64_t capacity,
             T* partial, uint64_t*, uint64_t*) {
@@ -158,14 +178,8 @@ void cubic_forward(const T* path, T* out, const Layout& l, int device, uint64_t 
             const T* input = path + first * (n + 1) * d;
             const unsigned columns = d <= 8 ? 8 : 16;
             const unsigned grid = make_cuda_1d_grid(count * chunks * ((d * d + 63) / 64) * ((d + columns - 1) / columns), 1);
-            auto run = [&]<unsigned D>() { cubic_tiles<D><<<grid, 128, 0, stream>>>(input, partial, count, n, chunks, stride); };
-            switch (d) {
-            case 8: run.template operator()<8>(); break;
-            case 12: run.template operator()<12>(); break;
-            case 16: run.template operator()<16>(); break;
-            case 20: run.template operator()<20>(); break;
-            case 24: run.template operator()<24>(); break;
-            }
+            if (d <= 8) cubic_tiles<8><<<grid, 128, shared, stream>>>(input, partial, count, n, d, chunks, stride);
+            else cubic_tiles<16><<<grid, 128, shared, stream>>>(input, partial, count, n, d, chunks, stride);
             CUDA_CHECK(cudaGetLastError());
             cubic_reduce<<<make_cuda_1d_grid(mul(count, sig_stride), 128), 128, 0, stream>>>(input, partial,
                 out + first * sig_stride, count, n, d, chunks, stride, sig_stride, scalar);
@@ -175,25 +189,49 @@ void cubic_forward(const T* path, T* out, const Layout& l, int device, uint64_t 
 }
 
 template<typename T>
-__global__ void factors(const T* path, T* features, T* increments, uint64_t count,
-    uint64_t n, uint64_t d, uint64_t width, uint64_t stride) {
-    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < count * n * width;
+__global__ void factors_linear(const T* path, T* features, T* increments, uint64_t count,
+    uint64_t n, unsigned d, uint64_t stride) {
+    const uint64_t nd = n * d;
+    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < count * nd;
         x += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t row = x / width, sample = row / n, i = row % n, word = x % width;
-        const uint64_t a = word < d ? word : (word - d) / d;
+        const uint64_t sample = x / nd, pos = x % nd, i = pos / d;
+        const unsigned c = unsigned(pos % d);
+        const T* start = path + sample * (n + 1) * d;
+        const T va = start[(i + 1) * d + c] - start[i * d + c];
+        increments[sample * stride + pos] = va;
+        features[sample * stride + pos] = (start[i * d + c] - start[c]) + T(0.5) * va;
+    }
+}
+
+template<typename T>
+__global__ void factors(const T* path, T* features, T* increments, uint64_t count,
+    uint64_t n, unsigned d, uint64_t width, uint64_t stride) {
+    extern __shared__ unsigned char raw[];
+    T* sv = reinterpret_cast<T*>(raw);
+    T* sp = sv + d;
+    T* sq = sp + d;
+    for (uint64_t row = blockIdx.x; row < count * n; row += gridDim.x) {
+        const uint64_t sample = row / n, i = row % n;
         const T* start = path + sample * (n + 1) * d;
         const T* current = start + i * d;
-        const T va = current[d + a] - current[a];
-        const T p = (current[a] - start[a]) + T(0.5) * va;
-        T value = p;
-        if (word < d) increments[sample * stride + i * d + a] = va;
-        else {
-            const uint64_t c = (word - d) % d;
-            const T vc = current[d + c] - current[c];
-            const T q = (start[n * d + c] - current[d + c]) + T(0.5) * vc;
-            value = p * q - (va / T(12)) * vc;
+        T* f = features + sample * stride + i * width;
+        T* inc = increments + sample * stride + i * d;
+        for (unsigned c = threadIdx.x; c < d; c += blockDim.x) {
+            const T va = current[d + c] - current[c];
+            const T pm = (current[c] - start[c]) + T(0.5) * va;
+            sv[c] = va;
+            sp[c] = pm;
+            sq[c] = (start[n * d + c] - current[d + c]) + T(0.5) * va;
+            inc[c] = va;
+            f[c] = pm;
         }
-        features[sample * stride + i * width + word] = value;
+        __syncthreads();
+        const unsigned d2 = d * d;
+        for (unsigned word = threadIdx.x; word < d2; word += blockDim.x) {
+            const unsigned a = word / d, c = word % d;
+            f[d + word] = sp[a] * sq[c] - (sv[a] / T(12)) * sv[c];
+        }
+        __syncthreads();
     }
 }
 
@@ -301,7 +339,14 @@ void compute(const T* path, const T* deriv, T* out, const Layout& l, int device,
         for (uint64_t first = 0; first < batch; first += capacity) {
             const uint64_t count = std::min(capacity, batch - first);
             const T* input = path + first * path_stride;
-            factors<<<make_cuda_1d_grid(mul(count, nf), 128), 128, 0, stream>>>(input, f, v, count, n, d, width, stride);
+            if (width == d) {
+                factors_linear<<<make_cuda_1d_grid(mul(count, nd), 256), 256, 0, stream>>>(
+                    input, f, v, count, n, unsigned(d), stride);
+            } else {
+                const unsigned threads = width <= 64 ? 64 : width <= 128 ? 128 : 256;
+                factors<<<make_cuda_1d_grid(mul(count, n), 1), threads, 3 * d * sizeof(T), stream>>>(
+                    input, f, v, count, n, unsigned(d), width, stride);
+            }
             CUDA_CHECK(cudaGetLastError());
             CudaMatrices<T> matrices{handle, count};
             const unsigned grid = make_cuda_1d_grid(mul(count, matrix_size), 128);

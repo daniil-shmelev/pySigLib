@@ -31,7 +31,7 @@ template<bool Backward, typename T>
 bool blocked_legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64_t n,
     bool scalar, int jobs, int inner, const Layout& l, uint64_t sig_stride, uint64_t work, uint64_t limit,
     uint64_t dimension, bool ta, bool ll, T end_time, unsigned ps_split) {
-    if (n < 1024 || l.m < 7) return false;
+    if (n < 1024 || l.m < 5) return false;
     const bool wide = (l.power[l.m] - 1) / (Backward ? 32 : 16) >= n;
     if (wide && (Backward ? work <= limit : inner < 4 || n < 2048 || (l.power[l.m] - 1) / 128 >= n)) return false;
     const bool cache_blocks = sizeof(T) == sizeof(double) && inner <= 2 && (l.power[l.m] - 1) / 8 < n;

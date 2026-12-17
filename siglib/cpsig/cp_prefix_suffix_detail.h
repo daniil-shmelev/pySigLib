@@ -65,54 +65,13 @@ HWY_INLINE void prepend_level_values(T* destination, const T* source, T* work, c
     for (uint64_t channel = d; channel-- > 0;) {
         T* row = destination + channel * previous;
         const T multiplier = v[channel] * reciprocal;
-#if HWY_TARGET != HWY_SCALAR
         if (last) {
-            const Simd<T> simd;
-            const uint64_t lanes = hn::Lanes(simd);
-            const auto scale = hn::Set(simd, multiplier);
-            uint64_t x = 0;
-            for (; x + lanes <= previous; x += lanes) {
-                const auto value = hn::MulAdd(hn::LoadU(simd, source + x), scale, hn::LoadU(simd, row + x));
-                hn::StoreU(hn::MulAdd(hn::LoadU(simd, work + x), scale, value), simd, row + x);
-            }
-            for (; x < previous; ++x) { row[x] += source[x] * multiplier; row[x] += work[x] * multiplier; }
+            vec_mult_add(row, source, multiplier, previous);
+            vec_mult_add(row, work, multiplier, previous);
         } else {
             vec_add_scaled(row, source, work, multiplier, previous);
         }
-#else
-        for (uint64_t word = previous; word-- > 0;)
-            row[word] = (source[word] + work[word]) * multiplier + (last ? row[word] : T(0));
-#endif
     }
-}
-
-template<typename T, int D, int K, int Level>
-inline void prepend_level(T* state, const T* v, T* work) {
-    constexpr int previous = small_power(D, Level);
-    constexpr T reciprocal = T(1) / T(K - Level);
-    prepend_level_values(Level + 1 == K ? state + small_offset(D, K) : work,
-        state + small_offset(D, Level), work, v, D, previous, reciprocal, Level + 1 == K);
-    if constexpr (Level + 1 < K)
-        prepend_level<T, D, K, Level + 1>(state, v, work);
-}
-
-template<typename T, int D, int K>
-inline void prepend_target(T* state, const T* v, T* work) {
-    constexpr T reciprocal = T(1) / T(K);
-    for (int channel = 0; channel < D; ++channel) work[channel] = v[channel] * reciprocal;
-    prepend_level<T, D, K, 1>(state, v, work);
-}
-
-template<typename T, int D, int K>
-inline void prepend_targets(T* state, const T* v, T* work) {
-    prepend_target<T, D, K>(state, v, work);
-    if constexpr (K > 2) prepend_targets<T, D, K - 1>(state, v, work);
-}
-
-template<typename T, int D, int M>
-inline void prepend_fixed(T* state, const T* v, T* work) {
-    if constexpr (M >= 2) prepend_targets<T, D, M>(state, v, work);
-    for (int channel = 0; channel < D; ++channel) state[1 + channel] += v[channel];
 }
 
 template<typename T>
@@ -133,22 +92,105 @@ inline void prepend_generic(T* state, const T* v, const Layout& layout, T* work,
 
 template<typename T>
 inline void prepend(T* state, const T* v, const Layout& layout, T* work) {
-    if (layout.scan_degree <= 3) {
-        auto run = [&]<int D>() {
-            switch (layout.scan_degree) {
-            case 1: prepend_fixed<T, D, 1>(state, v, work); break;
-            case 2: prepend_fixed<T, D, 2>(state, v, work); break;
-            case 3: prepend_fixed<T, D, 3>(state, v, work); break;
-            }
-        };
-        switch (layout.d) {
-        case 2: run.template operator()<2>(); return;
-        case 3: run.template operator()<3>(); return;
-        case 4: run.template operator()<4>(); return;
-        case 8: run.template operator()<8>(); return;
+    prepend_generic(state, v, layout, work, layout.scan_degree);
+}
+
+template<typename T>
+void tensor_powers(const T* v, T* powers, uint64_t degree, const Layout& l) {
+    powers[0] = 1;
+    for (uint64_t k = 1; k <= degree; ++k)
+        for (uint64_t x = 0; x < l.power[k - 1]; ++x)
+            vec_mult_assign(powers + l.offset[k] + x * l.d, v, powers[l.offset[k - 1] + x], l.d);
+}
+
+template<typename T>
+void tensor_powers_backprop(const T* v, const T* powers, T* deriv, T* dv, uint64_t degree, const Layout& l) {
+    for (uint64_t k = degree; k > 1; --k)
+        for (uint64_t x = 0; x < l.power[k - 1]; ++x)
+            deriv[l.offset[k - 1] + x] += dot_product_mult_add(v, deriv + l.offset[k] + x * l.d,
+                dv, powers[l.offset[k - 1] + x], l.d);
+    if (degree) for (uint64_t c = 0; c < l.d; ++c) dv[c] += deriv[1 + c];
+}
+
+template<typename T>
+void right_factor_backprop(const T* suffix, const T* v, const T* deriv, T* dsuffix, T* dv,
+    uint64_t j, uint64_t b, const Layout& l, T* history, T* work) {
+    history[0] = 1;
+    T scale = 1;
+    for (uint64_t f = 2; f <= j + 1; ++f) scale /= T(f);
+    for (uint64_t k = 1; k < b; ++k) {
+        const uint64_t previous = l.power[k - 1];
+        const T reciprocal = T(1) / T(j + b - k + 2);
+        for (uint64_t c = 0; c < l.d; ++c) {
+            T* row = history + l.offset[k] + c * previous;
+            std::copy_n(suffix + l.offset[k] + c * previous, previous, row);
+            vec_mult_add(row, history + l.offset[k - 1], v[c] * reciprocal, previous);
         }
     }
-    prepend_generic(state, v, layout, work, layout.scan_degree);
+    vec_mult_assign(work + l.offset[b], deriv, scale, l.power[b]);
+    for (uint64_t k = b; k > 0; --k) {
+        const uint64_t previous = l.power[k - 1];
+        const T reciprocal = T(1) / T(j + b - k + 2);
+        if (k == 1) {
+            for (uint64_t c = 0; c < l.d; ++c) {
+                dsuffix[1 + c] += work[1 + c];
+                dv[c] += work[1 + c] * reciprocal;
+            }
+            break;
+        }
+        T* lower = work + l.offset[k - 1];
+        std::fill_n(lower, previous, T(0));
+        for (uint64_t c = 0; c < l.d; ++c) {
+            const uint64_t word = l.offset[k] + c * previous;
+            vec_mult_add(dsuffix + word, work + word, T(1), previous);
+            dv[c] += dot_product_mult_add(history + l.offset[k - 1],
+                work + word, lower, v[c] * reciprocal, previous) * reciprocal;
+        }
+    }
+}
+
+template<bool Prepend, typename T>
+void horner_backprop(const T* state, const T* v, T* deriv, T* dv, uint64_t degree,
+    const Layout& l, T* history, T* work) {
+    for (uint64_t c = 0; c < l.d; ++c) dv[c] += deriv[1 + c];
+    // Reverse the descending level updates in ascending order.
+    for (uint64_t target = 2; target <= degree; ++target) {
+        for (uint64_t c = 0; c < l.d; ++c) history[1 + c] = v[c] / T(target);
+        for (uint64_t k = 1; k + 1 < target; ++k) {
+            const uint64_t size = l.power[k];
+            const T reciprocal = T(1) / T(target - k);
+            if constexpr (Prepend) {
+                for (uint64_t c = 0; c < l.d; ++c)
+                    vec_add_scaled(history + l.offset[k + 1] + c * size, state + l.offset[k],
+                        history + l.offset[k], v[c] * reciprocal, size);
+            } else {
+                for (uint64_t x = 0; x < size; ++x)
+                    vec_mult_assign(history + l.offset[k + 1] + x * l.d, v,
+                        (state[l.offset[k] + x] + history[l.offset[k] + x]) * reciprocal, l.d);
+            }
+        }
+        const T* upper = deriv + l.offset[target];
+        for (uint64_t k = target - 1; k > 0; --k) {
+            const uint64_t size = l.power[k];
+            const T reciprocal = T(1) / T(target - k);
+            T* lower = work + l.offset[k];
+            T* node = history + l.offset[k];
+            vec_mult_add(node, state + l.offset[k], T(1), size);
+            if constexpr (Prepend) {
+                std::fill_n(lower, size, T(0));
+                for (uint64_t c = 0; c < l.d; ++c) {
+                    dv[c] += reciprocal * dot_product_mult_add(node, upper + c * size,
+                        lower, v[c] * reciprocal, size);
+                }
+            } else {
+                for (uint64_t x = 0; x < size; ++x)
+                    lower[x] = reciprocal * dot_product_mult_add(v, upper + x * l.d, dv, node[x] * reciprocal, l.d);
+            }
+            vec_mult_add(deriv + l.offset[k], lower, T(1), size);
+            upper = lower;
+        }
+        for (uint64_t c = 0; c < l.d; ++c) dv[c] += work[1 + c] / T(target);
+    }
 }
 
 } // namespace cpu_detail

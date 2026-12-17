@@ -52,7 +52,7 @@ __device__ Four<T> multiply(Four<T> a, Four<T> b) {
 }
 
 inline uint64_t chunks(uint64_t rows, uint64_t p, uint64_t q) {
-    if (rows < 512 || p * q > 16384 || std::min(p, q) < 4) return 0;
+    if (rows < 512 || p * q > 16384 || std::min(p, q) < 2) return 0;
     return std::min<uint64_t>(128, (rows + 127) / 128);
 }
 
@@ -191,7 +191,8 @@ void gemm(const T* left, const T* right, T* partial, T* result, uint64_t batch, 
     uint64_t result_stride, bool first, cudaStream_t stream, const T* centres = nullptr, unsigned groups = 0) {
     const uint64_t tiles = mul((p / (1 + Alternating) + 31) / 32, (q + 31) / 32) * (1 + Alternating);
     const bool direct = splits == 1 && first && result_stride == stride;
-    if (WordRows && !Alternating && sizeof(T) == sizeof(double) && batch >= 8 && rows >= 128 && rows <= 512 && q <= 64) {
+    if (WordRows && !Alternating && rows <= UINT_MAX && (std::min(p, q) <= 4
+        || (sizeof(T) == sizeof(double) && (p * q <= 512 || (batch >= 8 && rows >= 128 && rows <= 512 && q <= 64))))) {
         const uint64_t warps = batch * splits * ((p + 3) / 4) * ((q + 7) / 8);
         warp_product<Factored><<<make_cuda_1d_grid(warps, 4), 128, 0, stream>>>(left, right,
             direct ? result : partial, batch, unsigned(rows), unsigned(p), unsigned(q), unsigned(pitch), unsigned(splits),

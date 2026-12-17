@@ -15,8 +15,6 @@
 
 #include <gtest/gtest.h>
 #include "cp_prefix_suffix_detail.h"
-#include "cp_prefix_suffix_backprop.h"
-#include "cp_prefix_suffix_endpoint_plan.h"
 #include "cpsig.h"
 #include "prefix_suffix.h"
 #include "prefix_suffix_legendre.h"
@@ -201,27 +199,8 @@ TEST(PrefixSuffix, InvalidSignatureMethod) {
         nullptr, 0, 0, 0, 1, 3), 2);
 }
 
-TEST(PrefixSuffix, EndpointConcurrency) {
-    using prefix_suffix_endpoint::select_cpu_block;
-    const prefix_suffix::Layout cubic(129, 3), quadratic(24, 2);
-    EXPECT_EQ(select_cpu_block(1, 256, cubic, 1, 4, false), 256);
-    EXPECT_EQ(select_cpu_block(1, 256, cubic, 20, 4, false), 0);
-    EXPECT_EQ(select_cpu_block(1, 256, prefix_suffix::Layout(128, 3), 2, 4, false), 128);
-    EXPECT_EQ(select_cpu_block(32, 256, cubic, 1, 4, false), 0);
-    EXPECT_EQ(select_cpu_block(32, 4096, prefix_suffix::Layout(48, 3), 20, 8, false), 1024);
-    EXPECT_EQ(select_cpu_block(8, 513, quadratic, 4, 8, false), 513);
-    EXPECT_EQ(select_cpu_block(8, 513, quadratic, 16, 8, false), 0);
-    EXPECT_EQ(select_cpu_block(8, 513, quadratic, 4, 8, true), 0);
-
-    using prefix_suffix_endpoint::CpuWorkspace;
-    // Two persistent buffers consume 80 elements, each active worker needs 10.
-    EXPECT_EQ(CpuWorkspace(4, 10, 2, 2, 1, 2, 4, 89).workers, 0);
-    EXPECT_EQ(CpuWorkspace(4, 10, 2, 2, 1, 2, 4, 100).workers, 2);
-    EXPECT_EQ(CpuWorkspace(4, UINT64_MAX, 2, 2, 1, 2, 4, 100).workers, 0);
-}
-
 #ifndef CPSIG_PREBUILT_TESTS
-TEST(PrefixSuffix, EndpointRespectsSchedulerLimits) {
+TEST(PrefixSuffix, RespectsSchedulerLimits) {
     constexpr uint64_t dimension = 32, points = 257;
     std::vector<float> path(points * dimension);
     for (size_t i = 0; i < path.size(); ++i)
@@ -264,7 +243,7 @@ TEST(PrefixSuffix, RightFactorDefiningSum) {
         suffix[0] = 1;
         for (size_t x = 0; x < d; ++x) v[x] = double(int(x) - 1) / 4;
         for (uint64_t j = 0; j <= b; ++j) {
-            prefix_suffix::right_factor(result.data(), suffix.data(), v.data(), j, b, l);
+            cpsig::HWY_NAMESPACE::cpu_detail::right_factor(result.data(), suffix.data(), v.data(), j, b, l);
             for (uint64_t word = 0; word < l.power[b]; ++word) {
                 long double expected = 0;
                 for (uint64_t r = 0; r <= b; ++r) {
@@ -276,23 +255,6 @@ TEST(PrefixSuffix, RightFactorDefiningSum) {
                 }
                 EXPECT_NEAR(result[word], double(expected), 1e-14);
             }
-        }
-    }
-}
-
-TEST(PrefixSuffix, RightFactorExtension) {
-    for (uint64_t d : {2, 3, 5}) for (uint64_t b = 0; b <= 4; ++b) {
-        prefix_suffix::Layout l(d, 2 * b + 2);
-        std::vector<double> suffix(l.offset[b + 2]), v(d), previous(l.power[b]);
-        std::vector<double> expected(l.power[b + 1]), actual(l.power[b + 1]);
-        for (size_t x = 0; x < suffix.size(); ++x) suffix[x] = double(int(x % 13) - 6) / 16;
-        suffix[0] = 1;
-        for (size_t x = 0; x < d; ++x) v[x] = double(int(x) - 2) / 8;
-        for (uint64_t j = 0; j <= b + 2; ++j) {
-            prefix_suffix::right_factor(previous.data(), suffix.data(), v.data(), j + 1, b, l);
-            prefix_suffix::right_factor(expected.data(), suffix.data(), v.data(), j, b + 1, l);
-            prefix_suffix::extend_right_factor(actual.data(), previous.data(), suffix.data(), v.data(), j, b, l);
-            for (size_t x = 0; x < actual.size(); ++x) EXPECT_NEAR(actual[x], expected[x], 1e-14);
         }
     }
 }
@@ -326,7 +288,7 @@ TEST(PrefixSuffix, RightFactorBackprop) {
         cpsig::HWY_NAMESPACE::cpu_detail::right_factor_backprop(suffix.data(), v.data(), deriv.data(),
             dsuffix.data(), dv.data(), j, b, l, history.data(), work.data());
         auto loss = [&] {
-            prefix_suffix::right_factor(result.data(), suffix.data(), v.data(), j, b, l);
+            cpsig::HWY_NAMESPACE::cpu_detail::right_factor(result.data(), suffix.data(), v.data(), j, b, l);
             double value = 0;
             for (uint64_t x = 0; x < deriv.size(); ++x) value += deriv[x] * result[x];
             return value;

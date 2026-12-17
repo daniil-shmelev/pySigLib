@@ -21,16 +21,12 @@
 #include "hwy/highway.h"
 #include "cpsig.h"
 #include "cp_prefix_suffix_detail.h"
-#include "cp_prefix_suffix_backprop.h"
 #include "cp_signature.h"
 #include "cp_path_transforms.h"
-#include "cp_prefix_suffix_endpoint.h"
+#include "cp_prefix_suffix_gemm.h"
 #include "prefix_suffix.h"
-#include "prefix_suffix_selection.h"
-#include "prefix_suffix_symmetric.h"
 #include "prefix_suffix_legendre.h"
 #include <cmath>
-#include <array>
 #include <atomic>
 #include <bit>
 #include <climits>
@@ -46,85 +42,21 @@ namespace HWY_NAMESPACE {
 using namespace prefix_suffix;
 namespace {
 constexpr uint64_t parallel_threshold = 262144;
-enum class PreparationStrategy { stored, direct, streamed };
-
-struct StreamGroup {
-    uint64_t level = 0, a = 0, b = 0, p = 0, q = 0, qnext = 0;
-    uint64_t left_offset = 0, right_offset = 0, next_offset = 0;
-    bool paired = false;
-};
 
 struct CpuPlan {
     uint64_t n, plen, qlen, maxp, rows, psize, qsize, count, workspace_count, powers;
-    uint64_t stream_segments = 0, stream_factor_count = 0, stream_elements_per_segment = 0;
-    bool fused;
-    PreparationStrategy strategy = PreparationStrategy::stored;
-    std::array<StreamGroup, 3> stream_groups{};
-    uint64_t stream_group_count = 0;
-    CpuPlan(const Layout& l, uint64_t segments, uint64_t batch, int jobs, uint64_t itemsize)
+    CpuPlan(const Layout& l, uint64_t segments, int jobs, uint64_t itemsize)
         : n(segments) {
         plen = l.offset[l.prefix_degree + 1]; qlen = l.offset[l.scan_degree + 1];
         maxp = l.power[l.left_degree(l.m)];
         const uint64_t maxq = l.power[l.right_degree(l.m)];
         const uint64_t factor_bytes = option("PYSIGLIB_PS_FACTOR_BYTES", 64ULL << 20);
-        const uint64_t stored_rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(l.m)),
+        rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(l.m)),
             factor_bytes / mul(add(maxp, maxq), itemsize)));
-
-        const bool specialized = !l.ps_split && l.m <= 6 && (l.d == 2 || l.d == 3 || l.d == 4 || l.d == 8);
-        const bool direct_eligible = specialized && l.m <= 3;
-        const bool automatic_stream = specialized && l.m >= 4 && (
-            (l.d == 2 && l.m == 6)
-            || (l.d == 3 && (l.m >= 5 || batch >= 32))
-            || (l.d == 4 && (l.m >= 5 || itemsize == sizeof(double) || batch >= 32))
-            || (l.d == 8 && (l.m >= 5 || itemsize == sizeof(float) || batch >= 32)));
-        if (direct_eligible) strategy = PreparationStrategy::direct;
-        else if (automatic_stream) strategy = PreparationStrategy::streamed;
         psize = mul(add(n, 1), plen); qsize = mul(add(n, 1), qlen);
         powers = l.offset[l.left_degree(l.m) + 1];
-        if (strategy == PreparationStrategy::streamed) {
-            powers = add(powers, maxq);
-            for (uint64_t k = l.scan_degree + 1; k <= l.m;) {
-                StreamGroup& group = stream_groups[stream_group_count++];
-                group.level = k; group.a = (k + 1) / 2; group.b = k / 2;
-                group.p = l.power[group.a]; group.q = l.power[group.b];
-                group.paired = k % 2 && k < l.m;
-                group.qnext = group.paired ? l.power[group.b + 1] : 0;
-                stream_elements_per_segment = add(stream_elements_per_segment,
-                    mul(group.a, add(add(group.p, group.q), group.qnext)));
-                k += group.paired ? 2 : 1;
-            }
-            const uint64_t target_bytes = std::min(factor_bytes,
-                option("PYSIGLIB_PS_CPU_STREAM_BLOCK_BYTES", 256ULL << 10));
-            stream_segments = std::min(n, target_bytes / mul(stream_elements_per_segment, itemsize));
-            if (!stream_segments) {
-                strategy = PreparationStrategy::stored;
-                stream_group_count = stream_elements_per_segment = 0;
-            }
-            for (uint64_t index = 0; index < stream_group_count; ++index) {
-                StreamGroup& group = stream_groups[index];
-                const uint64_t group_rows = mul(stream_segments, group.a);
-                group.left_offset = stream_factor_count;
-                stream_factor_count = add(stream_factor_count, mul(group_rows, group.p));
-                group.right_offset = stream_factor_count;
-                stream_factor_count = add(stream_factor_count, mul(group_rows, group.q));
-                if (group.paired) {
-                    group.next_offset = stream_factor_count;
-                    stream_factor_count = add(stream_factor_count, mul(group_rows, group.qnext));
-                }
-            }
-        }
-        fused = strategy == PreparationStrategy::stored && specialized && l.power[l.m] <= 1024
-            && (jobs == 1 || mul(n, l.power[l.m]) < 65536);
-        rows = strategy == PreparationStrategy::stored && !fused ? stored_rows : 0;
-        if (strategy == PreparationStrategy::direct) {
-            count = workspace_count = 0;
-        } else if (strategy == PreparationStrategy::streamed) {
-            count = add(add(psize, mul(n, l.d)), stream_factor_count);
-            workspace_count = add(count, add(add(qlen, l.power[l.scan_degree]), powers));
-        } else {
-            count = add(add(psize, qsize), add(mul(n, l.d), mul(rows, add(maxp, maxq))));
-            workspace_count = add(count, add(add(qlen, l.power[l.scan_degree]), mul(jobs, powers)));
-        }
+        count = add(add(psize, qsize), add(mul(n, l.d), mul(rows, add(maxp, maxq))));
+        workspace_count = add(count, add(add(qlen, l.power[l.scan_degree]), mul(jobs, powers)));
     }
 };
 
@@ -219,110 +151,7 @@ template<typename T> struct CpuMatrices {
 
 #include "cp_prefix_suffix_correction.h"
 #include "cp_prefix_suffix_midpoint.h"
-#include "cp_prefix_suffix_low_moments.h"
 #include "cp_prefix_suffix_legendre.h"
-#include "cp_prefix_suffix_symmetric.h"
-
-template<typename T, int D, int A>
-void small_powers(const T* v, T* powers) {
-    powers[0] = 1;
-    for (int x = 0; x < D; ++x) powers[1 + x] = v[x];
-    for (int x = 0; x < D * D; ++x) powers[1 + D + x] = v[x / D] * v[x % D];
-    if constexpr (A >= 3)
-        for (int x = 0; x < D * D * D; ++x) powers[1 + D + D * D + x] = powers[1 + D + x / D] * v[x % D];
-}
-
-template<typename T, int D>
-void direct_low_path(const Path<T>& path, T* output, uint64_t n, uint64_t degree, bool scalar,
-    const Layout& l) {
-    if (scalar) output[0] = 1;
-    T* level1 = output + (scalar ? 1 : 0);
-    T* level2 = output + l.offset[2] - (scalar ? 0 : 1);
-    T* level3 = degree == 3 ? output + l.offset[3] - (scalar ? 0 : 1) : nullptr;
-    std::fill_n(level2, D * D, T(0));
-    if (level3) std::fill_n(level3, D * D * D, T(0));
-    const auto first = path[0], last = path[n];
-    for (int channel = 0; channel < D; ++channel) level1[channel] = last[channel] - first[channel];
-    T v[D], prefix[D], suffix[D], right0[D], right1[D];
-    for (uint64_t i = 0; i < n; ++i) {
-        const auto current = path[i], following = path[i + 1];
-        for (int channel = 0; channel < D; ++channel) {
-            v[channel] = following[channel] - current[channel];
-            prefix[channel] = current[channel] - first[channel];
-            suffix[channel] = last[channel] - following[channel];
-            right0[channel] = suffix[channel] + v[channel] * T(0.5);
-            right1[channel] = (suffix[channel] + v[channel] / T(3)) * T(0.5);
-        }
-        for (int x = 0; x < D; ++x)
-            for (int y = 0; y < D; ++y)
-                level2[x * D + y] += v[x] * right0[y];
-        if (level3) {
-            for (int x0 = 0; x0 < D; ++x0)
-                for (int x1 = 0; x1 < D; ++x1) {
-                    const T left0 = prefix[x0] * v[x1];
-                    const T left1 = v[x0] * v[x1];
-                    T* destination = level3 + (x0 * D + x1) * D;
-                    for (int y = 0; y < D; ++y)
-                        destination[y] += left0 * right0[y] + left1 * right1[y];
-                }
-        }
-    }
-}
-
-template<typename T, int D, int B, int J>
-void small_right_values(const T* suffix, const T* v, T* r) {
-    constexpr T scale = J == 0 ? T(1) : (J == 1 ? T(0.5) : T(1) / T(6));
-    for (int y = 0; y < small_power(D, B); ++y) {
-        if constexpr (B == 1) r[y] = (suffix[1 + y] + v[y] * (T(1) / T(J + 2))) * scale;
-        else if constexpr (B == 2) {
-            const T inner = suffix[1 + y % D] + v[y % D] * (T(1) / T(J + 3));
-            r[y] = (suffix[1 + D + y] + v[y / D] * inner * (T(1) / T(J + 2))) * scale;
-        } else {
-            const T first = suffix[1 + y % D] + v[y % D] * (T(1) / T(J + 4));
-            const T second = suffix[1 + D + y % (D * D)] + v[y / D % D] * first * (T(1) / T(J + 3));
-            r[y] = (suffix[1 + D + D * D + y] + v[y / (D * D)] * second * (T(1) / T(J + 2))) * scale;
-        }
-    }
-}
-
-template<typename T, int D, int A, int J>
-T small_left_value(const T* prefix, const T* powers, uint64_t word) {
-    constexpr int tail = small_power(D, J + 1), po = small_offset(D, A - 1 - J), vo = small_offset(D, J + 1);
-    return prefix[po + word / tail] * powers[vo + word % tail];
-}
-
-template<typename T, int D, int K, bool Paired>
-void stream_fill_segment(const T* prefix, const T* suffix, const T* v, const T* powers,
-    T* factors, T* temporary, uint64_t local_segment, const StreamGroup& group, const Layout& l) {
-    constexpr int A = (K + 1) / 2, B = K / 2, P = small_power(D, A), Q = small_power(D, B);
-    T* left = factors + group.left_offset;
-    T* right = factors + group.right_offset;
-    auto pack = [&]<int J>() {
-        const uint64_t row = local_segment * A + J;
-        for (int x = 0; x < P; ++x)
-            left[row * P + x] = small_left_value<T, D, A, J>(prefix, powers, x);
-        small_right_values<T, D, B, J>(suffix, v, right + row * Q);
-    };
-    pack.template operator()<0>();
-    pack.template operator()<1>();
-    if constexpr (A >= 3) pack.template operator()<2>();
-    if constexpr (Paired) {
-        T* next = factors + group.next_offset;
-        auto extend = [&]<int J>() {
-            const uint64_t row = local_segment * A + J;
-            const T* previous;
-            if constexpr (J + 1 < A) previous = right + (row + 1) * Q;
-            else {
-                cpu_detail::right_factor(temporary, suffix, v, A, B, l);
-                previous = temporary;
-            }
-            extend_right_factor(next + row * Q * D, previous, suffix, v, J, B, l);
-        };
-        extend.template operator()<0>();
-        extend.template operator()<1>();
-        if constexpr (A >= 3) extend.template operator()<2>();
-    }
-}
 
 template<typename T>
 void prefix_scan(const Path<T>& path, uint64_t n, uint64_t d, const Layout& l, uint64_t plen,
@@ -350,108 +179,10 @@ void suffix_scan(uint64_t n, const Layout& l, uint64_t qlen, const T* increments
     std::copy_n(state, qlen, suffixes);
 }
 
-template<typename T, int D, int M>
-void streamed_low_path(const Path<T>& path, T* output, bool scalar, int jobs,
-    const Layout& l, const CpuPlan& plan, T* storage) {
-    constexpr int Amax = (M + 1) / 2;
-    T* prefixes = storage;
-    T* increments = prefixes + plan.psize;
-    T* factors = increments + plan.n * D;
-    T* state = storage + plan.count;
-    T* work = state + plan.qlen;
-    T* powers = work + l.power[l.scan_degree];
-    T* temporary = powers + small_offset(D, Amax + 1);
-    prefix_scan(path, plan.n, D, l, plan.plen, increments, prefixes, state, work);
-    std::fill_n(state, plan.qlen, T(0)); state[0] = 1;
-    CpuMatrices<T> matrices{jobs};
-    bool first_block = true;
-    for (uint64_t end = plan.n; end;) {
-        const uint64_t first = end > plan.stream_segments ? end - plan.stream_segments : 0;
-        for (uint64_t i = end; i-- > first;) {
-            const T* v = increments + i * D;
-            small_powers<T, D, Amax>(v, powers);
-            for (uint64_t index = 0; index < plan.stream_group_count; ++index) {
-                const StreamGroup& group = plan.stream_groups[index];
-                auto fill = [&]<int K, bool Paired>() {
-                    stream_fill_segment<T, D, K, Paired>(prefixes + i * plan.plen, state, v, powers,
-                        factors, temporary, i - first, group, l);
-                };
-                switch (group.level) {
-                case 3: fill.template operator()<3, true>(); break;
-                case 4: fill.template operator()<4, false>(); break;
-                case 5: fill.template operator()<5, M == 6>(); break;
-                }
-            }
-            cpu_detail::prepend(state, v, l, work);
-        }
-        const uint64_t segment_count = end - first;
-        for (uint64_t index = 0; index < plan.stream_group_count; ++index) {
-            const StreamGroup& group = plan.stream_groups[index];
-            const uint64_t factor_rows = mul(segment_count, group.a);
-            matrices.gemm(
-                Matrix<T>{factors + group.left_offset, group.p, factor_rows, 1, group.p},
-                Matrix<T>{factors + group.right_offset, factor_rows, group.q, group.q, 1},
-                Matrix<T>{output + l.offset[group.level] - (scalar ? 0 : 1), group.p, group.q, group.q, 1},
-                first_block);
-            if (group.paired)
-                matrices.gemm(
-                    Matrix<T>{factors + group.left_offset, group.p, factor_rows, 1, group.p},
-                    Matrix<T>{factors + group.next_offset, factor_rows, group.qnext, group.qnext, 1},
-                    Matrix<T>{output + l.offset[group.level + 1] - (scalar ? 0 : 1), group.p, group.qnext, group.qnext, 1},
-                    first_block);
-        }
-        first_block = false;
-        end = first;
-    }
-    std::copy(state + !scalar, state + plan.qlen, output);
-}
-
-template<typename T, int D, int K>
-void fused_level(const T* increments, const T* prefixes, const T* suffixes, T* output,
-    const CpuPlan& plan) {
-    constexpr int A = (K + 1) / 2, B = K / 2, P = small_power(D, A), Q = small_power(D, B);
-    constexpr int powers_size = small_offset(D, A + 1);
-    std::fill_n(output, P * Q, T(0));
-    T powers[powers_size], r[Q];
-    for (uint64_t i = 0; i < plan.n; ++i) {
-        const T* v = increments + i * D;
-        small_powers<T, D, A>(v, powers);
-        auto accumulate = [&]<int J>() {
-            small_right_values<T, D, B, J>(suffixes + (i + 1) * plan.qlen, v, r);
-            for (uint64_t x = 0; x < P; ++x) {
-                const T value = small_left_value<T, D, A, J>(prefixes + i * plan.plen, powers, x);
-                for (int y = 0; y < Q; ++y) output[x * Q + y] += value * r[y];
-            }
-        };
-        accumulate.template operator()<0>();
-        accumulate.template operator()<1>();
-        if constexpr (A >= 3) accumulate.template operator()<2>();
-    }
-}
-
 template<typename T>
 void one_path(const T* input, T* output, uint64_t dimension, uint64_t length, bool time_aug,
-    bool lead_lag, T end_time, bool scalar, int jobs, const Layout& l, const CpuPlan& plan,
-    const SymmetricPlan& symmetric, T* storage) {
+    bool lead_lag, T end_time, bool scalar, int jobs, const Layout& l, const CpuPlan& plan, T* storage) {
     Path<T> path(input, dimension, length, time_aug, lead_lag, end_time);
-    if (plan.strategy != PreparationStrategy::stored) {
-        auto run = [&]<int D>() {
-            if (plan.strategy == PreparationStrategy::direct)
-                direct_low_path<T, D>(path, output, plan.n, l.m, scalar, l);
-            else switch (l.m) {
-            case 4: streamed_low_path<T, D, 4>(path, output, scalar, jobs, l, plan, storage); break;
-            case 5: streamed_low_path<T, D, 5>(path, output, scalar, jobs, l, plan, storage); break;
-            case 6: streamed_low_path<T, D, 6>(path, output, scalar, jobs, l, plan, storage); break;
-            }
-        };
-        switch (l.d) {
-        case 2: run.template operator()<2>(); break;
-        case 3: run.template operator()<3>(); break;
-        case 4: run.template operator()<4>(); break;
-        case 8: run.template operator()<8>(); break;
-        }
-        return;
-    }
     const uint64_t n = plan.n, plen = plan.plen, qlen = plan.qlen, maxp = plan.maxp;
     const uint64_t row_count = plan.rows, psize = plan.psize, qsize = plan.qsize;
     const uint64_t count = plan.count;
@@ -481,94 +212,33 @@ void one_path(const T* input, T* output, uint64_t dimension, uint64_t length, bo
     }
     CpuMatrices<T> matrices{jobs};
     for (uint64_t k = l.scan_degree + 1; k <= l.m; ++k) {
-        if (plan.fused) {
-            auto run = [&]<int D>() {
-                T* result = output + l.offset[k] - (scalar ? 0 : 1);
-                auto level = [&]<int K>() {
-                    fused_level<T, D, K>(increments, prefixes, suffixes, result, plan);
-                };
-                switch (k) {
-                case 3: level.template operator()<3>(); break;
-                case 4: level.template operator()<4>(); break;
-                case 5: level.template operator()<5>(); break;
-                case 6: level.template operator()<6>(); break;
-                }
-            };
-            switch (l.d) {
-            case 2: run.template operator()<2>(); break;
-            case 3: run.template operator()<3>(); break;
-            case 4: run.template operator()<4>(); break;
-            }
-            continue;
-        }
         const uint64_t a = l.left_degree(k), b = l.right_degree(k), p = l.power[a], q = l.power[b], total = mul(n, a);
-        const bool paired = !l.ps_split && k % 2 && k < l.m;
-        const uint64_t pitch = paired ? l.power[b + 1] : q;
         for (uint64_t base = 0; base < total; base += row_count) {
             const uint64_t count_rows = std::min(row_count, total - base);
             parallel_range(jobs, jobs, [&](uint64_t first_owner, uint64_t end_owner) {
                 for (uint64_t owner = first_owner; owner < end_owner; ++owner) {
-                const uint64_t first = count_rows * owner / jobs, end = count_rows * (owner + 1) / jobs;
-                T* powers = factor_work + owner * plan.powers;
-                uint64_t previous_segment = n;
-                for (uint64_t t = first; t < end; ++t) {
-                    const uint64_t i = (base + t) / a, j = (base + t) % a;
-                    const T* v = increments + i * l.d;
-                    if (i != previous_segment) {
-                        cpu_detail::tensor_powers(v, powers, a, l);
-                        previous_segment = i;
+                    const uint64_t first = count_rows * owner / jobs, end = count_rows * (owner + 1) / jobs;
+                    T* powers = factor_work + owner * plan.powers;
+                    uint64_t previous_segment = n;
+                    for (uint64_t t = first; t < end; ++t) {
+                        const uint64_t i = (base + t) / a, j = (base + t) % a;
+                        const T* v = increments + i * l.d;
+                        if (i != previous_segment) {
+                            cpu_detail::tensor_powers(v, powers, a, l);
+                            previous_segment = i;
+                        }
+                        const uint64_t tail = l.power[j + 1];
+                        const T* prefix = prefixes + i * plen + l.offset[a - 1 - j];
+                        for (uint64_t x = 0; x < l.power[a - 1 - j]; ++x)
+                            vec_mult_assign(left + t * p + x * tail, powers + l.offset[j + 1], prefix[x], tail);
+                        cpu_detail::right_factor(right + t * q, suffixes + (i + 1) * qlen, v, j, b, l);
                     }
-                    const uint64_t tail = l.power[j + 1];
-                    const T* prefix = prefixes + i * plen + l.offset[a - 1 - j];
-                    for (uint64_t x = 0; x < l.power[a - 1 - j]; ++x) {
-#if HWY_TARGET != HWY_SCALAR
-                        vec_mult_assign(left + t * p + x * tail, powers + l.offset[j + 1], prefix[x], tail);
-#else
-                        for (uint64_t y = 0; y < tail; ++y)
-                            left[t * p + x * tail + y] = prefix[x] * powers[l.offset[j + 1] + y];
-#endif
-                    }
-                    cpu_detail::right_factor(right + t * pitch, suffixes + (i + 1) * qlen, v, j, b, l);
-                }
                 }
             });
-            auto contract = [&](uint64_t level, uint64_t cols) {
-                T* result = output + l.offset[level] - !scalar;
-                if (symmetric.scratch && SymmetricPlan::use(n, a, p, cols))
-                    symmetric_gemm<FactorProduct::forward>(symmetric, matrices, storage + plan.workspace_count,
-                        left, right, result, a, p, cols, pitch, base, count_rows, base == 0);
-                else matrices.gemm({left, p, count_rows, 1, p}, {right, count_rows, cols, pitch, 1},
-                    {result, p, cols, cols, 1}, base == 0);
-            };
-            contract(k, q);
-            if (paired) {
-                const uint64_t first_segment = base / a, segments = (base + count_rows - 1) / a - first_segment + 1;
-                const uint64_t owners = std::min<uint64_t>(jobs, segments);
-                parallel_range(owners, jobs, [&](uint64_t first_owner, uint64_t end_owner) {
-                    for (uint64_t owner = first_owner; owner < end_owner; ++owner) {
-                        T* temporary = factor_work + owner * plan.powers;
-                        const uint64_t first = first_segment + segments * owner / owners;
-                        const uint64_t end = first_segment + segments * (owner + 1) / owners;
-                        for (uint64_t i = first; i < end; ++i) {
-                            const T* v = increments + i * l.d;
-                            const T* suffix = suffixes + (i + 1) * qlen;
-                            const uint64_t begin = std::max(base, i * a), stop = std::min(base + count_rows, (i + 1) * a);
-                            for (uint64_t t = begin; t < stop; ++t) {
-                                const uint64_t j = t - i * a, row = t - base;
-                                const T* previous = right + (row + 1) * pitch;
-                                if (t + 1 == stop) {
-                                    cpu_detail::right_factor(temporary, suffix, v, j + 1, b, l);
-                                    previous = temporary;
-                                }
-                                extend_right_factor(right + row * pitch, previous, suffix, v, j, b, l);
-                            }
-                        }
-                    }
-                });
-                contract(k + 1, pitch);
-            }
+            T* result = output + l.offset[k] - !scalar;
+            matrices.gemm({left, p, count_rows, 1, p}, {right, count_rows, q, q, 1},
+                {result, p, q, q, 1}, base == 0);
         }
-        if (paired) ++k;
     }
 }
 
@@ -590,7 +260,7 @@ struct CpuReversalPlan {
 template<typename T>
 void backprop_reversal_path(const T* input, const T* final, const T* deriv, T* out, uint64_t dimension, uint64_t length,
     bool time_aug, bool lead_lag, T end_time, uint64_t n, bool scalar, int jobs, const Layout& l, const CpuReversalPlan& plan,
-    const SymmetricPlan& symmetric, T* memory) {
+    T* memory) {
     const uint64_t h = l.scan_degree, qlen = plan.qlen, block = plan.block;
     T* prefixes = memory; T* suffixes = prefixes + block * qlen;
     T* sources = suffixes + block * qlen; T* inc = sources + block * qlen;
@@ -601,9 +271,6 @@ void backprop_reversal_path(const T* input, const T* final, const T* deriv, T* o
     Path<T> path(input, dimension, length, time_aug, lead_lag, end_time);
     std::fill_n(out, length * dimension, T(0));
     CpuMatrices<T> matrices{jobs};
-    const T fold_limit = (std::numeric_limits<T>::max)() / T(2 * plan.maxp);
-    const bool fold = symmetric.scratch && std::all_of(deriv + scalar, deriv + scalar + l.offset.back() - 1,
-        [fold_limit](T value) { return std::abs(value) <= fold_limit; });
     for (bool reverse : {true, false}) {
         const bool prefix_output = l.prefix_degree == h;
         const uint64_t qdegree = prefix_output ? l.right_degree(l.m) : h;
@@ -651,12 +318,7 @@ void backprop_reversal_path(const T* input, const T* final, const T* deriv, T* o
                     }
                 });
                 T* g = const_cast<T*>(deriv + l.offset[k] - !scalar);
-                if (fold && SymmetricPlan::use(n, a, p, q)) {
-                    if (reverse) symmetric_gemm<FactorProduct::left_adjoint>(symmetric, matrices, memory + plan.count,
-                        left, right, g, a, p, q, q, 0, rows, true);
-                    else symmetric_gemm<FactorProduct::right_adjoint>(symmetric, matrices, memory + plan.count,
-                        left, right, g, a, p, q, q, 0, rows, true);
-                } else if (reverse) matrices.gemm(Matrix<T>{right, rows, q, q, 1}, Matrix<T>{g, q, p, 1, q}, Matrix<T>{left, rows, p, p, 1}, true);
+                if (reverse) matrices.gemm(Matrix<T>{right, rows, q, q, 1}, Matrix<T>{g, q, p, 1, q}, Matrix<T>{left, rows, p, p, 1}, true);
                 else matrices.gemm(Matrix<T>{left, rows, p, p, 1}, Matrix<T>{g, p, q, q, 1}, Matrix<T>{right, rows, q, q, 1}, true);
                 ranges([&](uint64_t i, T* powers) {
                     const T* v = inc + i * l.d; T* dv = dinc + i * l.d;
@@ -672,15 +334,9 @@ void backprop_reversal_path(const T* input, const T* final, const T* deriv, T* o
                                 vec_mult_add(dpowers + l.offset[j + 1], left + row * p, T(1), tail);
                                 continue;
                             }
-                            for (uint64_t x = 0; x < l.power[a - 1 - j]; ++x) {
-                                if (tail >= 16) ds[level + x] += dot_product_mult_add(powers + l.offset[j + 1], left + row * p + x * tail,
+                            for (uint64_t x = 0; x < l.power[a - 1 - j]; ++x)
+                                ds[level + x] += dot_product_mult_add(powers + l.offset[j + 1], left + row * p + x * tail,
                                     dpowers + l.offset[j + 1], prefixes[i * qlen + level + x], tail);
-                                else for (uint64_t y = 0; y < tail; ++y) {
-                                    const T value = left[row * p + x * tail + y];
-                                    ds[level + x] += value * powers[l.offset[j + 1] + y];
-                                    dpowers[l.offset[j + 1] + y] += value * prefixes[i * qlen + level + x];
-                                }
-                            }
                         } else cpu_detail::right_factor_backprop(suffixes + i * qlen, v, right + row * q, ds, dv, j, b, l, powers, dpowers);
                     }
                     if (reverse) cpu_detail::tensor_powers_backprop(v, powers, dpowers, dv, a, l);
@@ -765,7 +421,7 @@ void signature_prefix_suffix_backprop_(const T* path, T* out, const T* deriv, co
         l, stride, dimension, time_aug, lead_lag, end_time, unsigned(ps_split))) return;
     if (degree <= 3 && !time_aug && !lead_lag
         && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
-        && prefix_suffix_selection::automatic(false, ps_split != 0)
+        && allow_automatic()
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && l.power[degree] <= (16ULL << 20) / sizeof(T)) {
         midpoint_batch<true>(path, deriv, out, batch, points - 1, d, degree, scalar, jobs, stride);
         return;
@@ -776,13 +432,9 @@ void signature_prefix_suffix_backprop_(const T* path, T* out, const T* deriv, co
     const uint64_t budget = option("PYSIGLIB_PS_WORKSPACE_BYTES", 2ULL << 30);
     while (plan.block > 1 && mul(plan.count, sizeof(T)) > budget)
         plan = CpuReversalPlan(l, points - 1, plan.block / 2, path_jobs, sizeof(T));
-    const bool compress = plan.block >= 64 && (path_jobs <= 2 || l.power[degree] >= 262144)
-        && !option("PYSIGLIB_PS_WORKSPACE_BYTES", 0, true);
-    SymmetricPlan symmetric(l, points - 1, compress ? plan.rows : 0, sizeof(T));
-    if (add(plan.count, symmetric.scratch) > budget / sizeof(T)) symmetric.scratch = 0;
-    for_paths<T>(batch, jobs, add(plan.count, symmetric.scratch), "CPU prefix-suffix backprop", [&](uint64_t i, T* storage) {
+    for_paths<T>(batch, jobs, plan.count, "CPU prefix-suffix backprop", [&](uint64_t i, T* storage) {
         backprop_reversal_path(path + i * path_stride, final + i * stride, deriv + i * stride, out + i * path_stride,
-            dimension, length, time_aug, lead_lag, end_time, points - 1, scalar, path_jobs, l, plan, symmetric, storage);
+            dimension, length, time_aug, lead_lag, end_time, points - 1, scalar, path_jobs, l, plan, storage);
     });
 }
 
@@ -815,43 +467,21 @@ void signature_prefix_suffix_(const T* path, T* out, uint64_t batch, uint64_t di
     }
     if (openblas_get_parallel() != 0)
         throw std::runtime_error("prefix-suffix requires sequential OpenBLAS built with USE_THREAD=0 and USE_LOCKING=1");
-    const bool narrow_cubic = degree == 3 && d <= 3 && (sizeof(T) == sizeof(double) || (batch < 4 && points > 1024));
     if (degree >= 4 && legendre_batch<false>(path, static_cast<const T*>(nullptr), out, batch, points - 1,
         scalar, jobs, l, stride, dimension, time_aug, lead_lag, end_time, unsigned(ps_split))) return;
-    if (degree <= 3 && !narrow_cubic
-        && !time_aug && !lead_lag
+    if (degree <= 3 && !time_aug && !lead_lag
         && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
-        && prefix_suffix_selection::automatic(false, ps_split != 0)
+        && allow_automatic()
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && l.power[degree] <= (16ULL << 20) / sizeof(T)) {
         midpoint_batch<false>(path, static_cast<const T*>(nullptr), out, batch, points - 1, d, degree, scalar, jobs, stride);
         return;
     }
-    const int endpoint_threads = available_threads(jobs);
     const int available_path_jobs = std::max(1, jobs / static_cast<int>(std::min<uint64_t>(batch, jobs)));
-    const uint64_t selected = !ps_split || ps_split == degree
-        ? prefix_suffix_endpoint::select_cpu_block(batch, points - 1, l, endpoint_threads, sizeof(T), time_aug || lead_lag) : 0;
-    const uint64_t endpoint_block = ps_split ? selected : option("PYSIGLIB_PS_ENDPOINT_BLOCK", selected, true);
-    if (endpoint_block) {
-        try {
-            cpu_endpoint::compute(path, out, prefix_suffix_endpoint::Shape(batch, d, points, degree, endpoint_block),
-                endpoint_threads, dimension, length, time_aug, lead_lag, end_time, scalar);
-            return;
-        } catch (const std::bad_alloc&) {
-            if (!selected) throw;
-        }
-    }
-    const uint64_t work_proxy = mul(points - 1, l.power[degree]);
-    const int path_jobs = work_proxy >= parallel_threshold
-        ? available_path_jobs : 1;
-    const CpuPlan plan(l, points - 1, batch, path_jobs, sizeof(T));
-    const bool compress = plan.strategy == PreparationStrategy::stored && points > 64
-        && (path_jobs <= 2 || l.power[degree] >= 262144) && !option("PYSIGLIB_PS_WORKSPACE_BYTES", 0, true);
-    SymmetricPlan symmetric(l, points - 1, compress ? plan.rows : 0, sizeof(T));
-    if (add(plan.workspace_count, symmetric.scratch) > option("PYSIGLIB_PS_WORKSPACE_BYTES", 2ULL << 30) / sizeof(T))
-        symmetric.scratch = 0;
-    for_paths<T>(batch, jobs, add(plan.workspace_count, symmetric.scratch), "CPU prefix-suffix", [&](uint64_t i, T* storage) {
+    const int path_jobs = mul(points - 1, l.power[degree]) >= parallel_threshold ? available_path_jobs : 1;
+    const CpuPlan plan(l, points - 1, path_jobs, sizeof(T));
+    for_paths<T>(batch, jobs, plan.workspace_count, "CPU prefix-suffix", [&](uint64_t i, T* storage) {
         one_path(path + i * path_stride, out + i * stride, dimension, length, time_aug, lead_lag,
-            end_time, scalar, path_jobs, l, plan, symmetric, storage);
+            end_time, scalar, path_jobs, l, plan, storage);
     }, points > 33);
 }
 
