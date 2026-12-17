@@ -43,6 +43,32 @@ def test_split_and_endpoint_variants(monkeypatch, device, dtype, time_aug, lead_
         check_sig_methods(path, 4, [("ps", None)], backward=False, **options)
 
 
+@pytest.mark.parametrize("dimension,degree,split", [(5, 6, 3), (5, 5, 2), (3, 4, 3)])
+def test_cpu_explicit_moment_split_matches_automatic(dimension, degree, split):
+    rng = np.random.default_rng(716)
+    path = rng.normal(scale=.03, size=(2, 129, dimension))
+    options = dict(method="ps", n_jobs=1)
+    expected = pysiglib.sig(path, degree, **options)
+    seeds = rng.normal(size=expected.shape)
+    reference = pysiglib.sig_backprop(path, expected, seeds, degree, **options)
+    actual = pysiglib.sig(path, degree, ps_split=split, **options)
+    grad = pysiglib.sig_backprop(path, actual, seeds, degree, ps_split=split, **options)
+    # The same plan should give identical rounding in both passes.
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(grad, reference)
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64))
+@pytest.mark.parametrize("degree,length,time_aug,lead_lag", [
+    (4, 33, False, False), (5, 65, True, False), (6, 65, True, True), (7, 2051, False, False),
+])
+def test_cpu_moment_splits(dtype, degree, length, time_aug, lead_lag):
+    path = torch.tensor(np.random.default_rng(717).normal(scale=.02, size=(2, length, 2)), dtype=dtype)
+    variants = [("ps", a) for a in range(1, degree + 1)]
+    check_sig_methods(path, degree, variants, time_aug=time_aug, lead_lag=lead_lag,
+                      scalar_term=time_aug, n_jobs=2)
+
+
 @pytest.mark.parametrize("device,dtype", list(product(DEVICES, (torch.float32, torch.float64))))
 @pytest.mark.parametrize("dimension", (8, 16))
 def test_automatic_prefix_suffix_dispatch(device, dtype, dimension):

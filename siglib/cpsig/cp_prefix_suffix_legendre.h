@@ -66,6 +66,7 @@ void legendre_levels(const T* seed, T* out, bool scalar, const Layout& l,
                 T* packed = buffers[0] + row * base.cols + l.offset[s];
                 if constexpr (Backward) std::copy_n(seed + level + row * width, width, packed);
                 else if (!s) out[level + row] = packed[0];
+                else if (plan.modes.size() == 1) std::copy_n(packed, width, out + level + row * width);
                 else {
                     const auto& next = plan.modes[1];
                     const unsigned pair = unsigned(row % (d * d));
@@ -92,11 +93,16 @@ void legendre_levels(const T* seed, T* out, bool scalar, const Layout& l,
 template<bool Backward, typename T>
 bool legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64_t n,
     bool scalar, int jobs, const Layout& l, uint64_t sig_stride,
-    uint64_t dimension, bool ta, bool ll, T end_time) {
+    uint64_t dimension, bool ta, bool ll, T end_time, unsigned ps_split) {
+    if (!prefix_suffix_selection::automatic(l.m >= 7 && n >= 1024, ps_split != 0)
+        || option("PYSIGLIB_PS_FACTOR_BYTES", 0) || (!Backward && option("PYSIGLIB_PS_CPU_STREAM_BLOCK_BYTES", 0)))
+        return false;
     if (l.m < 4 || l.m > 16 || l.power[l.m] > (1ULL << 25) || n < 8
         || (l.m <= 6 && n > (256ULL << 20) / (sizeof(T) * l.offset[l.h + 1]))) return false;
     if (l.m >= 7 && n < 32 && (l.d >= 4 || (l.d == 3 && sizeof(T) == sizeof(float) && l.m >= 10))) return false;
     if (l.m == 4 && l.d >= 10 && n < 128) return false;
+    // Split one uses only mode zero. The generic product avoids storing higher moments for wide suffixes.
+    if (ps_split == 1 && l.power[l.m - 1] > 128) return false;
     const int available = std::max(1, available_threads(jobs) / int(std::min<uint64_t>(batch, jobs)));
     constexpr uint64_t grain = 131072;
     const int inner = int(std::min<uint64_t>(available, 1 + (mul(n, l.power[l.m]) - 1) / grain));
@@ -123,7 +129,7 @@ bool legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64
         else check(0, count);
         if (unsafe.load(std::memory_order_relaxed)) return false;
     }
-    if (!augmented && l.m <= 6 && (l.d <= 4 || (l.d == 8 && l.m == 5))) {
+    if ((!ps_split || ps_split == 3) && !augmented && l.m <= 6 && (l.d <= 4 || (l.d == 8 && l.m == 5))) {
         const uint64_t rows = l.power[3], cols = l.offset[l.m - 2], terms = std::min<uint64_t>(3, l.m - 2);
         const uint64_t block = std::min(n, std::clamp<uint64_t>((256ULL << 10) /
             (terms * (rows + cols) * sizeof(T) * (1 + Backward)), 32, 256));
@@ -152,11 +158,11 @@ bool legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64
     }
     const bool shorter = (l.m == 5 && l.d >= 5) || (l.m == 7 && (l.d >= 5 ||
         (l.d >= 3 && n >= 128 && n <= 512 && (!Backward || l.d == 4))));
-    const CpuMomentScan scan(l, n, sizeof(T), Backward, inner, shorter ? unsigned(l.m / 2) : 0,
-        ll ? unsigned(dimension) : 0);
+    const unsigned split = ps_split ? ps_split : (shorter ? unsigned(l.m / 2) : 0);
+    const CpuMomentScan scan(l, n, sizeof(T), Backward, inner, split, ll ? unsigned(dimension) : 0);
     const uint64_t limit = std::min<uint64_t>(256ULL << 20, option("PYSIGLIB_PS_WORKSPACE_BYTES", UINT64_MAX)) / sizeof(T);
     if (blocked_legendre_batch<Backward>(path, seed, out, batch, n, scalar, jobs, inner, l, sig_stride,
-        scan.size, limit, dimension, ta, ll, end_time)) return true;
+        scan.size, limit, dimension, ta, ll, end_time, ps_split)) return true;
     if (scan.size > limit) return false;
     for_paths<T>(batch, jobs, scan.size, "CPU prefix-suffix", [&](uint64_t i, T* memory) {
         const T* input = path + i * path_stride;
