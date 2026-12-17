@@ -175,8 +175,8 @@ void scanned_legendre_path(const T* path, const T* seed, T* out, bool scalar, co
             for (uint64_t i = 0; i < n; ++i) {
                 const T next = point(i + 1, c), v = next - previous;
                 centres[c * n + i] = v;
-                pre[(1 + c) * n + i] = (previous - first) + v / 2;
-                suf[(1 + c) * n + i] = (last - next) + v / 2;
+                if (p.depth) pre[(1 + c) * n + i] = (previous - first) + v / 2;
+                if (q.depth) suf[(1 + c) * n + i] = (last - next) + v / 2;
                 previous = next;
             }
             if constexpr (!Backward) out[scalar + c] = last - first;
@@ -212,7 +212,7 @@ void scanned_legendre_path(const T* path, const T* seed, T* out, bool scalar, co
             const bool constant_head = m.head == 1;
             const uint64_t ld = constant_head ? n : block;
             T* lhs = constant_head ? mid + start : left;
-            if (!constant_head) parallel_range(rows, jobs, [&](uint64_t first, uint64_t end) {
+            if (!constant_head && (!Backward || cols > 1)) parallel_range(rows, jobs, [&](uint64_t first, uint64_t end) {
                 for (uint64_t row = first; row < end; ++row) {
                     const T* x = h + row / m.groups * n + start; const T* y = mid + row % m.groups * n + start;
                     T* z = left + row * block;
@@ -222,8 +222,16 @@ void scanned_legendre_path(const T* path, const T* seed, T* out, bool scalar, co
             if constexpr (Backward) {
                 T* dleft = constant_head ? dm + m.first_group * n + start : left;
                 if (cols == 1) {
-                    parallel_range(rows, jobs, [&](uint64_t first, uint64_t end) {
+                    if (constant_head) parallel_range(rows, jobs, [&](uint64_t first, uint64_t end) {
                         for (uint64_t g = first; g < end; ++g) std::fill_n(dleft + g * ld, count, product[g]);
+                    });
+                    else parallel_range(count, jobs, [&](uint64_t first, uint64_t end) {
+                        for (uint64_t row = 0; row < rows; ++row) {
+                            const uint64_t x = row / m.groups * n + start, y = row % m.groups * n + start;
+                            const T g = product[row];
+                            vec_mult_add(dp + head + x + first, mid + y + first, g, end - first);
+                            vec_mult_add(dm + m.first_group * n + y + first, h + x + first, g, end - first);
+                        }
                     });
                     continue;
                 }

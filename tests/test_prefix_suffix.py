@@ -43,6 +43,72 @@ def test_split_and_endpoint_variants(monkeypatch, device, dtype, time_aug, lead_
         check_sig_methods(path, 4, [("ps", None)], backward=False, **options)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dimension,degree,split", [(5, 2, 1), (5, 2, 2), (5, 3, 2), (5, 4, 2), (5, 5, 2), (5, 6, 3)])
+def test_explicit_split_matches_automatic(device, dimension, degree, split):
+    rng = np.random.default_rng(716)
+    path = torch.tensor(rng.normal(scale=.03, size=(2, 129, dimension)), device=device, dtype=torch.float64)
+    options = dict(method="ps", n_jobs=1)
+    expected = pysiglib.sig(path, degree, **options)
+    seeds = torch.tensor(rng.normal(size=expected.shape), device=device, dtype=torch.float64)
+    reference = pysiglib.sig_backprop(path, expected, seeds, degree, **options)
+    actual = pysiglib.sig(path, degree, ps_split=split, **options)
+    grad = pysiglib.sig_backprop(path, actual, seeds, degree, ps_split=split, **options)
+    # The same plan should give identical rounding in both passes.
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(grad, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch,dimension,length,degree,split,n_jobs", [
+    (2, 3, 129, 4, 3, 1), (2, 2, 2049, 7, 4, 1), (1, 5, 2049, 7, 3, 4),
+])
+def test_cpu_specialized_and_blocked_split_matches_automatic(batch, dimension, length, degree, split, n_jobs):
+    rng = np.random.default_rng(718)
+    path = rng.normal(scale=.02, size=(batch, length, dimension))
+    options = dict(method="ps", n_jobs=n_jobs)
+    expected = pysiglib.sig(path, degree, **options)
+    seeds = rng.normal(size=expected.shape)
+    reference = pysiglib.sig_backprop(path, expected, seeds, degree, **options)
+    actual = pysiglib.sig(path, degree, ps_split=split, **options)
+    grad = pysiglib.sig_backprop(path, actual, seeds, degree, ps_split=split, **options)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(grad, reference)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="CUDA unavailable")
+@pytest.mark.parametrize("degree,split", [(7, 4), (8, 4)])
+def test_cuda_blocked_explicit_split_matches_automatic(monkeypatch, degree, split):
+    monkeypatch.setenv("PYSIGLIB_PS_WORKSPACE_BYTES", str(24 << 20))
+    rng = np.random.default_rng(719)
+    path = torch.tensor(rng.normal(scale=.005, size=(1, 4097, 2)), device="cuda", dtype=torch.float64)
+    expected = pysiglib.sig(path, degree, method="ps", scalar_term=True)
+    seeds = torch.tensor(rng.normal(size=expected.shape), device="cuda", dtype=torch.float64)
+    reference = pysiglib.sig_backprop(path, expected, seeds, degree, method="ps")
+    for s in (1, split, degree):
+        actual = pysiglib.sig(path, degree, method="ps", ps_split=s, scalar_term=True)
+        grad = pysiglib.sig_backprop(path, actual, seeds, degree, method="ps", ps_split=s)
+        if s == split:
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            torch.testing.assert_close(grad, reference, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(actual, expected, atol=1e-10, rtol=1e-10)
+            torch.testing.assert_close(grad, reference, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("device,dtype", list(product(DEVICES, (torch.float32, torch.float64))))
+@pytest.mark.parametrize("degree,length,time_aug,lead_lag", [
+    (4, 33, False, False), (5, 65, True, False), (6, 65, True, True), (7, 2051, False, False),
+])
+def test_moment_splits(device, dtype, degree, length, time_aug, lead_lag):
+    batch = 1 if degree == 7 else 2
+    n_jobs = 4 if degree == 7 else 2
+    path = torch.tensor(np.random.default_rng(717).normal(scale=.02, size=(batch, length, 2)),
+                        device=device, dtype=dtype)
+    variants = [("ps", a) for a in range(1, degree + 1)]
+    check_sig_methods(path, degree, variants, time_aug=time_aug, lead_lag=lead_lag,
+                      scalar_term=time_aug, n_jobs=n_jobs)
+
+
 @pytest.mark.parametrize("device,dtype", list(product(DEVICES, (torch.float32, torch.float64))))
 @pytest.mark.parametrize("dimension", (8, 16))
 def test_automatic_prefix_suffix_dispatch(device, dtype, dimension):

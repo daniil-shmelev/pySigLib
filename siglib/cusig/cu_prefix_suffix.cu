@@ -704,11 +704,13 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
         CUDA_CHECK(cudaGetLastError()); CUDA_CHECK(cudaStreamSynchronize(stream));
         return;
     }
-    if (!ps_split && degree >= 4
-        && prefix_suffix_selection::automatic(degree >= 7 && points > 1024)
+    if (degree >= 4
+        && prefix_suffix_selection::automatic(degree >= 7 && points > 1024, ps_split != 0)
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)
-        && gpu_legendre::compute<true>(path, deriv, out, l, device, batch, points - 1, scalar, stream, dimension, ta, ll, end_time)) return;
-    if (degree <= 3 && !ta && !ll && !ps_split && prefix_suffix_selection::automatic()
+        && gpu_legendre::compute<true>(path, deriv, out, l, device, batch, points - 1, scalar, stream, dimension, ta, ll, end_time, unsigned(ps_split))) return;
+    if (degree <= 3 && !ta && !ll
+        && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
+        && prefix_suffix_selection::automatic(false, ps_split != 0)
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)) {
         if (degree == 2 && d <= 64) {
             signature_degree_two_backprop_cuda(path, deriv, out, batch, d, length, sig_stride, scalar, stream);
@@ -888,27 +890,28 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
         CUDA_CHECK(cudaGetLastError()); CUDA_CHECK(cudaStreamSynchronize(stream));
         return;
     }
-    if (!ps_split && degree >= 4
-        && prefix_suffix_selection::automatic(degree >= 7 && points > 1024)
+    if (degree >= 4
+        && prefix_suffix_selection::automatic(degree >= 7 && points > 1024, ps_split != 0)
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)
         && option("PYSIGLIB_PS_COEFFICIENT_FACTORS", UINT64_MAX, true) == UINT64_MAX
         && gpu_legendre::compute<false>(path, static_cast<const T*>(nullptr), out, l, device, batch,
-            points - 1, scalar, stream, dimension, ta, ll, end_time)) return;
+            points - 1, scalar, stream, dimension, ta, ll, end_time, unsigned(ps_split))) return;
     const auto choice = !ps_split || ps_split == degree
         ? prefix_suffix_selection::select_cuda(false, batch, points - 1, l, device_parallelism(device), ta || ll,
-            std::is_same_v<T, double>)
+            std::is_same_v<T, double>, ps_split != 0)
         : prefix_suffix_selection::Choice{};
     if (degree == 3 && points > 128 && d >= 8 && d <= (std::is_same_v<T, double> ? 16 : 24)
-        && d % 4 == 0 && !ta && !ll && !ps_split
-        && prefix_suffix_selection::automatic() && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)
+        && d % 4 == 0 && !ta && !ll && (!ps_split || ps_split == 2)
+        && prefix_suffix_selection::automatic(false, ps_split != 0) && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)
         && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)) {
         gpu_midpoint::cubic_forward(path, out, l, device, batch, points - 1, scalar, stream);
         return;
     }
     const bool use_fused = d == 8 && ((degree == 2 && points > 512)
         || (degree == 3 && std::is_same_v<T, double> && points <= 257));
-    if (!choice.block && !use_fused && degree <= 3 && (d <= 4 || points > 33)
-        && !ta && !ll && !ps_split && prefix_suffix_selection::automatic()
+    if (!choice.block && (!use_fused || l.ps_split) && degree <= 3 && (d <= 4 || points > 33)
+        && !ta && !ll && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
+        && prefix_suffix_selection::automatic(false, ps_split != 0)
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)) {
         if (d <= 4 || (d <= 8 && points <= 257)) {
             gpu_midpoint::direct<<<make_cuda_1d_grid(mul(batch, output_stride), 4), 128, 0, stream>>>(

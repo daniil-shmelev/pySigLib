@@ -119,7 +119,8 @@ __global__ void merge_block_points(const T* vertices, T* out, uint64_t batch, ui
 
 template<bool Backward, typename T>
 bool blocked(const T* path, const T* seed, T* out, const Layout& l, int device, uint64_t batch,
-    uint64_t n, bool scalar, cudaStream_t stream, uint64_t dimension, bool ta, bool ll, T end_time, uint64_t work) {
+    uint64_t n, bool scalar, cudaStream_t stream, uint64_t dimension, bool ta, bool ll, T end_time,
+    uint64_t work, unsigned ps_split) {
     const uint64_t budget = option("PYSIGLIB_PS_WORKSPACE_BYTES", UINT64_MAX);
     if (l.m < 6 || n < 1024 || budget <= (4ULL << 20)) return false;
     const uint64_t available = budget - (4ULL << 20);
@@ -161,8 +162,9 @@ bool blocked(const T* path, const T* seed, T* out, const Layout& l, int device, 
         pack_block_paths<<<make_cuda_1d_grid(count * points, 256), 256, 0, stream>>>(path + base * path_stride,
             packed, count, n, dimension, l.d, blocks, unsigned(tile), ta, ll, end_time);
         CUDA_CHECK(cudaGetLastError());
+        const unsigned leaf_split = Backward && ps_split ? std::min(ps_split, unsigned((child.m + 1) / 2)) : ps_split;
         if (!compute<false>(packed, static_cast<const T*>(nullptr), states[0], child, device, leaves, tile,
-            scalar, stream, l.d, false, false, T(1), reserved, lead_channels)) return false;
+            scalar, stream, l.d, false, false, T(1), leaf_split, reserved, lead_channels)) return false;
         for (unsigned h = 1; h <= height - unsigned(Backward); ++h) {
             const uint64_t pairs = leaves >> h;
             if (h == height) states[h] = root;
@@ -190,7 +192,7 @@ bool blocked(const T* path, const T* seed, T* out, const Layout& l, int device, 
             }
             T* vertices = g[1] + leaves * full;
             if (!compute<true>(packed, current, vertices, l, device, leaves, tile, scalar, stream, l.d,
-                false, false, T(1), reserved, lead_channels)) return false;
+                false, false, T(1), ps_split, reserved, lead_channels)) return false;
             merge_block_points<<<make_cuda_1d_grid(count * path_stride, 256), 256, 0, stream>>>(vertices, root,
                 count, n, dimension, l.d, blocks, unsigned(tile), ll);
             CUDA_CHECK(cudaGetLastError());
