@@ -51,7 +51,7 @@ bool blocked_legendre_batch(const T* path, const T* seed, T* out, uint64_t batch
     const CpuMomentScan reverse(l, length, sizeof(T), Backward, tile_jobs, ps_split, lead_channels);
     std::optional<CpuMomentScan> lower;
     if constexpr (Backward) lower.emplace(child, length, sizeof(T), false, tile_jobs,
-        std::min(ps_split, unsigned(child.m)), lead_channels);
+        ps_split ? std::min(ps_split, unsigned((child.m + 1) / 2)) : 0, lead_channels);
     const CpuMomentScan& leaf = Backward ? *lower : reverse;
     const uint64_t full = l.offset[l.m + 1], width = child.offset[child.m + 1];
     const uint64_t scratch = std::max(leaf.size, Backward ? reverse.size + (length + 1) * l.d : 0);

@@ -222,15 +222,23 @@ void scanned_legendre_path(const T* path, const T* seed, T* out, bool scalar, co
             if constexpr (Backward) {
                 T* dleft = constant_head ? dm + m.first_group * n + start : left;
                 if (cols == 1) {
-                    parallel_range(rows, jobs, [&](uint64_t first, uint64_t end) {
+                    if (constant_head) parallel_range(rows, jobs, [&](uint64_t first, uint64_t end) {
                         for (uint64_t g = first; g < end; ++g) std::fill_n(dleft + g * ld, count, product[g]);
                     });
-                } else {
-                    matrices.gemm({product, cols, rows, 1, cols}, {lhs, rows, count, ld, 1},
-                        {dq + q.first[r] * n + start, cols, count, n, 1}, true);
-                    matrices.gemm({product, rows, cols, cols, 1}, {right + start, cols, count, n, 1},
-                        {dleft, rows, count, ld, 1}, true);
+                    else parallel_range(count, jobs, [&](uint64_t first, uint64_t end) {
+                        for (uint64_t row = 0; row < rows; ++row) {
+                            const uint64_t x = row / m.groups * n + start, y = row % m.groups * n + start;
+                            const T g = product[row];
+                            vec_mult_add(dp + head + x + first, mid + y + first, g, end - first);
+                            vec_mult_add(dm + m.first_group * n + y + first, h + x + first, g, end - first);
+                        }
+                    });
+                    continue;
                 }
+                matrices.gemm({product, cols, rows, 1, cols}, {lhs, rows, count, ld, 1},
+                    {dq + q.first[r] * n + start, cols, count, n, 1}, true);
+                matrices.gemm({product, rows, cols, cols, 1}, {right + start, cols, count, n, 1},
+                    {dleft, rows, count, ld, 1}, true);
                 if (!constant_head) parallel_range(count, jobs, [&](uint64_t first, uint64_t end) {
                     for (uint64_t row = 0; row < rows; ++row) {
                         const uint64_t x = row / m.groups * n + start, y = row % m.groups * n + start;

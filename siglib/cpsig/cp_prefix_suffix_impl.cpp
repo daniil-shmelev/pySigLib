@@ -763,7 +763,9 @@ void signature_prefix_suffix_backprop_(const T* path, T* out, const T* deriv, co
     if (!final) throw std::invalid_argument("prefix-suffix backprop requires the final signature");
     if (degree >= 4 && legendre_batch<true>(path, deriv, out, batch, points - 1, scalar, jobs,
         l, stride, dimension, time_aug, lead_lag, end_time, unsigned(ps_split))) return;
-    if (degree <= 3 && !time_aug && !lead_lag && !ps_split && prefix_suffix_selection::automatic()
+    if (degree <= 3 && !time_aug && !lead_lag
+        && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
+        && prefix_suffix_selection::automatic(false, ps_split != 0)
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && l.power[degree] <= (16ULL << 20) / sizeof(T)) {
         midpoint_batch<true>(path, deriv, out, batch, points - 1, d, degree, scalar, jobs, stride);
         return;
@@ -817,7 +819,9 @@ void signature_prefix_suffix_(const T* path, T* out, uint64_t batch, uint64_t di
     if (degree >= 4 && legendre_batch<false>(path, static_cast<const T*>(nullptr), out, batch, points - 1,
         scalar, jobs, l, stride, dimension, time_aug, lead_lag, end_time, unsigned(ps_split))) return;
     if (degree <= 3 && !narrow_cubic
-        && !time_aug && !lead_lag && !ps_split && prefix_suffix_selection::automatic()
+        && !time_aug && !lead_lag
+        && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
+        && prefix_suffix_selection::automatic(false, ps_split != 0)
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && l.power[degree] <= (16ULL << 20) / sizeof(T)) {
         midpoint_batch<false>(path, static_cast<const T*>(nullptr), out, batch, points - 1, d, degree, scalar, jobs, stride);
         return;

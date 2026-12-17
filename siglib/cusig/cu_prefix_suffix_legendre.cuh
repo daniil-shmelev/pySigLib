@@ -21,7 +21,7 @@ namespace gpu_legendre {
 struct Degrees {
     unsigned d, a, b;
     unsigned power[17], offset[18];
-    double scale[8];
+    double scale[16];
 };
 
 struct Mode {
@@ -51,7 +51,7 @@ __global__ void map_levels(T* product, T* output, const T* seed, Degrees l,
                 atomicExch(unsafe, 1);
         } else {
             T value = product[sample * stride + idx];
-            if (k) {
+            if (k && groups) {
                 const unsigned row = idx / q, letters = l.d * l.d, width_right = l.power[k - 1];
                 const unsigned word = col - l.offset[k], id = grow[row % letters * l.d + word / width_right];
                 if (id != UINT_MAX) value += upper[sample * stride + (row / letters * groups + id) * cols + l.offset[k - 1] + word % width_right];
@@ -95,7 +95,7 @@ __global__ void map_rows(T* product, T* upper, const T* seed, T* output, const u
                         if (!(abs(value) <= limit)) atomicExch(flag, 1);
                     }
                 } else {
-                    const unsigned group = grow[(row % letters) * l.d + y];
+                    const unsigned group = next.groups ? grow[(row % letters) * l.d + y] : UINT_MAX;
                     const T* higher = group == UINT_MAX ? nullptr : upper + base + (row / letters * next.groups + group) * next.cols + l.offset[k - 1];
                     for (unsigned x = lane; x < width; x += 32) {
                         const T value = packed[off + col + x] + (higher ? higher[x] : T(0));
@@ -169,25 +169,26 @@ struct CentreDerivatives {
 
 template<bool Backward, typename T>
 bool blocked(const T* path, const T* seed, T* out, const Layout& l, int device, uint64_t batch,
-    uint64_t n, bool scalar, cudaStream_t stream, uint64_t dimension, bool ta, bool ll, T end_time, uint64_t work);
+    uint64_t n, bool scalar, cudaStream_t stream, uint64_t dimension, bool ta, bool ll, T end_time,
+    uint64_t work, unsigned ps_split = 0);
 
 template<bool Backward, typename T>
 bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, uint64_t batch,
     uint64_t n, bool scalar, cudaStream_t stream, uint64_t dimension, bool ta, bool ll, T end_time,
-    uint64_t reserved_bytes = 0, unsigned packed_lead_channels = 0) {
+    unsigned ps_split = 0, uint64_t reserved_bytes = 0, unsigned packed_lead_channels = 0) {
     const bool augmented = ta || ll;
     const bool leaf = reserved_bytes != 0;
     if (l.m < 4 || l.m > 16 || l.power[l.m] > (1ULL << 25) || n < 8)
         return false;
     if (n > (192ULL << 20) / (sizeof(T) * l.offset[l.h + 1]))
         return !leaf && blocked<Backward>(path, seed, out, l, device, batch, n, scalar, stream, dimension,
-            ta, ll, end_time, mul(mul(n, l.offset[l.h + 1]), Backward ? 12 : 5));
+            ta, ll, end_time, mul(mul(n, l.offset[l.h + 1]), Backward ? 12 : 5), ps_split);
     if constexpr (std::is_same_v<T, float>) {
         if (n < 32 && ((l.d >= 6 && l.m >= 7) || (!Backward && l.d == 3 && l.m >= 8))) return false;
         if (l.m != 5 && l.d >= 10 && l.power[l.m] >= (1u << 18)) return false;
     } else if (l.d >= 24 && n <= 32) return false;
     if constexpr (!Backward) {
-        if (!leaf && !augmented && l.m <= 5 && l.d <= 4
+        if ((!ps_split || ps_split == 3) && !leaf && !augmented && l.m <= 5 && l.d <= 4
             && n * (l.m - 2) * (l.power[3] + l.offset[l.m - 2]) <= (128ULL << 20) / sizeof(T)) {
             if (l.m == 5) small_forward<true>(path, out, l, device, batch, n, scalar, stream);
             else small_forward<false>(path, out, l, device, batch, n, scalar, stream);
@@ -201,7 +202,8 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     const bool deep = l.m >= 9 && (l.d >= 4 || (l.d == 3 && (sizeof(T) == sizeof(float) || l.m >= 11))
         || (l.d == 2 && !Backward && n >= 4096));
     const bool shorter = l.m % 2 && (wide || middle || deep);
-    const LegendrePlan plan(l, shorter ? unsigned(l.m / 2) : 0, Backward, ll ? unsigned(dimension) : packed_lead_channels);
+    const unsigned split = ps_split ? ps_split : (shorter ? unsigned(l.m / 2) : 0);
+    const LegendrePlan plan(l, split, Backward, ll ? unsigned(dimension) : packed_lead_channels);
     const uint64_t q = l.offset[plan.b + 1], sig_stride = l.offset[l.m + 1] - !scalar;
     const uint64_t length = (ll ? n / 2 : n) + 1, path_stride = length * dimension;
     const ScanShape scan(l, plan, unsigned(n));
@@ -212,7 +214,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     uint64_t left_rows = 0, split_size = 0;
     for (const auto& m : plan.modes) {
         const bool fused = fuse_products && m.head > 1 && m.size() <= fused_area;
-        if (m.head > 1 && !fused) left_rows = std::max(left_rows, m.rows());
+        if (m.head > 1 && !fused && (!Backward || m.cols > 1)) left_rows = std::max(left_rows, m.rows());
         if (!Backward && !native_products) {
             const uint64_t samples = fused && alternating ? n / 2 : n;
             split_size = std::max(split_size, gpu_split_k::chunks(samples, m.rows(), m.cols) * m.size());
@@ -229,7 +231,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     const uint64_t available = budget - std::min<uint64_t>(budget, 4ULL << 20);
     const uint64_t limit = std::min<uint64_t>(192ULL << 20, available) / sizeof(T);
     if (!leaf && (long_path || scan_stride > limit) && blocked<Backward>(path, seed, out, l, device, batch, n,
-        scalar, stream, dimension, ta, ll, end_time, scan_stride)) return true;
+        scalar, stream, dimension, ta, ll, end_time, scan_stride, ps_split)) return true;
     if (scan_stride > limit) return false;
     const uint64_t stride = (scan_stride + 63) / 64 * 64;
     Degrees levels{};
@@ -241,7 +243,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     struct Indices { size_t grow, offsets, members; };
     std::vector<Indices> starts;
     std::vector<Mode> modes;
-    for (unsigned r = 1; r < scan.q.depth || r < plan.modes.size(); ++r)
+    for (unsigned r = 1; r < 16; ++r)
         levels.scale[r] = -1.0 / (4 * (2 * r - 1) * (2 * r + 1));
     for (unsigned r = 0; r < plan.modes.size(); ++r) {
         const auto& m = plan.modes[r];
@@ -315,13 +317,15 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
             auto map_final = [&] {
                 const T limit = (std::numeric_limits<T>::max)() / T(l.power[l.m] * l.m);
                 const auto& m = plan.modes[0];
+                const Mode next = modes.size() > 1 ? modes[1] : Mode{};
+                const unsigned* grow = modes.size() > 1 ? indices + starts[0].grow : nullptr;
                 if (m.cols >= 64) {
                     map_rows<true, Backward><<<make_cuda_1d_grid(count * m.rows(), 4), 128, 0, stream>>>(buf[0],
-                        buf[1], grad, result, indices + starts[0].grow, modes[0], modes[1], levels, count,
+                        buf[1], grad, result, grow, modes[0], next, levels, count,
                         sig_stride, stride, scalar, flag, limit);
                 } else map_levels<Backward><<<grid(m.size()), 256, 0, stream>>>(buf[0], result, grad, levels,
-                    count, sig_stride, stride, scalar, buf[1], indices + starts[0].grow, modes[1].groups,
-                    modes[1].cols, flag, limit);
+                    count, sig_stride, stride, scalar, buf[1], grow, next.groups,
+                    next.cols, flag, limit);
                 CUDA_CHECK(cudaGetLastError());
             };
             auto start = [&]<bool Augmented>() {
@@ -334,8 +338,8 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
             scan_centres<<<make_cuda_1d_grid(count * (pitch / 32), 1), 128, 0, stream>>>(
                 centres, ids, levels, scan, count, stride);
             CUDA_CHECK(cudaGetLastError());
-            for (unsigned k = 2; k <= scan.q.depth; ++k) {
-                const uint64_t tasks = count * l.power[k] * (1 + (k <= scan.p.depth));
+            for (unsigned k = 2; k <= std::max(scan.p.depth, scan.q.depth); ++k) {
+                const uint64_t tasks = count * l.power[k] * ((k <= scan.q.depth) + (k <= scan.p.depth));
                 if (n >= 1024) scan_level<128, 4><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf, centres,
                     Backward ? nullptr : result, scan, levels, k, count, stride, sig_stride, scalar);
                 else if (n >= 512) scan_level<128><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf, centres,
@@ -381,13 +385,18 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
                 T* lhs = m.head == 1 ? centre : left;
                 const bool fused_adjoint = Backward && std::is_same_v<T, double> && m.head > 1
                     && (alternating || n >= 64) && rows * cols <= (alternating ? 4u << 20 : 16384);
-                if (m.head != 1 && !fused_adjoint) {
+                if (m.head != 1 && !fused_adjoint && (!Backward || cols > 1)) {
                     scan_left<false><<<make_cuda_1d_grid(count * rows * ((n + 511) / 512), 1), 128, 0, stream>>>(left, dp, dc, head, centre, m, scan, count, stride);
                     CUDA_CHECK(cudaGetLastError());
                 }
                 if (cols == 1) {
-                    scan_constant_mode<Backward><<<make_cuda_1d_grid(count * rows, 4), 128, 0, stream>>>(
-                        Backward ? dc + m.first * pitch : nullptr, product, centre, unsigned(rows), scan, count, stride);
+                    if (Backward && m.head != 1) {
+                        scan_left<true, true><<<make_cuda_1d_grid(count * (m.head + m.groups) * ((n + 127) / 128), 1), 128, 0, stream>>>(
+                            product, dp + (head - pre), dc + m.first * pitch, head, centre, m, scan, count, stride);
+                    } else {
+                        scan_constant_mode<Backward><<<make_cuda_1d_grid(count * rows, 4), 128, 0, stream>>>(
+                            Backward ? dc + m.first * pitch : nullptr, product, lhs, unsigned(rows), scan, count, stride);
+                    }
                     CUDA_CHECK(cudaGetLastError());
                     continue;
                 }
@@ -431,8 +440,8 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
             if constexpr (Backward) {
                 T* inc = dp;
                 auto reverse = [&]<unsigned D>() {
-                    for (unsigned k = scan.q.depth; k > 0; --k) {
-                        const uint64_t tasks = count * l.power[k] * (1 + (k <= scan.p.depth));
+                    for (unsigned k = std::max(scan.p.depth, scan.q.depth); k > 0; --k) {
+                        const uint64_t tasks = count * l.power[k] * ((k <= scan.q.depth) + (k <= scan.p.depth));
                         if (n >= 1024) scan_reverse_level<D, 128, 4><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf,
                             dp, dq, centres, zp, zq, cp, cq, grad, scan, levels, k, count, stride, sig_stride, scalar);
                         else if (n >= 512) scan_reverse_level<D, 128><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf,

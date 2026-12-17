@@ -35,7 +35,8 @@ inline uint64_t block_size(uint64_t batch, uint64_t segments, uint64_t workers, 
 }
 
 inline Choice select_cuda(bool backward, uint64_t batch, uint64_t segments,
-    const prefix_suffix::Layout& l, int parallelism, bool augmented, bool native_fp64 = false) {
+    const prefix_suffix::Layout& l, int parallelism, bool augmented, bool native_fp64 = false,
+    bool explicit_split = false) {
     if (augmented || segments < 128) return {};
     Choice choice;
     if (backward && l.m >= 3 && prefix_suffix::mul(batch, segments) >= 4096) {
@@ -54,7 +55,7 @@ inline Choice select_cuda(bool backward, uint64_t batch, uint64_t segments,
             choice.block = 64;
     }
     if (!choice.a && !choice.block) return {};
-    return automatic() ? choice : Choice{};
+    return automatic(false, explicit_split) ? choice : Choice{};
 }
 
 } // namespace prefix_suffix_selection

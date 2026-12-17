@@ -162,7 +162,7 @@ bool legendre_batch(const T* path, const T* seed, T* out, uint64_t batch, uint64
     const CpuMomentScan scan(l, n, sizeof(T), Backward, inner, split, ll ? unsigned(dimension) : 0);
     const uint64_t limit = std::min<uint64_t>(256ULL << 20, option("PYSIGLIB_PS_WORKSPACE_BYTES", UINT64_MAX)) / sizeof(T);
     if (blocked_legendre_batch<Backward>(path, seed, out, batch, n, scalar, jobs, inner, l, sig_stride,
-        scan.size, limit, dimension, ta, ll, end_time, ps_split)) return true;
+        scan.size, limit, dimension, ta, ll, end_time, split)) return true;
     if (scan.size > limit) return false;
     for_paths<T>(batch, jobs, scan.size, "CPU prefix-suffix", [&](uint64_t i, T* memory) {
         const T* input = path + i * path_stride;

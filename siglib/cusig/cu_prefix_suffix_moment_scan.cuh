@@ -38,15 +38,18 @@ __global__ void scan_start(const T* path, T* centres, T* pre, T* suf, T* low, Sc
         centres[base + uint64_t(c) * s.pitch + i] = v;
         const T first = point(0), last = point(s.n);
         const T pm = (u - first) + v / 2, qm = (last - next) + v / 2;
-        for (unsigned r = 0; r <= s.q.depth; ++r) {
+        const unsigned depth = max(s.p.depth, s.q.depth);
+        for (unsigned r = 0; r <= depth; ++r) {
             if (r <= s.p.depth) {
                 T* a = pre + base + uint64_t(s.p.first[r]) * s.pitch + i;
                 if (!c) *a = 1;
                 if (r < s.p.depth) a[(1 + c) * s.pitch] = pm;
             }
-            T* b = suf + base + uint64_t(s.q.first[r]) * s.pitch + i;
-            if (!c) *b = 1;
-            if (r < s.q.depth) b[(1 + c) * s.pitch] = qm;
+            if (r <= s.q.depth) {
+                T* b = suf + base + uint64_t(s.q.first[r]) * s.pitch + i;
+                if (!c) *b = 1;
+                if (r < s.q.depth) b[(1 + c) * s.pitch] = qm;
+            }
         }
         if (low && !i) {
             low[sample * sig_stride + scalar + c] = last - first;
@@ -130,13 +133,14 @@ template<unsigned Threads, unsigned Items = 1, typename T>
 __global__ void scan_level(T* pre, T* suf, const T* inc, T* low, ScanShape s, Degrees l,
     unsigned k, uint64_t batch, uint64_t stride, uint64_t sig_stride, bool scalar) {
     const unsigned width = l.power[k], prev = l.power[k - 1], span = l.power[k - 2];
-    const unsigned tasks = width * (1 + (k <= s.p.depth)), lane = threadIdx.x % 32;
+    const bool do_suffix = k <= s.q.depth, do_prefix = k <= s.p.depth;
+    const unsigned tasks = width * (unsigned(do_suffix) + unsigned(do_prefix)), lane = threadIdx.x % 32;
     __shared__ T totals[Threads / 32], exchange[Items == 1 ? 1 : Threads * Items];
     for (uint64_t task = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Threads; task < batch * tasks;
         task += uint64_t(gridDim.x) * blockDim.x / Threads) {
         const uint64_t sample = task / tasks, base = sample * stride;
         const unsigned pos = unsigned(task % tasks), w = pos % width;
-        const bool suffix = pos < width;
+        const bool suffix = do_suffix && pos < width;
         const auto& side = suffix ? s.q : s.p;
         T* data = (suffix ? suf : pre) + base;
         const unsigned c = suffix ? w / prev : w % l.d, parent = suffix ? w % prev : w / l.d;
@@ -172,7 +176,7 @@ __global__ void scan_level(T* pre, T* suf, const T* inc, T* low, ScanShape s, De
     }
 }
 
-template<bool Backward, typename T>
+template<bool Backward, bool Constant = false, typename T>
 __global__ void scan_left(T* left, T* dh, T* dc, const T* head, const T* centres, Mode m,
     ScanShape s, uint64_t batch, uint64_t stride) {
     const unsigned rows = Backward ? m.head + m.groups : m.head * m.groups;
@@ -182,7 +186,7 @@ __global__ void scan_left(T* left, T* dh, T* dc, const T* head, const T* centres
         const unsigned i = (unsigned(task % tiles) * blockDim.x + threadIdx.x) * items;
         const unsigned row = unsigned(task / tiles % rows);
         if (i >= s.n) continue;
-        const uint64_t base = task / tiles / rows * stride + i;
+        const uint64_t sample = task / tiles / rows, base = sample * stride + i;
         if constexpr (!Backward) {
             const T* x = head + base + uint64_t(row / m.groups) * s.pitch;
             const T* y = centres + base + uint64_t(row % m.groups) * s.pitch;
@@ -193,14 +197,20 @@ __global__ void scan_left(T* left, T* dh, T* dc, const T* head, const T* centres
             } else for (unsigned j = 0; i + j < s.n; ++j) z[j] = x[j] * y[j];
         } else if (row < m.head) {
             T sum = 0;
-            for (unsigned g = 0; g < m.groups; ++g)
-                sum += left[base + uint64_t(row * m.groups + g) * s.pitch] * centres[base + uint64_t(g) * s.pitch];
+            for (unsigned g = 0; g < m.groups; ++g) {
+                const T weight = Constant ? left[sample * stride + uint64_t(row) * m.groups + g]
+                    : left[base + uint64_t(row * m.groups + g) * s.pitch];
+                sum += weight * centres[base + uint64_t(g) * s.pitch];
+            }
             dh[base + uint64_t(row) * s.pitch] = sum;
         } else {
             const unsigned g = row - m.head;
             T sum = 0;
-            for (unsigned x = 0; x < m.head; ++x)
-                sum += left[base + uint64_t(x * m.groups + g) * s.pitch] * head[base + uint64_t(x) * s.pitch];
+            for (unsigned x = 0; x < m.head; ++x) {
+                const T weight = Constant ? left[sample * stride + uint64_t(x) * m.groups + g]
+                    : left[base + uint64_t(x * m.groups + g) * s.pitch];
+                sum += weight * head[base + uint64_t(x) * s.pitch];
+            }
             dc[base + uint64_t(g) * s.pitch] = sum;
         }
     }
@@ -302,13 +312,14 @@ __global__ void scan_reverse_level(const T* pre, const T* suf, T* dp, T* dq, con
     T* zp, T* zq, T* cp, T* cq, const T* seed, ScanShape s, Degrees l, unsigned k,
     uint64_t batch, uint64_t stride, uint64_t sig_stride, bool scalar) {
     const unsigned d = D ? D : l.d, width = l.power[k], lane = threadIdx.x % 32;
-    const unsigned tasks = width * (1 + (k <= s.p.depth));
+    const bool do_suffix = k <= s.q.depth, do_prefix = k <= s.p.depth;
+    const unsigned tasks = width * (unsigned(do_suffix) + unsigned(do_prefix));
     __shared__ T totals[Threads / 32], exchange[Items == 1 ? 1 : Threads * Items];
     for (uint64_t task = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Threads; task < batch * tasks;
         task += uint64_t(gridDim.x) * blockDim.x / Threads) {
         const uint64_t sample = task / tasks, base = sample * stride;
         const unsigned pos = unsigned(task % tasks), w = pos % width, index = l.offset[k] + w;
-        const bool suffix = pos < width;
+        const bool suffix = do_suffix && pos < width;
         const auto& side = suffix ? s.q : s.p;
         const T* state = (suffix ? suf : pre) + base;
         T* grad = (suffix ? dq : dp) + base; T* z = (suffix ? zq : zp) + base;
@@ -327,7 +338,7 @@ __global__ void scan_reverse_level(const T* pre, const T* suf, T* dp, T* dq, con
                     const unsigned r = unsigned(mode);
                     T* g = grad + uint64_t(side.first[r] + index) * s.pitch + i;
                     // Only the highest prefix degree of each mode enters the left matrix.
-                    if (suffix ? r < l.a : r + k == side.depth) sum += *g;
+                    if (suffix ? r < l.a : r <= l.b && r + k == side.depth) sum += *g;
                     if (!r && k < side.depth) {
                         for (unsigned c = 0; c < d; ++c) {
                             const unsigned child = l.offset[k + 1] + (suffix ? c * width + w : w * d + c);
@@ -384,15 +395,20 @@ __global__ void scan_increment_gradient(const T* pre, const T* suf, const T* zp,
                     * v[uint64_t(term.y) * s.pitch]) * v[uint64_t(term.z) * s.pitch] * T(term.w % 32);
             }
             const uint64_t start = base + i;
-            if (!worker) sum += centre_grad[c * s.pitch] + zp[start + (1 + c) * s.pitch] + zq[start + (1 + c) * s.pitch];
-            for (unsigned k = 2; k <= s.q.depth; ++k) {
+            if (!worker) sum += centre_grad[c * s.pitch]
+                + (s.p.depth ? zp[start + (1 + c) * s.pitch] : T(0))
+                + (s.q.depth ? zq[start + (1 + c) * s.pitch] : T(0));
+            const unsigned max_depth = max(s.p.depth, s.q.depth);
+            for (unsigned k = 2; k <= max_depth; ++k) {
                 const unsigned span = l.power[k - 2], prev = l.power[k - 1];
                 for (unsigned parent = worker; parent < prev; parent += warps) {
                     const uint64_t lower = start + uint64_t(l.offset[k - 1] + parent) * s.pitch;
-                    const unsigned x = parent / span, stem = parent % span;
-                    const uint64_t row = start + uint64_t(l.offset[k] + c * prev + parent) * s.pitch;
-                    const uint64_t other = start + uint64_t(l.offset[k] + x * prev + c * span + stem) * s.pitch;
-                    sum += zq[row] * suf[lower] + v[x * s.pitch] * (cq[row] + cq[other]);
+                    if (k <= s.q.depth) {
+                        const unsigned x = parent / span, stem = parent % span;
+                        const uint64_t row = start + uint64_t(l.offset[k] + c * prev + parent) * s.pitch;
+                        const uint64_t other = start + uint64_t(l.offset[k] + x * prev + c * span + stem) * s.pitch;
+                        sum += zq[row] * suf[lower] + v[x * s.pitch] * (cq[row] + cq[other]);
+                    }
                     if (k <= s.p.depth) {
                         const unsigned y = parent % d;
                         const uint64_t a = start + uint64_t(l.offset[k] + parent * d + c) * s.pitch;
