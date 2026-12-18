@@ -113,7 +113,7 @@ TEST(PrefixSuffix, UncorrectedMethodSelection) {
     EXPECT_FALSE(use_prefix_suffix<double>(automatic, 0, 8, 3, 17, 8, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 8, 3, 17, 9, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 3, 65, 7, false, false, 0, true, true));
-    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 512, 4, 257, 4, false, false, 0, true, true));
+    EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 512, 4, 257, 4, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 32, 8, 257, 4, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 8, 513, 4, false, false, 0, true, true));
     EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 8, 8, 257, 4, false, false, 0, true, true));
@@ -124,7 +124,7 @@ TEST(PrefixSuffix, UncorrectedMethodSelection) {
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 3, 513, 6, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 2, 513, 12, false, false, 0, true, true));
     EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 8, 2, 129, 12, false, false, 0, true, true));
-    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 2, 257, 12, false, false, 0, true, true));
+    EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 8, 2, 257, 12, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 16, 769, 3, false, false, 0, false, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 4, 513, 3, false, false, 0, false, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 8, 1025, 3, false, false, 0, false, false));
@@ -132,13 +132,14 @@ TEST(PrefixSuffix, UncorrectedMethodSelection) {
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 3, 193, 12, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 16, 2049, 2, false, false, 0, false, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 8, 2049, 3, false, false, 0, true, false));
-    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 4, 513, 5, false, false, 0, true, true));
+    EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 16, 4, 513, 5, false, false, 0, true, true));
     EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 16, 4, 513, 5, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 3, 257, 13, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 3, 257, 11, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 32, 3, 4097, 8, false, false, 0, true, true));
     EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 8, 3, 257, 8, false, false, 0, true, true));
-    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 4, 257, 7, false, false, 0, true, true));
+    EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 16, 4, 257, 7, false, false, 0, true, true));
+    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 4, 513, 7, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 8, 2, 257, 12, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 32, 3, 17, 8, false, false, 0, false, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 2, 2, 2050, 7, false, true, 0, true, false));
@@ -157,14 +158,15 @@ TEST(PrefixSuffix, UncorrectedMethodSelection) {
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 1, 3, 16385, 7, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 2, 3, 8193, 8, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 1, 3, 32769, 9, false, false, 0, true, false));
-    EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 4, 3, 8193, 8, false, false, 0, true, false));
+    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 4, 3, 8193, 8, false, false, 0, true, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 4, 3, 8193, 7, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 1, 3, 129, 7, false, false, 0, true, true));
     EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 2, 3, 129, 7, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 4, 3, 16385, 9, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 4, 3, 32769, 9, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 3, 32769, 9, false, false, 0, true, false));
-    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 4, 257, 6, false, false, 0, true, true));
+    EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 16, 4, 257, 6, false, false, 0, true, true));
+    EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 16, 4, 513, 6, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 4, 3, 8193, 7, false, false, 0, true, true));
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 2, 3, 32769, 7, false, false, 0, false, true));
     EXPECT_FALSE(use_prefix_suffix<double>(automatic, 0, 2, 3, 32769, 7, false, false, 0, false, false));
@@ -185,6 +187,9 @@ TEST(PrefixSuffix, UncorrectedMethodSelection) {
     EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 8, 2, 257, 6, false, true, 0, false, false));
     EXPECT_TRUE(use_prefix_suffix<float>(automatic, 0, 8, 2, 193, 6, false, true, 0, true, true));
     EXPECT_FALSE(use_prefix_suffix<float>(automatic, 0, 4, 2, 257, 6, false, true, 0, true, true));
+    EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 32, 5, 101, 4, false, false, 0, true, true));
+    EXPECT_FALSE(use_prefix_suffix<double>(automatic, 0, 32, 96, 257, 2, false, false, 0, true, true));
+    EXPECT_TRUE(use_prefix_suffix<double>(automatic, 0, 32, 3, 101, 4, false, true, 0, true, true));
 }
 
 TEST(PrefixSuffix, InvalidSignatureMethod) {
