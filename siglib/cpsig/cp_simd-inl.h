@@ -32,13 +32,80 @@ namespace hn = hwy::HWY_NAMESPACE;
 
 #if HWY_ARCH_X86
 inline constexpr size_t vec_batch_bytes = 32;
+inline constexpr size_t full_vec_bytes = 64;
 #else
 inline constexpr size_t vec_batch_bytes = 16;
+inline constexpr size_t full_vec_bytes = 16;
 #endif
 template<typename T>
 using Simd = hn::CappedTag<T, vec_batch_bytes / sizeof(T)>;
 template<typename T>
 inline constexpr size_t vec_batch_lanes = hn::MaxLanes(Simd<T>());
+template<typename T>
+using FullSimd = hn::CappedTag<T, full_vec_bytes / sizeof(T)>;
+template<typename T>
+inline constexpr size_t full_vec_lanes = hn::MaxLanes(FullSimd<T>());
+
+template<typename T, size_t Count, size_t Offset = 0>
+FORCE_INLINE void vec_mult_add_fixed(T* RESTRICT out, const T* RESTRICT other, T scalar) {
+    constexpr size_t rem = Count - Offset;
+    if constexpr (rem == 0) {
+        return;
+    }
+    else if constexpr (full_vec_lanes<T> > 1 && rem >= full_vec_lanes<T>) {
+        const FullSimd<T> d;
+        hn::StoreU(hn::MulAdd(hn::LoadU(d, other + Offset), hn::Set(d, scalar), hn::LoadU(d, out + Offset)), d, out + Offset);
+        vec_mult_add_fixed<T, Count, Offset + full_vec_lanes<T>>(out, other, scalar);
+    }
+    else if constexpr (full_vec_lanes<T> > 4 && rem >= 4) {
+        const hn::CappedTag<T, 4> d4;
+        hn::StoreU(hn::MulAdd(hn::LoadU(d4, other + Offset), hn::Set(d4, scalar), hn::LoadU(d4, out + Offset)), d4, out + Offset);
+        vec_mult_add_fixed<T, Count, Offset + 4>(out, other, scalar);
+    }
+    else if constexpr (full_vec_lanes<T> > 2 && rem >= 2 && (HWY_ARCH_X86 || std::is_same_v<T, double>)) {
+        const hn::CappedTag<T, 2> d2;
+        hn::StoreU(hn::MulAdd(hn::LoadU(d2, other + Offset), hn::Set(d2, scalar), hn::LoadU(d2, out + Offset)), d2, out + Offset);
+        vec_mult_add_fixed<T, Count, Offset + 2>(out, other, scalar);
+    }
+    else {
+        out[Offset] += other[Offset] * scalar;
+        vec_mult_add_fixed<T, Count, Offset + 1>(out, other, scalar);
+    }
+}
+
+template<typename T, size_t Count, size_t Offset = 0>
+FORCE_INLINE T vec_dot_mult_add_fixed(const T* RESTRICT row, const T* RESTRICT z, T* RESTRICT acc, T scalar) {
+    constexpr size_t rem = Count - Offset;
+    if constexpr (rem == 0) {
+        return static_cast<T>(0);
+    }
+    else if constexpr (full_vec_lanes<T> > 1 && rem >= full_vec_lanes<T>) {
+        const FullSimd<T> d;
+        const auto r = hn::LoadU(d, row + Offset);
+        hn::StoreU(hn::MulAdd(r, hn::Set(d, scalar), hn::LoadU(d, acc + Offset)), d, acc + Offset);
+        const T head = hn::ReduceSum(d, hn::Mul(r, hn::LoadU(d, z + Offset)));
+        return head + vec_dot_mult_add_fixed<T, Count, Offset + full_vec_lanes<T>>(row, z, acc, scalar);
+    }
+    else if constexpr (full_vec_lanes<T> > 4 && rem >= 4) {
+        const hn::CappedTag<T, 4> d4;
+        const auto r = hn::LoadU(d4, row + Offset);
+        hn::StoreU(hn::MulAdd(r, hn::Set(d4, scalar), hn::LoadU(d4, acc + Offset)), d4, acc + Offset);
+        const T head = hn::ReduceSum(d4, hn::Mul(r, hn::LoadU(d4, z + Offset)));
+        return head + vec_dot_mult_add_fixed<T, Count, Offset + 4>(row, z, acc, scalar);
+    }
+    else if constexpr (full_vec_lanes<T> > 2 && rem >= 2 && (HWY_ARCH_X86 || std::is_same_v<T, double>)) {
+        const hn::CappedTag<T, 2> d2;
+        const auto r = hn::LoadU(d2, row + Offset);
+        hn::StoreU(hn::MulAdd(r, hn::Set(d2, scalar), hn::LoadU(d2, acc + Offset)), d2, acc + Offset);
+        const T head = hn::ReduceSum(d2, hn::Mul(r, hn::LoadU(d2, z + Offset)));
+        return head + vec_dot_mult_add_fixed<T, Count, Offset + 2>(row, z, acc, scalar);
+    }
+    else {
+        const T r = row[Offset];
+        acc[Offset] += r * scalar;
+        return r * z[Offset] + vec_dot_mult_add_fixed<T, Count, Offset + 1>(row, z, acc, scalar);
+    }
+}
 
 template<typename T>
 FORCE_INLINE void vec_mult_add(T* out, const T* other, T scalar, uint64_t size) {

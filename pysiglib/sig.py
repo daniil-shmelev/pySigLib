@@ -323,10 +323,12 @@ def sig(
             "Error in pysiglib.sig: " + err_msg(err_code, result.device))
 
     if isinstance(result.data, np.ndarray):
-        has_bad = np.isnan(result.data).any() or np.isinf(result.data).any()
+        has_bad = not np.isfinite(result.data).all()
     elif result.data.is_cuda:
         bounds = torch.stack(torch.aminmax(result.data)).tolist() if result.data.numel() else ()
         has_bad = not all(math.isfinite(value) for value in bounds)
+    elif result.data.device.type == "cpu":
+        has_bad = not np.isfinite(result.data.detach().numpy()).all()
     else:
         has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
     if has_bad:
