@@ -17,9 +17,6 @@
 #include "cu_macros.h"
 #include "cu_path_reduction.h"
 #include "prefix_suffix.h"
-#include "prefix_suffix_endpoint.h"
-#include "prefix_suffix_selection.h"
-#include "prefix_suffix_symmetric.h"
 #include "prefix_suffix_legendre.h"
 #include <cmath>
 #include "cu_prefix_suffix_backprop.cuh"
@@ -30,16 +27,6 @@
 
 namespace {
 using namespace prefix_suffix;
-
-int device_parallelism(int device) {
-    static thread_local int cached_device = -1;
-    static thread_local int processors = 1;
-    if (device != cached_device) {
-        CUDA_CHECK(cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device));
-        cached_device = device;
-    }
-    return 4 * processors;
-}
 
 void blas_check(cublasStatus_t code) {
     if (code != CUBLAS_STATUS_SUCCESS)
@@ -161,87 +148,10 @@ __global__ void linear_factors_kernel(const T* path, T* increments, T* prefixes,
         suffixes[sample * stride + i * qlen + 1 + c] = last - current;
         if (!c) prefixes[sample * stride + i * plen] = suffixes[sample * stride + i * qlen] = 1;
         if (i < n) increments[sample * stride + i * d + c] = point_value(p, i + 1, c, dimension, n + 1, ta, ll, end_time) - current;
-        if (!i) {
+        if (output && !i) {
             output[sample * output_stride + (scalar ? 1 : 0) + c] = last - first;
             if (scalar && !c) output[sample * output_stride] = 1;
         }
-    }
-}
-
-template<typename T, int D, int A>
-__device__ T small_left(const T* prefix, const T* v, int word, int j) {
-    int tail = 1, po = 0, power = 1;
-    for (int k = 0; k < j + 1; ++k) tail *= D;
-    for (int k = 0; k < A - 1 - j; ++k) { po += power; power *= D; }
-    T value = prefix[po + word / tail];
-    for (int k = 0; k < j + 1; ++k) { value *= v[word % D]; word /= D; }
-    return value;
-}
-
-template<typename T, int D, int B>
-__device__ T small_right(const T* suffix, const T* v, int word, int j) {
-    T value = 0, head = 1, reciprocal = 1;
-    for (int k = 2; k <= j + 1; ++k) reciprocal /= T(k);
-    int tail = 1, offset = 0;
-    for (int k = 0; k < B; ++k) { offset += tail; tail *= D; }
-    #pragma unroll
-    for (int k = 0; k <= B; ++k) {
-        value += head * suffix[offset + word % tail] * reciprocal;
-        if (k < B) {
-            tail /= D; offset -= tail;
-            head *= v[word / tail % D];
-            reciprocal /= T(j + k + 2);
-        }
-    }
-    return value;
-}
-
-template<typename T, int D, int K>
-__global__ void small_factors_kernel(const T* prefixes, const T* suffixes, const T* increments,
-    T* left, T* right, uint64_t batch, uint64_t plen, uint64_t qlen, uint64_t base, uint64_t rows, uint64_t stride, uint64_t pitch) {
-    constexpr int A = (K + 1) / 2, B = K / 2, P = small_power(D, A), Q = small_power(D, B);
-    const uint64_t total = batch * rows * (P + Q);
-    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < total; x += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t sample = x / (rows * (P + Q)), row = x / (P + Q) % rows, i = (base + row) / A;
-        const int word = x % (P + Q), j = (base + row) % A;
-        const T* v = increments + sample * stride + i * D;
-        if (word < P) left[sample * stride + row * P + word] = small_left<T, D, A>(prefixes + sample * stride + i * plen, v, word, j);
-        else right[sample * stride + row * pitch + word - P] = small_right<T, D, B>(suffixes + sample * stride + (i + 1) * qlen, v, word - P, j);
-    }
-}
-
-template<typename T, int D, int K>
-__global__ void small_contract_kernel(const T* prefixes, const T* suffixes, const T* increments,
-    T* partial, uint64_t batch, uint64_t n, uint64_t plen, uint64_t qlen, uint64_t stride,
-    uint64_t output_stride, uint64_t chunks) {
-    constexpr int A = (K + 1) / 2, B = K / 2, P = small_power(D, A), Q = small_power(D, B);
-    constexpr int tiles = (P * Q + 127) / 128;
-    for (uint64_t task = blockIdx.x; task < batch * chunks * tiles; task += gridDim.x) {
-        const uint64_t sample = task / (chunks * tiles), chunk = task / tiles % chunks;
-        const int word = (task % tiles) * 128 + threadIdx.x;
-        if (word >= P * Q) continue;
-        T value = 0;
-        const uint64_t end = min(n, (chunk + 1) * 256);
-        for (uint64_t i = chunk * 256; i < end; ++i) {
-            const T* v = increments + sample * stride + i * D;
-            #pragma unroll
-            for (int j = 0; j < A; ++j)
-                value += small_left<T, D, A>(prefixes + sample * stride + i * plen, v, word / Q, j)
-                    * small_right<T, D, B>(suffixes + sample * stride + (i + 1) * qlen, v, word % Q, j);
-        }
-        partial[sample * stride + chunk * output_stride + word] = value;
-    }
-}
-
-template<typename T>
-__global__ void sum_partials_kernel(const T* partial, T* output, uint64_t batch, uint64_t chunks,
-    uint64_t stride, uint64_t output_stride, uint64_t first) {
-    const uint64_t width = output_stride - first;
-    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < batch * width; x += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t sample = x / width, word = first + x % width;
-        T value = 0;
-        for (uint64_t chunk = 0; chunk < chunks; ++chunk) value += partial[sample * stride + chunk * output_stride + word];
-        output[sample * output_stride + word] = value;
     }
 }
 
@@ -287,34 +197,24 @@ __device__ void fused_step(T* state, const T* v, T* first, T* second, uint64_t d
 }
 
 template<typename T>
-__global__ void scan_kernel(const T* increments, T* prefixes, T* suffixes, T* summaries, const T* boundary,
-    T* scratch, T* output, uint64_t batch, uint64_t d, uint64_t n, uint64_t h, uint64_t plen, uint64_t qlen,
-    uint64_t chunks, uint64_t chunk_length, uint64_t stride, uint64_t output_stride, bool scalar,
-    bool reverse, bool summary_only, const uint64_t* power, const uint64_t* offset, bool local_state) {
+__global__ void scan_kernel(const T* increments, T* prefixes, T* suffixes, T* scratch, T* output,
+    uint64_t batch, uint64_t d, uint64_t n, uint64_t h, uint64_t plen, uint64_t qlen,
+    uint64_t stride, uint64_t output_stride, bool scalar, bool reverse,
+    const uint64_t* power, const uint64_t* offset, bool local_state) {
     extern __shared__ unsigned char scan_raw[];
-    const uint64_t scratch_chunk = qlen + 2 * power[h];
-    for (uint64_t task = blockIdx.x; task < batch * chunks; task += gridDim.x) {
-        const uint64_t sample = task / chunks, chunk = task % chunks;
-        T* state = local_state ? reinterpret_cast<T*>(scan_raw) : scratch + sample * stride + chunk * scratch_chunk;
+    for (uint64_t sample = blockIdx.x; sample < batch; sample += gridDim.x) {
+        T* state = local_state ? reinterpret_cast<T*>(scan_raw) : scratch + sample * stride;
         T* work = state + qlen;
-        const T* seed = nullptr;
-        if (!summary_only && ((!reverse && chunk) || (reverse && chunk + 1 < chunks)))
-            seed = boundary + sample * stride + (reverse ? chunk + 1 : chunk - 1) * qlen;
-        for (uint64_t x = threadIdx.x; x < qlen; x += blockDim.x) state[x] = seed ? seed[x] : T(x == 0);
+        for (uint64_t x = threadIdx.x; x < qlen; x += blockDim.x) state[x] = T(x == 0);
         __syncthreads();
-        const uint64_t first = chunk * chunk_length, end = min(n, first + chunk_length);
-        for (uint64_t t = first; t < end; ++t) {
-            const uint64_t i = reverse ? end - 1 - (t - first) : t;
-            if (!summary_only) {
-                T* destination = reverse ? suffixes + sample * stride + (i + 1) * qlen : prefixes + sample * stride + i * plen;
-                for (uint64_t x = threadIdx.x; x < (reverse ? qlen : plen); x += blockDim.x) destination[x] = state[x];
-            }
+        for (uint64_t t = 0; t < n; ++t) {
+            const uint64_t i = reverse ? n - 1 - t : t;
+            T* destination = reverse ? suffixes + sample * stride + (i + 1) * qlen : prefixes + sample * stride + i * plen;
+            for (uint64_t x = threadIdx.x; x < (reverse ? qlen : plen); x += blockDim.x) destination[x] = state[x];
             __syncthreads();
             fused_step(state, increments + sample * stride + i * d, work, work + power[h], d, h, power, offset, reverse);
         }
-        if (summary_only) {
-            for (uint64_t x = threadIdx.x; x < qlen; x += blockDim.x) summaries[sample * stride + chunk * qlen + x] = state[x];
-        } else if (!reverse && chunk + 1 == chunks) {
+        if (!reverse && output) {
             for (uint64_t x = threadIdx.x + (scalar ? 0 : 1); x < qlen; x += blockDim.x)
                 output[sample * output_stride + x - (scalar ? 0 : 1)] = state[x];
         }
@@ -322,167 +222,27 @@ __global__ void scan_kernel(const T* increments, T* prefixes, T* suffixes, T* su
     }
 }
 
-// A word needs only its own chain of shorter prefixes (suffixes for a reverse scan).
-template<int K, typename T>
-__device__ void scan_word(const T* increments, const T* seed, T* states, T* final,
-    uint64_t first, uint64_t end, uint64_t d, unsigned word, uint64_t pitch, bool reverse,
-    const uint64_t* offset, bool scalar) {
-    unsigned letters[K];
-    T chain[K + 1];
-    const uint64_t index = offset[K] + word;
-    #pragma unroll
-    for (int j = 0; j < K; ++j) {
-        letters[reverse ? j : K - 1 - j] = word % unsigned(d);
-        word /= unsigned(d);
-    }
-    unsigned subword = 0, place = 1;
-    #pragma unroll
-    for (int j = 0; j < K; ++j) {
-        subword = reverse ? subword + letters[j] * place : subword * unsigned(d) + letters[j];
-        place *= unsigned(d);
-        chain[j + 1] = seed ? seed[offset[j + 1] + subword] : T(0);
-    }
-    for (uint64_t t = first; t < end; ++t) {
-        const uint64_t i = reverse ? end - 1 - (t - first) : t;
-        if (states && index < pitch) states[(i + reverse) * pitch + index] = chain[K];
-        T v[K];
-        #pragma unroll
-        for (int j = 0; j < K; ++j) v[j] = increments[i * d + letters[j]];
-        #pragma unroll
-        for (int k = K; k > 0; --k) {
-            T value = v[0] * (T(1) / T(k));
-            #pragma unroll
-            for (int j = 1; j < k; ++j)
-                value = (chain[j] + value) * (v[j] * (T(1) / T(k - j)));
-            chain[k] += value;
-        }
-    }
-    if (final) final[index - !scalar] = chain[K];
-}
-
 template<typename T>
-__global__ void word_scan_kernel(const T* increments, T* states, T* summaries, const T* boundary,
-    T* output, uint64_t batch, uint64_t d, uint64_t n, uint64_t pitch, uint64_t qlen,
-    uint64_t chunks, uint64_t chunk_length, uint64_t stride, uint64_t output_stride, bool scalar,
-    bool reverse, bool summary_only, const uint64_t* offset) {
-    const uint64_t width = !summary_only && reverse ? pitch : qlen;
-    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < batch * chunks * width;
-        x += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t task = x / width, sample = task / chunks, chunk = task % chunks;
-        const uint64_t word = x % width, first = chunk * chunk_length, end = min(n, first + chunk_length);
-        T* dest = summary_only ? nullptr : states + sample * stride;
-        T* final = summary_only ? summaries + sample * stride + chunk * qlen
-            : !reverse && chunk + 1 == chunks ? output + sample * output_stride : nullptr;
-        if (!final && word >= pitch) continue;
-        const bool with_scalar = summary_only || scalar;
-        if (!word) {
-            if (dest) for (uint64_t i = first; i < end; ++i) dest[(i + reverse) * pitch] = T(1);
-            if (final && with_scalar) final[0] = T(1);
-            continue;
-        }
-        const T* seed = nullptr;
-        if (!summary_only && (reverse ? chunk + 1 < chunks : chunk > 0))
-            seed = boundary + sample * stride + (reverse ? chunk + 1 : chunk - 1) * qlen;
-        unsigned k = 1;
-        while (word >= offset[k + 1]) ++k;
-        auto run = [&]<int K>() {
-            scan_word<K>(increments + sample * stride, seed, dest, final, first, end, d,
-                unsigned(word - offset[K]), pitch, reverse, offset, with_scalar);
-        };
-        switch (k) {
-        case 1: run.template operator()<1>(); break;
-        case 2: run.template operator()<2>(); break;
-        case 3: run.template operator()<3>(); break;
-        case 4: run.template operator()<4>(); break;
-        case 5: run.template operator()<5>(); break;
-        case 6: run.template operator()<6>(); break;
-        case 7: run.template operator()<7>(); break;
-        case 8: run.template operator()<8>(); break;
-        }
-    }
-}
-
-template<typename T>
-__global__ void summary_scan_kernel(const T* in, T* out, uint64_t batch, uint64_t chunks, uint64_t qlen,
-    uint64_t words, uint64_t stride, uint64_t shift, uint64_t h, bool reverse, const uint64_t* power, const uint64_t* offset) {
-    const uint64_t total = batch * chunks * words;
-    for (uint64_t x = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; x < total; x += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t sample = x / (chunks * words), chunk = x / words % chunks, word = x % words;
-        const T* current = in + sample * stride + chunk * qlen;
-        T value = current[word];
-        if ((!reverse && chunk >= shift) || (reverse && chunk + shift < chunks)) {
-            const T* other = in + sample * stride + (reverse ? chunk + shift : chunk - shift) * qlen;
-            const T* left = reverse ? current : other; const T* right = reverse ? other : current;
-            uint64_t level = 0;
-            while (level < h && word >= offset[level + 1]) ++level;
-            const uint64_t index = word - offset[level];
-            value = 0;
-            for (uint64_t j = 0; j <= level; ++j)
-                value += left[offset[j] + index / power[level - j]] * right[offset[level - j] + index % power[level - j]];
-        }
-        out[sample * stride + chunk * qlen + word] = value;
-    }
-}
-
-// The reverse pass also needs the signature of each chunk for its adjoint scan.
-template<typename F>
-void dispatch_factor_adjoint_dimension(uint64_t d, F run) {
-    switch (d) {
-    case 2: run.template operator()<2>(); break;
-    case 3: run.template operator()<3>(); break;
-    case 4: run.template operator()<4>(); break;
-    case 8: run.template operator()<8>(); break;
-    case 16: run.template operator()<16>(); break;
-    default: run.template operator()<0>(); break;
-    }
-}
-
-template<typename T>
-void prepare_scans(const T* path, T* increments, T* prefixes, T* suffixes, T* output,
-    T* summary, T* pscan, T* qscan, T* swap, T* work, uint64_t count, uint64_t dimension,
-    uint64_t length, const Layout& l, uint64_t n, uint64_t plen, uint64_t qlen, uint64_t chunks,
-    uint64_t chunk_length, uint64_t stride, uint64_t output_stride, bool scalar, bool ta, bool ll,
-    T end_time, const uint64_t* power, const uint64_t* offset, bool backward, bool local_scan,
-    unsigned threads, uint64_t shared, cudaStream_t stream) {
-    const uint64_t d = l.d;
-    const bool linear = l.scan_degree == 1;
-    if (linear) {
-        linear_factors_kernel<<<make_cuda_1d_grid(mul(count, mul(n + 1, d)), 256), 256, 0, stream>>>(
-            path, increments, prefixes, suffixes, output, count, dimension, length, d, n,
+void prepare_scans(const T* path, T* increments, T* prefixes, T* suffixes, T* output, T* work,
+    uint64_t count, uint64_t dimension, uint64_t length, const Layout& l, uint64_t n, uint64_t plen,
+    uint64_t qlen, uint64_t stride, uint64_t output_stride, bool scalar, bool ta, bool ll, T end_time,
+    const uint64_t* power, const uint64_t* offset, bool local_scan, unsigned threads, uint64_t shared,
+    cudaStream_t stream) {
+    if (l.scan_degree == 1) {
+        linear_factors_kernel<<<make_cuda_1d_grid(mul(count, mul(n + 1, l.d)), 256), 256, 0, stream>>>(
+            path, increments, prefixes, suffixes, output, count, dimension, length, l.d, n,
             plen, qlen, stride, output_stride, scalar, ta, ll, end_time);
         CUDA_CHECK(cudaGetLastError());
-        if (!backward || chunks == 1) return;
-    } else {
-        increments_kernel<<<make_cuda_1d_grid(mul(count, mul(n, d)), 256), 256, 0, stream>>>(
-            path, increments, count, dimension, length, d, n, stride, ta, ll, end_time);
-        CUDA_CHECK(cudaGetLastError());
+        return;
     }
-    const unsigned grid = make_cuda_1d_grid(mul(count, chunks), 1);
-    auto scan = [&](T* boundary, bool reverse, bool summary_only) {
-        if (!linear && l.scan_degree <= 8 && l.power[l.scan_degree] <= UINT_MAX) {
-            word_scan_kernel<<<make_cuda_1d_grid(mul(mul(count, chunks), qlen), 128), 128, 0, stream>>>(
-                increments, reverse ? suffixes : prefixes, summary, boundary, output, count, d, n,
-                reverse ? qlen : plen, qlen, chunks, chunk_length, stride, output_stride, scalar,
-                reverse, summary_only, offset);
-            CUDA_CHECK(cudaGetLastError());
-            return;
-        }
-        scan_kernel<<<grid, threads, shared, stream>>>(increments, prefixes, suffixes, summary,
-            boundary, work, output, count, d, n, l.scan_degree, plen, qlen, chunks, chunk_length,
-            stride, output_stride, scalar, reverse, summary_only, power, offset, local_scan);
-        CUDA_CHECK(cudaGetLastError());
-    };
-    if (chunks > 1) scan(summary, false, true);
-    if (linear) return;
+    increments_kernel<<<make_cuda_1d_grid(mul(count, mul(n, l.d)), 256), 256, 0, stream>>>(
+        path, increments, count, dimension, length, l.d, n, stride, ta, ll, end_time);
+    CUDA_CHECK(cudaGetLastError());
     for (bool reverse : {false, true}) {
-        T* current = summary; T* next = reverse ? qscan : pscan; T* alternate = swap;
-        for (uint64_t shift = 1; shift < chunks; shift *= 2) {
-            summary_scan_kernel<<<make_cuda_1d_grid(mul(count, mul(chunks, qlen)), 256), 256, 0, stream>>>(
-                current, next, count, chunks, qlen, qlen, stride, shift, l.scan_degree, reverse, power, offset);
-            CUDA_CHECK(cudaGetLastError());
-            current = next; next = alternate; alternate = current;
-        }
-        scan(current, reverse, false);
+        scan_kernel<<<make_cuda_1d_grid(count, 1), threads, shared, stream>>>(increments, prefixes, suffixes,
+            work, output, count, l.d, n, l.scan_degree, plen, qlen, stride, output_stride, scalar, reverse,
+            power, offset, local_scan);
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -497,17 +257,13 @@ template<typename T> struct FactorCoefficients {
     }
 };
 
-#include "cu_prefix_suffix_warp.cuh"
-
-template<typename T, int D>
-__device__ T coefficient_right(const T* suffix, const T* v, unsigned word, unsigned dimension,
-    unsigned j, unsigned b, const FactorCoefficients<T>& coefficients) {
-    const unsigned d = D ? D : dimension;
-    unsigned index = 0, previous = 1;
-    uint64_t offset = 1;
+template<typename T>
+__device__ T coefficient_right(const T* suffix, const T* v, uint64_t word, uint64_t d,
+    uint64_t j, uint64_t b, const FactorCoefficients<T>& coefficients) {
+    uint64_t index = 0, previous = 1, offset = 1;
     T value = 1;
-    for (unsigned level = 1; level <= b; ++level) {
-        const unsigned channel = word % d; word /= d;
+    for (uint64_t level = 1; level <= b; ++level) {
+        const uint64_t channel = word % d; word /= d;
         index += channel * previous;
         value = suffix[offset + index] + v[channel] * value * coefficients.inverse[j + b - level + 2];
         previous *= d; offset += previous;
@@ -515,94 +271,25 @@ __device__ T coefficient_right(const T* suffix, const T* v, unsigned word, unsig
     return value * coefficients.factorial[j + 1];
 }
 
-template<typename T, int D, bool RightOnly = false>
-__global__ void coefficient_factors_kernel(const T* prefixes, const T* suffixes, const T* increments,
-    T* left, T* right, uint64_t batch, unsigned dimension, uint64_t plen, uint64_t qlen,
-    unsigned a, unsigned b, unsigned p, unsigned q, uint64_t base, uint64_t rows,
-    uint64_t stride, uint64_t pitch, const uint64_t* offset, FactorCoefficients<T> coefficients) {
-    const unsigned d = D ? D : dimension, lane = threadIdx.x % 32;
-    for (uint64_t task = uint64_t(blockIdx.x) * 8 + threadIdx.x / 32; task < batch * rows; task += uint64_t(gridDim.x) * 8) {
-        const uint64_t sample = task / rows, row = task % rows, i = (base + row) / a;
-        const unsigned j = (base + row) % a;
-        const T* v = increments + sample * stride + i * d;
-        const T* prefix = prefixes + sample * stride + i * plen + offset[a - 1 - j];
-        const T* suffix = suffixes + sample * stride + (i + 1) * qlen;
-        for (unsigned word = (RightOnly ? p : 0) + lane; word < p + q; word += 32) {
-            if (word < p) {
-                unsigned index = word;
-                T value = 1;
-                for (unsigned level = 0; level <= j; ++level) { value *= v[index % d]; index /= d; }
-                left[sample * stride + row * p + word] = prefix[index] * value;
-            } else right[sample * stride + row * pitch + word - p] = coefficient_right<T, D>(suffix, v, word - p, d, j, b, coefficients);
-        }
-    }
-}
-
-template<typename T, int D>
-__global__ void extend_factors_kernel(T* right, const T* suffixes, const T* increments, T* work,
-    uint64_t slots, uint64_t maxq, uint64_t batch, unsigned dimension, uint64_t qlen, unsigned a,
-    unsigned b, unsigned q, uint64_t base, uint64_t rows, uint64_t stride, uint64_t pitch,
-    const uint64_t* offset, FactorCoefficients<T> coefficients, bool shared) {
-    extern __shared__ unsigned char raw[];
-    const unsigned d = D ? D : dimension;
-    const uint64_t first = base / a, segments = (base + rows - 1) / a - first + 1;
-    T* extra = shared ? reinterpret_cast<T*>(raw) : work + uint64_t(blockIdx.x) / slots * stride + blockIdx.x % slots * 2 * maxq;
-    for (uint64_t task = blockIdx.x; task < batch * segments; task += gridDim.x) {
-        const uint64_t sample = task / segments, i = first + task % segments;
-        const uint64_t begin = max(base, i * a), end = min(base + rows, (i + 1) * a);
-        const T* v = increments + sample * stride + i * d;
-        const T* suffix = suffixes + sample * stride + (i + 1) * qlen;
-        for (unsigned word = threadIdx.x; word < q; word += blockDim.x)
-            extra[word] = coefficient_right<T, D>(suffix, v, word, d, unsigned(end - i * a), b, coefficients);
-        __syncthreads();
-        for (uint64_t t = begin; t < end; ++t) {
-            const unsigned j = t - i * a;
-            const uint64_t row = t - base;
-            const T* previous = t + 1 == end ? extra : right + sample * stride + (row + 1) * pitch;
-            for (uint64_t word = threadIdx.x; word < pitch; word += blockDim.x)
-                right[sample * stride + row * pitch + word] = suffix[offset[b + 1] + word] * coefficients.factorial[j + 1]
-                    + v[word / q] * previous[word % q];
-            __syncthreads();
-        }
-    }
-}
-
 template<typename T>
-__global__ void factors_kernel(const T* prefixes, const T* suffixes, const T* increments, T* left, T* right,
-    T* work, uint64_t slots, uint64_t maxq, uint64_t batch, uint64_t d, uint64_t plen, uint64_t qlen,
-    uint64_t a, uint64_t b, uint64_t p, uint64_t q, uint64_t base, uint64_t rows, uint64_t stride,
-    const uint64_t* power, const uint64_t* offset, bool shared, uint64_t pitch, FactorCoefficients<T> coefficients) {
-    extern __shared__ unsigned char raw[];
-    T* first = shared ? reinterpret_cast<T*>(raw) : work + uint64_t(blockIdx.x) / slots * stride + (blockIdx.x % slots) * 2 * maxq;
-    T* second = first + max(q, power[a - 1]);
-    for (uint64_t task = blockIdx.x; task < batch * rows; task += gridDim.x) {
+__global__ void coefficient_factors_kernel(const T* prefixes, const T* suffixes, const T* increments,
+    T* left, T* right, uint64_t batch, uint64_t d, uint64_t plen, uint64_t qlen,
+    uint64_t a, uint64_t b, uint64_t p, uint64_t q, uint64_t base, uint64_t rows,
+    uint64_t stride, const uint64_t* offset, FactorCoefficients<T> coefficients) {
+    const unsigned lane = threadIdx.x % 32;
+    for (uint64_t task = uint64_t(blockIdx.x) * 8 + threadIdx.x / 32; task < batch * rows; task += uint64_t(gridDim.x) * 8) {
         const uint64_t sample = task / rows, row = task % rows, i = (base + row) / a, j = (base + row) % a;
         const T* v = increments + sample * stride + i * d;
-        const T* suffix = suffixes + sample * stride + (i + 1) * qlen;
-        if (!threadIdx.x) first[0] = 1;
-        __syncthreads();
-        T* current = first; T* next = second;
-        for (uint64_t level = 1; level <= j; ++level) {
-            for (uint64_t word = threadIdx.x; word < power[level]; word += blockDim.x)
-                next[word] = current[word / d] * v[word % d];
-            __syncthreads(); T* temp = current; current = next; next = temp;
-        }
-        const uint64_t tail = power[j + 1];
         const T* prefix = prefixes + sample * stride + i * plen + offset[a - 1 - j];
-        for (uint64_t word = threadIdx.x; word < p; word += blockDim.x)
-            left[sample * stride + row * p + word] = prefix[word / tail] * current[(word % tail) / d] * v[word % d];
-        __syncthreads();
-        if (!threadIdx.x) first[0] = 1;
-        __syncthreads(); current = first; next = second;
-        for (uint64_t level = 1; level <= b; ++level) {
-            const uint64_t previous = power[level - 1];
-            for (uint64_t word = threadIdx.x; word < power[level]; word += blockDim.x)
-                next[word] = suffix[offset[level] + word] + v[word / previous] * current[word % previous] * coefficients.inverse[j + b - level + 2];
-            __syncthreads(); T* temp = current; current = next; next = temp;
+        const T* suffix = suffixes + sample * stride + (i + 1) * qlen;
+        for (uint64_t word = lane; word < p + q; word += 32) {
+            if (word < p) {
+                uint64_t index = word;
+                T value = 1;
+                for (uint64_t level = 0; level <= j; ++level) { value *= v[index % d]; index /= d; }
+                left[sample * stride + row * p + word] = prefix[index] * value;
+            } else right[sample * stride + row * q + word - p] = coefficient_right(suffix, v, word - p, d, j, b, coefficients);
         }
-        const T scale = coefficients.factorial[j + 1];
-        for (uint64_t word = threadIdx.x; word < q; word += blockDim.x) right[sample * stride + row * pitch + word] = current[word] * scale;
-        __syncthreads();
     }
 }
 
@@ -631,45 +318,7 @@ template<typename T> struct CudaMatrices {
     }
 };
 
-template<bool Prepend, typename T>
-void reverse_factor_scan(const Layout& l, unsigned h, bool seed, const T* states, const T* inc,
-    const T* sources, const T* gradient, T* dinc, T* summary, T* pscan, T* qscan, T* swap,
-    T* boundary, T* work, uint64_t count, uint64_t n, uint64_t qlen, uint64_t chunks,
-    uint64_t chunk_length, uint64_t stride, uint64_t sig_stride, bool scalar,
-    const uint64_t* power, const uint64_t* offset, unsigned scan_threads, cudaStream_t stream) {
-    const uint64_t d = l.d;
-    if (!h) return;
-    const uint64_t words = l.offset[h + 1];
-    const bool local = words <= 32768 / (3 * sizeof(T));
-    const uint64_t shared = local ? 3 * words * sizeof(T) : 0;
-    T* current = swap; T* next = boundary;
-    if (chunks > 1) {
-        cuda_detail::scan_adjoint_seeds_kernel<Prepend><<<make_cuda_1d_grid(mul(count, chunks), 1), scan_threads, shared, stream>>>(
-            inc, sources, gradient, current, work, count, d, n, h, qlen, chunks, chunk_length,
-            stride, sig_stride, scalar, power, offset, local, words, seed);
-        CUDA_CHECK(cudaGetLastError());
-        T* sig_current = summary; T* sig_next = pscan; T* sig_alternate = qscan;
-        const unsigned grid = make_cuda_1d_grid(mul(count, mul(chunks, words)), 256);
-        for (uint64_t shift = 1; shift < chunks; shift *= 2) {
-            cuda_detail::summary_adjoint_kernel<Prepend><<<grid, 256, 0, stream>>>(
-                sig_current, current, next, count, chunks, qlen, words, stride, shift, h, power, offset);
-            CUDA_CHECK(cudaGetLastError());
-            summary_scan_kernel<<<grid, 256, 0, stream>>>(
-                sig_current, sig_next, count, chunks, qlen, words, stride, shift, h, !Prepend, power, offset);
-            CUDA_CHECK(cudaGetLastError());
-            std::swap(current, next);
-            sig_current = sig_next; sig_next = sig_alternate; sig_alternate = sig_current;
-        }
-    }
-    cuda_detail::scans_backprop_kernel<Prepend><<<make_cuda_1d_grid(mul(count, chunks), 1), scan_threads, shared, stream>>>(
-        states, inc, sources, current, gradient, dinc, work, count, d, n,
-        h, qlen, chunks, chunk_length, stride, sig_stride, scalar, power, offset, local, words, seed);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-#include "cu_prefix_suffix_endpoint.cuh"
 #include "cu_prefix_suffix_split_k.cuh"
-#include "cu_prefix_suffix_symmetric.cuh"
 #include "cu_prefix_suffix_legendre.cuh"
 #include "cu_prefix_suffix_midpoint.cuh"
 #include "cu_prefix_suffix_correction.cuh"
@@ -705,13 +354,13 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
         return;
     }
     if (degree >= 4
-        && prefix_suffix_selection::automatic(degree >= 7 && points > 1024, ps_split != 0)
-        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)
+        && allow_automatic(degree >= 7 && points > 1024)
+        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)
         && gpu_legendre::compute<true>(path, deriv, out, l, device, batch, points - 1, scalar, stream, dimension, ta, ll, end_time, unsigned(ps_split))) return;
     if (degree <= 3 && !ta && !ll
         && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
-        && prefix_suffix_selection::automatic(false, ps_split != 0)
-        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)) {
+        && allow_automatic()
+        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)) {
         if (degree == 2 && d <= 64) {
             signature_degree_two_backprop_cuda(path, deriv, out, batch, d, length, sig_stride, scalar, stream);
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -722,71 +371,34 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
             return;
         }
     }
-    if (!ps_split) {
-        const auto choice = prefix_suffix_selection::select_cuda(true, batch, points - 1, l, 1, ta || ll);
-        if (choice.a) l.set_split(choice.a);
-    }
     const uint64_t n = points - 1, qlen = l.offset[l.scan_degree + 1], scan_power = l.power[l.scan_degree];
-    const uint64_t chunk_length = option("PYSIGLIB_PS_SCAN_CHUNK", l.scan_degree == 1 ? n : 16), chunks = (n - 1) / chunk_length + 1;
     const uint64_t maxp = l.power[l.left_degree(degree)], maxq = l.power[l.right_degree(degree)];
     const uint64_t factor_bytes = option("PYSIGLIB_PS_FACTOR_BYTES", (batch >= 8 ? 32ULL : 128ULL) << 20);
     const uint64_t rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(degree)),
         factor_bytes / mul(mul(2, add(maxp, maxq)), sizeof(T))));
     const uint64_t temporary = l.offset[std::max(l.scan_degree, l.left_degree(degree)) + 1];
     const uint64_t slots = std::max<uint64_t>(1, std::min({n, uint64_t(256), factor_bytes / mul(mul(4, temporary), sizeof(T))}));
-    const uint64_t inc_count = mul(n, d), scan_count = mul(add(n, 1), qlen), summary_count = mul(chunks, qlen);
+    const uint64_t inc_count = mul(n, d), scan_count = mul(add(n, 1), qlen);
     const uint64_t scan_size = add(qlen, mul(2, scan_power));
     const bool local_scan = scan_size <= 32768 / sizeof(T);
-    const bool local_backprop = qlen <= 32768 / (3 * sizeof(T));
-    constexpr uint64_t warp_bytes = std::is_same_v<T, float> ? 16384 : 32768;
-    const bool word_scan = l.scan_degree <= 8 && scan_power <= UINT_MAX && l.scan_degree > 1;
-    const bool compress = std::is_same_v<T, double> && !option("PYSIGLIB_PS_WORKSPACE_BYTES", 0, true);
-    const gpu_symmetric::Maps maps(l, n, compress ? rows : 0, sizeof(T));
-    uint64_t work_count = std::max({local_scan || word_scan ? 0 : mul(chunks, scan_size),
-        local_backprop ? 0 : mul(3, summary_count), maps.plan.scratch});
-    for (uint64_t k = l.scan_degree + 1; k <= degree; ++k) {
-        const uint64_t a = l.left_degree(k), b = k - a;
-        if (!b || add(l.offset[a + 1], l.offset[b]) > warp_bytes / (2 * sizeof(T)) || add(l.power[a], l.power[b]) > INT_MAX) {
-            work_count = std::max(work_count, mul(4, mul(slots, temporary)));
-            break;
-        }
-    }
-    uint64_t stride = add(mul(2, inc_count), mul(4, scan_count));
-    stride = add(stride, add(mul(5, summary_count), add(work_count, qlen)));
+    const uint64_t work_count = std::max({local_scan ? 0 : scan_size,
+        qlen <= 32768 / (3 * sizeof(T)) ? 0 : mul(3, qlen), mul(4, mul(slots, temporary))});
+    uint64_t stride = add(add(mul(2, inc_count), mul(4, scan_count)), work_count);
     stride = add(stride, mul(rows, add(add(maxp, maxq), std::min(maxp, maxq))));
     stride = mul(add(stride, 63) / 64, 64);
-    const uint64_t metadata_bytes = add(mul(add(l.power.size(), l.offset.size()), sizeof(uint64_t)), mul(maps.indices.size(), sizeof(unsigned)));
+    const uint64_t metadata_bytes = mul(add(l.power.size(), l.offset.size()), sizeof(uint64_t));
     const FactorCoefficients<T> coefficients;
     const unsigned scan_threads = scan_power <= 64 ? 32 : 128;
     const uint64_t scan_shared = local_scan ? scan_size * sizeof(T) : 0;
     with_factor_workspace<T>(l, device, batch, 32, stride, mul(add(metadata_bytes, 255) / 256, 256),
         4ULL << 20, false, "prefix-suffix backprop", stream,
         [&](cublasHandle_t handle, uint64_t capacity, T* memory, uint64_t* power, uint64_t* offset) {
-        auto* indices = reinterpret_cast<unsigned*>(offset + l.offset.size());
-        int unsafe = 0;
-        if (maps.plan.scratch) {
-            // A permutation group can overflow before multiplication by a small factor.
-            int* flag = reinterpret_cast<int*>(memory);
-            CUDA_CHECK(cudaMemsetAsync(flag, 0, sizeof(int), stream));
-            const uint64_t size = mul(batch, sig_stride);
-            gpu_symmetric::check_seeds<<<make_cuda_1d_grid(size, 256), 256, 0, stream>>>(
-                deriv, size, (std::numeric_limits<T>::max)() / T(2 * maxp), flag);
-            CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaMemcpyAsync(&unsafe, flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-        }
-        if (!maps.indices.empty()) CUDA_CHECK(cudaMemcpyAsync(indices, maps.indices.data(),
-            maps.indices.size() * sizeof(unsigned), cudaMemcpyHostToDevice, stream));
         for (uint64_t base_batch = 0; base_batch < batch; base_batch += capacity) {
             const uint64_t count = std::min(capacity, batch - base_batch);
             T* inc = memory; T* prefixes = inc + inc_count; T* suffixes = prefixes + scan_count;
             T* dprefix = suffixes + scan_count; T* dsuffix = dprefix + scan_count;
-            T* dinc = dsuffix + scan_count; T* summary = dinc + inc_count;
-            T* pscan = summary + summary_count; T* qscan = pscan + summary_count;
-            T* swap = qscan + summary_count; T* boundary = swap + summary_count;
-            T* work = boundary + summary_count;
-            T* low_output = work + work_count; T* left = low_output + qlen;
-            T* right = left + rows * maxp; T* extra = right + rows * maxq;
+            T* dinc = dsuffix + scan_count; T* work = dinc + inc_count;
+            T* left = work + work_count; T* right = left + rows * maxp; T* extra = right + rows * maxq;
             T* dleft = maxp >= maxq ? left : extra;
             T* dright = maxp >= maxq ? extra : right;
             const T* input = path + base_batch * path_stride;
@@ -796,44 +408,22 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
             zero_adjoints_kernel<<<make_cuda_1d_grid(mul(count, zero_count), 256), 256, 0, stream>>>(
                 dprefix, count, zero_count, stride);
             CUDA_CHECK(cudaGetLastError());
-            prepare_scans(input, inc, prefixes, suffixes, low_output, summary, pscan, qscan, swap, work,
-                count, dimension, length, l, n, qlen, qlen, chunks, chunk_length, stride, stride, true, ta, ll,
-                end_time, power, offset, true, local_scan, scan_threads, scan_shared, stream);
+            prepare_scans(input, inc, prefixes, suffixes, static_cast<T*>(nullptr), work,
+                count, dimension, length, l, n, qlen, qlen, stride, stride, true, ta, ll,
+                end_time, power, offset, local_scan, scan_threads, scan_shared, stream);
             for (uint64_t k = l.scan_degree + 1; k <= degree; ++k) {
                 const uint64_t a = l.left_degree(k), b = l.right_degree(k), p = l.power[a], q = l.power[b], total = mul(n, a);
                 for (uint64_t base = 0; base < total; base += rows) {
                     const uint64_t nr = std::min(rows, total - base);
-                    if (add(p, q) <= INT_MAX) {
-                        auto fill = [&]<int D>() { coefficient_factors_kernel<T, D><<<make_cuda_1d_grid(mul(count, nr), 8), 256, 0, stream>>>(
-                            prefixes, suffixes, inc, left, right, count, unsigned(d), qlen, qlen,
-                            unsigned(a), unsigned(b), unsigned(p), unsigned(q), base, nr, stride, q, offset, coefficients); };
-                        dispatch_factor_adjoint_dimension(d, fill);
-                    } else {
-                        const uint64_t width = std::max(q, l.power[a - 1]);
-                        const bool shared = mul(2, mul(width, sizeof(T))) <= 32768;
-                        const uint64_t factor_slots = std::min(slots, nr);
-                        factors_kernel<<<make_cuda_1d_grid(mul(count, factor_slots), 1), 128, shared ? 2 * width * sizeof(T) : 0, stream>>>(
-                            prefixes, suffixes, inc, left, right, work, factor_slots, temporary, count, d, qlen, qlen,
-                            a, b, p, q, base, nr, stride, power, offset, shared, q, coefficients);
-                    }
+                    coefficient_factors_kernel<<<make_cuda_1d_grid(mul(count, nr), 8), 256, 0, stream>>>(
+                        prefixes, suffixes, inc, left, right, count, d, qlen, qlen, a, b, p, q, base, nr, stride, offset, coefficients);
                     CUDA_CHECK(cudaGetLastError());
                     T* g = const_cast<T*>(gradient + l.offset[k] - !scalar);
-                    // Reuse the larger factor after its final read.
                     auto left_derivative = [&] {
-                        if (maps.plan.scratch && !unsafe && SymmetricPlan::use(n, a, p, q)) {
-                            gpu_symmetric::gemm<gpu_symmetric::Product::left_adjoint>(maps, indices, matrices, stream, work,
-                                dleft, right, g, a, p, q, q, base, nr, stride, sig_stride);
-                            return;
-                        }
                         matrices.gemm(Matrix<T>{right, nr, q, q, 1, stride}, Matrix<T>{g, q, p, 1, q, sig_stride},
                             Matrix<T>{dleft, nr, p, p, 1, stride}, true);
                     };
                     auto right_derivative = [&] {
-                        if (maps.plan.scratch && !unsafe && SymmetricPlan::use(n, a, p, q)) {
-                            gpu_symmetric::gemm<gpu_symmetric::Product::right_adjoint>(maps, indices, matrices, stream, work,
-                                left, dright, g, a, p, q, q, base, nr, stride, sig_stride);
-                            return;
-                        }
                         matrices.gemm(Matrix<T>{left, nr, p, p, 1, stride}, Matrix<T>{g, p, q, q, 1, sig_stride},
                             Matrix<T>{dright, nr, q, q, 1, stride}, true);
                     };
@@ -841,30 +431,23 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
                     else { left_derivative(); right_derivative(); }
                     const uint64_t segments = (base + nr - 1) / a - base / a + 1;
                     const uint64_t active_slots = std::min(slots, segments);
-                    const uint64_t warp_work = mul(2, add(l.offset[a + 1], l.offset[b]));
-                    const unsigned warps = warp_work <= 8192 / sizeof(T) ? 4 : warp_work <= 16384 / sizeof(T) ? 2 : 1;
-                    auto reverse_factors = [&]<unsigned D>() {
-                        if (b && warp_work <= warp_bytes / sizeof(T)) {
-                            warp_factor_adjoints<T, D><<<make_cuda_1d_grid(mul(count, segments), warps), 32 * warps,
-                                warps * warp_work * sizeof(T), stream>>>(prefixes, suffixes, inc, dleft, dright,
-                                dprefix, dsuffix, dinc, count, unsigned(d), qlen, unsigned(a), unsigned(b),
-                                base, nr, stride, power, offset, unsigned(warp_work), coefficients);
-                            return;
-                        }
-                        cuda_detail::factors_backprop_kernel<T, D><<<make_cuda_1d_grid(mul(count, active_slots), 1), 128, 0, stream>>>(
+                    cuda_detail::factors_backprop_kernel<T><<<make_cuda_1d_grid(mul(count, active_slots), 1), 128, 0, stream>>>(
                         prefixes, suffixes, inc, dleft, dright, dprefix, dsuffix, dinc, work,
-                        count, d, qlen, a, b, base, nr, active_slots, temporary, stride, power, offset); };
-                    dispatch_factor_adjoint_dimension(d, reverse_factors);
+                        count, d, qlen, a, b, base, nr, active_slots, temporary, stride, power, offset);
                     CUDA_CHECK(cudaGetLastError());
                 }
             }
             auto reverse_scan = [&]<bool Prepend>() {
                 const bool seed = Prepend != (l.prefix_degree == l.scan_degree);
                 const unsigned h = unsigned(seed ? l.scan_degree : Prepend ? l.right_degree(degree) : l.prefix_degree);
-                reverse_factor_scan<Prepend>(l, h, seed, Prepend ? suffixes : prefixes, inc,
-                    Prepend ? dsuffix : dprefix, gradient, dinc, summary, pscan, qscan, swap, boundary,
-                    work, count, n, qlen, chunks, chunk_length, stride, sig_stride, scalar, power, offset,
-                    scan_threads, stream);
+                if (!h) return;
+                const uint64_t words = l.offset[h + 1];
+                const bool local = words <= 32768 / (3 * sizeof(T));
+                cuda_detail::scans_backprop_kernel<Prepend><<<make_cuda_1d_grid(count, 1), scan_threads,
+                    local ? 3 * words * sizeof(T) : 0, stream>>>(Prepend ? suffixes : prefixes, inc,
+                    Prepend ? dsuffix : dprefix, gradient, dinc, work, count, d, n, h, qlen, stride, sig_stride,
+                    scalar, power, offset, local, words, seed);
+                CUDA_CHECK(cudaGetLastError());
             };
             reverse_scan.template operator()<false>();
             reverse_scan.template operator()<true>();
@@ -891,29 +474,19 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
         return;
     }
     if (degree >= 4
-        && prefix_suffix_selection::automatic(degree >= 7 && points > 1024, ps_split != 0)
-        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)
-        && option("PYSIGLIB_PS_COEFFICIENT_FACTORS", UINT64_MAX, true) == UINT64_MAX
+        && allow_automatic(degree >= 7 && points > 1024)
+        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)
         && gpu_legendre::compute<false>(path, static_cast<const T*>(nullptr), out, l, device, batch,
             points - 1, scalar, stream, dimension, ta, ll, end_time, unsigned(ps_split))) return;
-    const auto choice = !ps_split || ps_split == degree
-        ? prefix_suffix_selection::select_cuda(false, batch, points - 1, l, device_parallelism(device), ta || ll,
-            std::is_same_v<T, double>, ps_split != 0)
-        : prefix_suffix_selection::Choice{};
-    if (degree == 3 && points > 128 && d >= 8 && d <= (std::is_same_v<T, double> ? 16 : 24)
-        && d % 4 == 0 && !ta && !ll && (!ps_split || ps_split == 2)
-        && prefix_suffix_selection::automatic(false, ps_split != 0) && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)
-        && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)) {
-        gpu_midpoint::cubic_forward(path, out, l, device, batch, points - 1, scalar, stream);
-        return;
-    }
-    const bool use_fused = d == 8 && ((degree == 2 && points > 512)
-        || (degree == 3 && std::is_same_v<T, double> && points <= 257));
-    if (!choice.block && (!use_fused || l.ps_split) && degree <= 3 && (d <= 4 || points > 33)
-        && !ta && !ll && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
-        && prefix_suffix_selection::automatic(false, ps_split != 0)
-        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0) && !option("PYSIGLIB_PS_SCAN_CHUNK", 0)) {
-        if (d <= 4 || (d <= 8 && points <= 257)) {
+    if (degree <= 3 && !ta && !ll
+        && (!ps_split || ps_split == 2 || (degree == 2 && ps_split == 1))
+        && allow_automatic()
+        && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)) {
+        if (degree == 3 && points > 128 && d >= 6 && d <= (std::is_same_v<T, double> ? 16 : 24)) {
+            gpu_midpoint::cubic_forward(path, out, l, device, batch, points - 1, scalar, stream);
+            return;
+        }
+        if (d <= 4 || (degree == 2 && d <= 8 && (std::is_same_v<T, double> || points <= 257)) || (d <= 8 && points <= 257)) {
             gpu_midpoint::direct<<<make_cuda_1d_grid(mul(batch, output_stride), 4), 128, 0, stream>>>(
                 path, out, batch, points - 1, unsigned(d), output_stride, scalar);
             CUDA_CHECK(cudaGetLastError());
@@ -926,172 +499,44 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
             return;
         }
     }
-    const uint64_t endpoint_block = ps_split ? choice.block : option("PYSIGLIB_PS_ENDPOINT_BLOCK", choice.block, true);
-    if (endpoint_block) {
-        try {
-            gpu_endpoint::compute(path, out, prefix_suffix_endpoint::Shape(batch, d, points, degree, endpoint_block),
-                stream, dimension, length, ta, ll, end_time, scalar);
-            return;
-        } catch (const std::bad_alloc&) {
-            if (!choice.block) throw;
-        }
-    }
     const uint64_t n = points - 1, plen = l.offset[l.prefix_degree + 1], qlen = l.offset[l.scan_degree + 1];
     const uint64_t scan_power = l.power[l.scan_degree];
-    const uint64_t chunk_length = option("PYSIGLIB_PS_SCAN_CHUNK", 64), chunks = (n - 1) / chunk_length + 1;
     const uint64_t maxp = l.power[l.left_degree(degree)], maxq = l.power[l.right_degree(degree)];
-    uint64_t rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(degree)), option("PYSIGLIB_PS_FACTOR_BYTES", 128ULL << 20) / mul(add(maxp, maxq), sizeof(T))));
-    const bool low = degree <= 6;
-    const bool specialized = !l.ps_split && low && (d == 2 || d == 3 || d == 4 || d == 8);
-    const bool fused = specialized && l.power[degree] <= 1024;
-    const bool pair_levels = !l.ps_split;
-    const bool coefficient_factors = option("PYSIGLIB_PS_COEFFICIENT_FACTORS", 1, true) != 0;
+    const uint64_t rows = std::max<uint64_t>(1, std::min(mul(n, l.left_degree(degree)), option("PYSIGLIB_PS_FACTOR_BYTES", 128ULL << 20) / mul(add(maxp, maxq), sizeof(T))));
     const FactorCoefficients<T> coefficients;
-    const uint64_t contract_chunks = (n - 1) / 256 + 1;
-    const uint64_t partial_count = fused ? mul(contract_chunks, output_stride) : 0;
-    if (fused) rows = 0;
     const uint64_t inc_count = mul(n, d), p_count = mul(add(n, 1), plen), q_count = mul(add(n, 1), qlen);
-    const uint64_t factor_width = std::max(maxq, l.power[l.left_degree(degree) - 1]);
-    const uint64_t factor_work = mul(2, mul(factor_width, std::min<uint64_t>(rows, 256)));
-    const bool local_scan = mul(add(qlen, mul(2, scan_power)), sizeof(T)) <= 32768;
-    const uint64_t scan_shared = local_scan ? mul(add(qlen, mul(2, scan_power)), sizeof(T)) : 0;
+    const uint64_t scan_size = add(qlen, mul(2, scan_power));
+    const bool local_scan = mul(scan_size, sizeof(T)) <= 32768;
+    const uint64_t scan_shared = local_scan ? mul(scan_size, sizeof(T)) : 0;
     const unsigned scan_threads = scan_power <= 64 ? 32 : 128;
-    const uint64_t summary_count = l.scan_degree == 1 ? 0 : mul(chunks, qlen);
-    const bool custom_work = option("PYSIGLIB_PS_WORKSPACE_BYTES", 0, true) != 0;
-    const bool compress = !custom_work && (std::is_same_v<T, double> || n >= 512 || (d == 2 && n >= 128));
-    const gpu_symmetric::Maps maps(l, n, compress ? rows : 0, sizeof(T));
-    const bool word_scan = l.scan_degree <= 8 && scan_power <= UINT_MAX && l.scan_degree > 1;
-    uint64_t scan_work = std::max({local_scan || word_scan ? 0 : mul(chunks, add(qlen, mul(2, scan_power))),
-        mul(2 * factor_width, sizeof(T)) > 32768 ? factor_work : 0, maps.plan.scratch});
-    if (!custom_work && !fused)
-        for (uint64_t k = l.scan_degree + 1; k <= degree; ++k) {
-            const uint64_t a = l.left_degree(k);
-            const uint64_t splits = gpu_split_k::chunks(std::min(rows, n * a), l.power[a], l.power[k - a]);
-            scan_work = std::max(scan_work, mul(splits, l.power[k]));
-        }
-    uint64_t stride = add(add(inc_count, add(p_count, q_count)), add(mul(4, summary_count), add(scan_work, add(mul(rows, add(maxp, maxq)), partial_count))));
-    const uint64_t metadata_bytes = add(mul(add(l.power.size(), l.offset.size()), sizeof(uint64_t)), mul(maps.indices.size(), sizeof(unsigned)));
+    const uint64_t scan_work = local_scan || l.scan_degree == 1 ? 0 : scan_size;
+    uint64_t stride = add(add(inc_count, add(p_count, q_count)), add(scan_work, mul(rows, add(maxp, maxq))));
+    const uint64_t metadata_bytes = mul(add(l.power.size(), l.offset.size()), sizeof(uint64_t));
     // Align each sample and the metadata for cuBLAS and uint64_t access.
     stride = add(stride, 63) / 64 * 64;
-    with_factor_workspace<T>(l, device, batch, low ? 256 : 32, stride, mul(add(metadata_bytes, 255) / 256, 256),
+    with_factor_workspace<T>(l, device, batch, degree <= 6 ? 256 : 32, stride, mul(add(metadata_bytes, 255) / 256, 256),
         0, false, "prefix-suffix", stream,
         [&](cublasHandle_t handle, uint64_t capacity, T* memory, uint64_t* power, uint64_t* offset) {
-        auto* indices = reinterpret_cast<unsigned*>(offset + l.offset.size());
-        if (!maps.indices.empty()) CUDA_CHECK(cudaMemcpyAsync(indices, maps.indices.data(),
-            maps.indices.size() * sizeof(unsigned), cudaMemcpyHostToDevice, stream));
         for (uint64_t base_batch = 0; base_batch < batch; base_batch += capacity) {
             const uint64_t count = std::min(capacity, batch - base_batch);
             T* inc = memory; T* prefixes = inc + inc_count; T* suffixes = prefixes + p_count;
-            T* summary = suffixes + q_count; T* pscan = summary + summary_count;
-            T* qscan = pscan + summary_count; T* swap = qscan + summary_count;
-            T* work = swap + summary_count; T* left = work + scan_work;
-            T* right = left + rows * maxp;
-            T* partial = right + rows * maxq;
+            T* work = suffixes + q_count; T* left = work + scan_work; T* right = left + rows * maxp;
             T* output = out + base_batch * output_stride;
-            prepare_scans(path + base_batch * path_stride, inc, prefixes, suffixes, output, summary, pscan,
-                qscan, swap, work, count, dimension, length, l, n, plen, qlen, chunks, chunk_length, stride,
-                output_stride, scalar, ta, ll, end_time, power, offset, false, local_scan, scan_threads, scan_shared, stream);
+            prepare_scans(path + base_batch * path_stride, inc, prefixes, suffixes, output, work,
+                count, dimension, length, l, n, plen, qlen, stride, output_stride, scalar, ta, ll,
+                end_time, power, offset, local_scan, scan_threads, scan_shared, stream);
             CudaMatrices<T> matrices{handle, count};
             for (uint64_t k = l.scan_degree + 1; k <= degree; ++k) {
                 const uint64_t a = l.left_degree(k), b = l.right_degree(k), p = l.power[a], q = l.power[b], total = mul(n, a);
-                const bool paired = pair_levels && !fused && k % 2 && k < degree && add(p, q) <= INT_MAX;
-                const uint64_t pitch = paired ? l.power[b + 1] : q;
-                auto dispatch = [&](bool contract, uint64_t base, uint64_t nr) {
-                    auto dimension = [&]<int D>() {
-                        auto level = [&]<int K>() {
-                            if (contract) {
-                                const uint64_t tiles = (l.power[k] + 127) / 128;
-                                small_contract_kernel<T, D, K><<<make_cuda_1d_grid(mul(count, mul(contract_chunks, tiles)), 1), 128, 0, stream>>>(
-                                    prefixes, suffixes, inc, partial + l.offset[k] - (scalar ? 0 : 1), count, n, plen, qlen, stride, output_stride, contract_chunks);
-                            } else {
-                                small_factors_kernel<T, D, K><<<make_cuda_1d_grid(mul(count, mul(nr, p + q)), 256), 256, 0, stream>>>(
-                                    prefixes, suffixes, inc, left, right, count, plen, qlen, base, nr, stride, pitch);
-                            }
-                        };
-                        switch (k) {
-                        case 2: level.template operator()<2>(); break;
-                        case 3: level.template operator()<3>(); break;
-                        case 4: level.template operator()<4>(); break;
-                        case 5: level.template operator()<5>(); break;
-                        case 6: level.template operator()<6>(); break;
-                        }
-                    };
-                    switch (d) {
-                    case 2: dimension.template operator()<2>(); break;
-                    case 3: dimension.template operator()<3>(); break;
-                    case 4: dimension.template operator()<4>(); break;
-                    case 8: dimension.template operator()<8>(); break;
-                    }
-                    CUDA_CHECK(cudaGetLastError());
-                };
-                if (fused) { dispatch(true, 0, total); continue; }
                 for (uint64_t base = 0; base < total; base += rows) {
                     const uint64_t nr = std::min(rows, total - base);
-                    auto factor_dimension = [&]<int D>(bool extend) {
-                        if (extend && pitch <= 128) {
-                            coefficient_factors_kernel<T, D, true><<<make_cuda_1d_grid(mul(count, nr), 8), 256, 0, stream>>>(
-                                prefixes, suffixes, inc, left, right, count, unsigned(d), plen, qlen, unsigned(a), unsigned(b + 1),
-                                unsigned(p), unsigned(pitch), base, nr, stride, pitch, offset, coefficients);
-                        } else if (extend) {
-                            const uint64_t segments = (base + nr - 1) / a - base / a + 1;
-                            const uint64_t slots = std::min<uint64_t>(segments, 256);
-                            const bool shared = mul(q, sizeof(T)) <= 32768;
-                            extend_factors_kernel<T, D><<<make_cuda_1d_grid(mul(count, slots), 1), 128,
-                                shared ? q * sizeof(T) : 0, stream>>>(right, suffixes, inc, work, slots, maxq,
-                                count, unsigned(d), qlen, unsigned(a), unsigned(b), unsigned(q), base, nr, stride,
-                                pitch, offset, coefficients, shared);
-                        } else coefficient_factors_kernel<T, D><<<make_cuda_1d_grid(mul(count, nr), 8), 256, 0, stream>>>(
-                            prefixes, suffixes, inc, left, right, count, unsigned(d), plen, qlen, unsigned(a), unsigned(b),
-                            unsigned(p), unsigned(q), base, nr, stride, pitch, offset, coefficients);
-                    };
-                    auto factor_dispatch = [&](bool extend) {
-                        switch (d) {
-                        case 2: factor_dimension.template operator()<2>(extend); break;
-                        case 3: factor_dimension.template operator()<3>(extend); break;
-                        case 4: factor_dimension.template operator()<4>(extend); break;
-                        case 5: factor_dimension.template operator()<5>(extend); break;
-                        case 7: factor_dimension.template operator()<7>(extend); break;
-                        case 8: factor_dimension.template operator()<8>(extend); break;
-                        case 16: factor_dimension.template operator()<16>(extend); break;
-                        case 32: factor_dimension.template operator()<32>(extend); break;
-                        default: factor_dimension.template operator()<0>(extend); break;
-                        }
-                    };
-                    if (specialized) dispatch(false, base, nr);
-                    else if (coefficient_factors && add(p, q) <= INT_MAX) factor_dispatch(false);
-                    else {
-                    const uint64_t width = std::max(q, l.power[a - 1]);
-                    const bool shared = mul(2 * width, sizeof(T)) <= 32768;
-                    const uint64_t slots = std::min<uint64_t>(nr, 256);
-                    factors_kernel<<<make_cuda_1d_grid(mul(count, slots), 1), 128, shared ? 2 * width * sizeof(T) : 0, stream>>>(prefixes, suffixes, inc, left, right, work, slots, factor_width, count, d, plen, qlen, a, b, p, q, base, nr, stride, power, offset, shared, pitch, coefficients);
-                    }
+                    coefficient_factors_kernel<<<make_cuda_1d_grid(mul(count, nr), 8), 256, 0, stream>>>(
+                        prefixes, suffixes, inc, left, right, count, d, plen, qlen, a, b, p, q, base, nr, stride, offset, coefficients);
                     CUDA_CHECK(cudaGetLastError());
-                    auto contract = [&](uint64_t level, uint64_t cols) {
-                        T* result = output + l.offset[level] - !scalar;
-                        const uint64_t splits = custom_work ? 0 : gpu_split_k::chunks(nr, p, cols);
-                        if (splits) {
-                            gpu_split_k::gemm(left, right, work, result, count, nr, p, cols, pitch, splits,
-                                stride, output_stride, base == 0, stream);
-                        } else if (maps.plan.scratch && SymmetricPlan::use(n, a, p, cols))
-                            gpu_symmetric::gemm<gpu_symmetric::Product::forward>(maps, indices, matrices, stream, work,
-                                left, right, result, a, p, cols, pitch, base, nr, stride, output_stride);
-                        else matrices.gemm({left, p, nr, 1, p, stride}, {right, nr, cols, pitch, 1, stride},
-                            {result, p, cols, cols, 1, output_stride}, base == 0);
-                    };
-                    contract(k, q);
-                    if (paired) {
-                        factor_dispatch(true);
-                        CUDA_CHECK(cudaGetLastError());
-                        contract(k + 1, pitch);
-                    }
+                    T* result = output + l.offset[k] - !scalar;
+                    matrices.gemm({left, p, nr, 1, p, stride}, {right, nr, q, q, 1, stride},
+                        {result, p, q, q, 1, output_stride}, base == 0);
                 }
-                if (paired) ++k;
-            }
-            if (fused) {
-                const uint64_t first = l.offset[l.scan_degree + 1] - (scalar ? 0 : 1);
-                sum_partials_kernel<<<make_cuda_1d_grid(mul(count, output_stride - first), 256), 256, 0, stream>>>(
-                    partial, output, count, contract_chunks, stride, output_stride, first);
-                CUDA_CHECK(cudaGetLastError());
             }
         }
     });

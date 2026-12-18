@@ -32,15 +32,12 @@ METHOD = "ps"
 
 @pytest.mark.parametrize("device,dtype", list(product(DEVICES, (torch.float32, torch.float64))))
 @pytest.mark.parametrize("time_aug,lead_lag,scalar", list(product((False, True), repeat=3)))
-def test_split_and_endpoint_variants(monkeypatch, device, dtype, time_aug, lead_lag, scalar):
+def test_split_variants(device, dtype, time_aug, lead_lag, scalar):
     path = torch.tensor(np.random.default_rng(712).normal(scale=0.04, size=(2, 14, 2)),
                         device=device, dtype=dtype)[:, ::2]
     options = dict(time_aug=time_aug, lead_lag=lead_lag, end_time=.7, scalar_term=scalar, n_jobs=2)
     variants = [("horner", None), ("ps", None)] + [("ps", a) for a in range(1, 5)]
     check_sig_methods(path, 4, variants, **options)
-    for block in (1, 3, 16):
-        monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", str(block))
-        check_sig_methods(path, 4, [("ps", None)], backward=False, **options)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -60,7 +57,7 @@ def test_explicit_split_matches_automatic(device, dimension, degree, split):
 
 
 @pytest.mark.parametrize("batch,dimension,length,degree,split,n_jobs", [
-    (2, 3, 129, 4, 3, 1), (2, 2, 2049, 7, 4, 1), (1, 5, 2049, 7, 3, 4),
+    (2, 3, 129, 4, 2, 1), (2, 2, 2049, 7, 4, 1), (1, 5, 2049, 7, 3, 4),
 ])
 def test_cpu_specialized_and_blocked_split_matches_automatic(batch, dimension, length, degree, split, n_jobs):
     rng = np.random.default_rng(718)
@@ -118,8 +115,7 @@ def test_automatic_prefix_suffix_dispatch(device, dtype, dimension):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_endpoint_workspace_limit(monkeypatch, device):
-    monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", "3")
+def test_workspace_limit(monkeypatch, device):
     monkeypatch.setenv("PYSIGLIB_PS_WORKSPACE_BYTES", "1")
     path = torch.ones(2, 8, 3, device=device)
     with pytest.raises(Exception, match="allocate|workspace"):
@@ -127,14 +123,13 @@ def test_endpoint_workspace_limit(monkeypatch, device):
 
 
 @pytest.mark.parametrize("target_name", ("SSE2", "AVX2"))
-def test_endpoint_simd_targets(monkeypatch, target_name):
+def test_simd_targets(target_name):
     targets = highway_targets()
     if target_name not in targets:
         pytest.skip(f"{target_name} is unavailable")
     with force_highway_target(targets[target_name]):
         path = np.random.default_rng(715).normal(scale=0.03, size=(7, 18, 3))
         expected = pysiglib.sig(path, 5)
-        monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", "4")
         actual = pysiglib.sig(path, 5, method="ps", n_jobs=3)
         np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
@@ -192,13 +187,11 @@ def test_matches_horner(device, dtype, dimension, degree, length):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("batch,d,m,block_bytes", [
-    (2, 2, 4, None), (2, 2, 6, 16384), (2, 3, 4, None), (32, 3, 4, None),
-    (2, 3, 5, 65536), (2, 4, 4, None), (2, 4, 6, 262144), (2, 8, 4, None), (2, 8, 6, 1),
+@pytest.mark.parametrize("batch,d,m", [
+    (2, 2, 4), (2, 2, 6), (2, 3, 4), (32, 3, 4),
+    (2, 3, 5), (2, 4, 4), (2, 4, 6), (2, 8, 4), (2, 8, 6),
 ])
-def test_cpu_preparation(monkeypatch, dtype, batch, d, m, block_bytes):
-    if block_bytes is not None:
-        monkeypatch.setenv("PYSIGLIB_PS_CPU_STREAM_BLOCK_BYTES", str(block_bytes))
+def test_cpu_preparation(dtype, batch, d, m):
     path = np.random.default_rng(45).normal(scale=.02, size=(batch, 130, d)).cumsum(axis=1).astype(dtype)
     expected = pysiglib.sig(path, m, scalar_term=True)
     actual = pysiglib.sig(path, m, method=METHOD, scalar_term=True, n_jobs=4)
@@ -237,7 +230,6 @@ def test_low_depth_rational_cancellation(device, dtype):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_exact_reference_and_forced_blocks(monkeypatch, device):
-    monkeypatch.setenv("PYSIGLIB_PS_SCAN_CHUNK", "3")
     monkeypatch.setenv("PYSIGLIB_PS_FACTOR_BYTES", "1400")
     increments = [[Fraction(x, 16) for x in row] for row in [[1, 2, -1], [0, 0, 0], [-2, 1, 1], [3, -1, 2], [-1, -2, 1], [2, 0, -1], [1, 1, 1]]]
     path = np.vstack((np.zeros(3), np.cumsum(np.array(increments, dtype=float), axis=0)))
@@ -284,11 +276,10 @@ def test_split_validation(method, split, error):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_per_call_split_autograd(monkeypatch, device):
+def test_per_call_split_autograd(device):
     x = torch.randn(2, 7, 3, device=device, dtype=torch.float64, requires_grad=True)
     expected = torch_api.sig(x, 4)
     grad = torch.autograd.grad(expected.sum(), x)[0]
-    monkeypatch.setenv("PYSIGLIB_PS_ENDPOINT_BLOCK", "invalid")
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda a: torch_api.sig(x, 4, method="ps", ps_split=a), (1, 2, 4)))
     for result in results:
@@ -363,10 +354,8 @@ def test_cuda_device_changes():
 
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="CUDA unavailable")
-@pytest.mark.parametrize("coefficients", (0, 1))
 @pytest.mark.parametrize("degree,points,split", [(5, 8, 5), (14, 3, None)])
-def test_cuda_global_factor_workspace(monkeypatch, coefficients, degree, points, split):
-    monkeypatch.setenv("PYSIGLIB_PS_COEFFICIENT_FACTORS", str(coefficients))
+def test_cuda_global_factor_workspace(degree, points, split):
     path = torch.tensor(np.random.default_rng(13).normal(size=(2, points, 3)) * 0.1, device="cuda")
     check_sig_methods(path, degree, [("ps", split)], backward=False)
 

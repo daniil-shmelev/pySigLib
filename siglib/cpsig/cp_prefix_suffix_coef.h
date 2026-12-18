@@ -22,7 +22,6 @@ hn::Vec<Simd<T>> striped_moment_row(const T* prev, T* next, const T* dx, unsigne
 template<bool FromRight = false, bool Dual = false, class T>
 void coefficient_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, const T* dx,
     unsigned previous, unsigned count, unsigned size, unsigned pitch, T& carry, bool tiled) {
-    const T* mode1 = previous > 1 ? prev + pitch : nullptr;
     const Simd<T> tag;
     constexpr unsigned lanes = unsigned(vec_batch_lanes<T>);
     if (tiled && size == pitch) {
@@ -30,26 +29,9 @@ void coefficient_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, co
         for (unsigned i = 0; i < size; i += lanes) hn::StoreU(hn::Add(hn::LoadU(tag, next + i), bias), tag, next + i);
         return;
     }
+    const T* mode1 = previous > 1 ? prev + pitch : nullptr;
     constexpr T correction = (FromRight ? T(1) : T(-1)) * (Dual ? T(1) : T(1) / 12);
-    unsigned t = 0;
-    auto prior = hn::Set(tag, carry);
-    if constexpr (lanes > 1) for (; size - t >= lanes; t += lanes) {
-        const unsigned i = FromRight ? size - t - lanes : t;
-        const auto v = hn::LoadU(tag, dx + i);
-        auto shift = [&](auto values, unsigned offset) {
-            if constexpr (FromRight) return hn::SlideDownLanes(tag, values, offset);
-            else return hn::SlideUpLanes(tag, values, offset);
-        };
-        const auto z = hn::Mul(v, hn::LoadU(tag, prev + i));
-        auto sum = z;
-        for (unsigned k = 1; k < lanes; k *= 2) sum = hn::Add(sum, shift(sum, k));
-        auto mid = hn::Add(prior, hn::NegMulAdd(z, hn::Set(tag, T(.5)), sum));
-        prior = hn::Add(prior, hn::BroadcastLane<FromRight ? 0 : lanes - 1>(sum));
-        if (mode1) mid = hn::MulAdd(hn::Mul(hn::Set(tag, correction), hn::LoadU(tag, mode1 + i)), v, mid);
-        hn::StoreU(mid, tag, next + i);
-    }
-    if constexpr (lanes > 1) carry = hn::GetLane(prior);
-    for (; t < size; ++t) {
+    for (unsigned t = 0; t < size; ++t) {
         const unsigned i = FromRight ? size - 1 - t : t;
         const T v = dx[i], z = v * prev[i];
         const T mid = carry + T(.5) * z;
@@ -61,17 +43,7 @@ void coefficient_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, co
         const T scale = T(1) / T((4 * r + 2) * (Dual ? 4 * r - 2 : 4 * r + 6));
         T* dest = next + r * pitch;
         const T* hi = r + 1 < previous ? prev + (r + 1) * pitch : nullptr;
-        unsigned i = 0;
-        if constexpr (lanes > 1) for (; size - i >= lanes; i += lanes) {
-            auto v = hn::LoadU(tag, lo + i);
-            if constexpr (Dual) {
-                v = hn::Mul(v, hn::Set(tag, scale));
-                if (hi) v = hn::Sub(v, hn::LoadU(tag, hi + i));
-            } else if (hi) v = hn::NegMulAdd(hn::Set(tag, scale), hn::LoadU(tag, hi + i), v);
-            if constexpr (FromRight) v = hn::Neg(v);
-            hn::StoreU(hn::Mul(v, hn::LoadU(tag, dx + i)), tag, dest + i);
-        }
-        for (; i < size; ++i) {
+        for (unsigned i = 0; i < size; ++i) {
             const T upper = hi ? hi[i] : T(0);
             const T value = Dual ? lo[i] * scale - upper : lo[i] - scale * upper;
             dest[i] = (FromRight ? -value : value) * dx[i];
@@ -79,217 +51,143 @@ void coefficient_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, co
     }
 }
 
-// Contract the prefix and suffix moments at the central letter of one word.
-template<unsigned Capacity, class T>
-bool paired_cpu_word(const uint64_t* word, unsigned m, uint64_t n, const T* dx, const T* left_mean,
-    const T* right_mean, T* output, T* memory, bool checkpoint, bool tiled, bool split_time) {
+// Unified tiled word evaluator: handles forward prefixes, forward paired contraction,
+// and reverse-mode differentiation in chronological segment order.
+template<class T, bool Backward, unsigned Capacity>
+bool tiled_cpu_word(const uint64_t* word, unsigned m, uint64_t n, const T* dx, T* grad,
+    const T* left_mean, const T* right_mean, const T* coefs, const T* seeds, T* output, bool prefixes,
+    T* memory, bool checkpoint, bool tiled) {
     constexpr unsigned tile = 128;
-    const unsigned centre = (m - 1) / 2, modes = (m + 1) / 2;
-    const uint64_t tiles = (n - 1) / tile + 1;
-    auto counts = [&](unsigned level) { return 1 + std::min(level, m - 1 - level); };
-    if (split_time) {
-        T ends[2][Capacity + 1] = {};
-        // Chen's identity pairs each prefix on the first half with its complementary suffix.
-        auto sweep = [&]<bool Right>() HWY_ATTR {
-            T* state = ends[Right], *rows = memory + unsigned(Right) * 2 * tile * modes;
-            state[0] = 1;
-            const uint64_t half = tiles / 2, steps = Right ? tiles - half : half;
-            for (uint64_t t = 0; t < steps; ++t) {
-                const uint64_t k = Right ? tiles - 1 - t : t, first = k * tile;
-                const unsigned size = unsigned(std::min<uint64_t>(tile, n - first));
-                std::fill_n(rows, size, T(1));
-                for (unsigned j = 1; j <= m; ++j) {
-                    const unsigned letter = Right ? m - j : j - 1;
-                    coefficient_moment_row<Right>(rows + ((j - 1) % 2) * tile * modes, rows + (j % 2) * tile * modes,
-                        dx + word[letter] * n + first, counts(j - 1), j == m ? 1 : counts(j), size, tile, state[j], tiled);
-                }
-            }
-        };
-        spawn_batch_threads(2, 2, [&](uint64_t begin, uint64_t end) HWY_ATTR {
-            for (uint64_t side = begin; side < end; ++side)
-                if (side) sweep.template operator()<true>(); else sweep.template operator()<false>();
-        });
-        double result = 0;
-        for (unsigned j = 0; j <= m; ++j) result += double(ends[0][j]) * ends[1][m - j];
-        *output = T(result);
-        return pc::ScalarOps<T>::finite(*output);
-    }
-    T* tape = memory + (checkpoint ? tiles * centre : 0);
-    const uint64_t tape_size = (checkpoint ? 1 : tiles) * tile * (centre + 1);
-    T* a = tape + tape_size;
-    T* b = a + tile * modes;
-    auto left_tile = [&](uint64_t k, T* saved, T* state) HWY_ATTR {
-        const uint64_t first = k * tile;
-        const unsigned size = unsigned(std::min<uint64_t>(tile, n - first));
-        T* prev = centre > 1 ? a : saved;
-        if (centre) {
-            std::copy_n(left_mean + first, size, prev);
-            std::copy_n(dx + word[0] * n + first, size, prev + tile);
-        } else std::fill_n(prev, size, T(1));
-        for (unsigned j = 1; j < centre; ++j) {
-            T* next = j + 1 == centre ? saved : prev == a ? b : a;
-            coefficient_moment_row(prev, next, dx + word[j] * n + first, counts(j), counts(j + 1), size, tile, state[j], tiled);
-            prev = next;
-        }
-    };
-    T state[Capacity + 1] = {};
-    if (!checkpoint || centre > 1) for (uint64_t k = 0; k < tiles; ++k) {
-        if (checkpoint) std::copy_n(state, centre, memory + k * centre);
-        left_tile(k, checkpoint ? tape : tape + k * tile * (centre + 1), state);
-    }
-    T total = 0;
     const Simd<T> tag;
     constexpr unsigned lanes = unsigned(vec_batch_lanes<T>);
-    for (uint64_t k = tiles; k-- > 0;) {
-        const uint64_t first = k * tile;
-        const unsigned size = unsigned(std::min<uint64_t>(tile, n - first));
-        T* p = checkpoint ? tape : tape + first * (centre + 1);
-        if (checkpoint) left_tile(k, p, memory + k * centre);
-        T* q = a;
-        std::copy_n(right_mean + first, size, q);
-        if (counts(m - 2) > 1) {
-            const T* v = dx + word[m - 1] * n + first;
-            for (unsigned i = 0; i < size; ++i) q[tile + i] = T(-1. / 12.) * v[i];
-        }
-        for (unsigned j = m - 2; j > centre; --j) {
-            T* next = q == a ? b : a;
-            coefficient_moment_row<true, true>(q, next, dx + word[j] * n + first, counts(j), counts(j - 1), size, tile, state[j], tiled);
-            q = next;
-        }
-        const T* v = dx + word[centre] * n + first;
-        unsigned i = 0;
-        auto sum = hn::Zero(tag);
-        if constexpr (lanes > 1) for (; size - i >= lanes; i += lanes) {
-            auto dot = hn::Zero(tag);
-            for (unsigned r = 0; r <= centre; ++r)
-                dot = hn::MulAdd(hn::LoadU(tag, p + r * tile + i), hn::LoadU(tag, q + r * tile + i), dot);
-            sum = hn::MulAdd(dot, hn::LoadU(tag, v + i), sum);
-        }
-        total += hn::ReduceSum(tag, sum);
-        for (; i < size; ++i) {
-            T dot = 0;
-            for (unsigned r = 0; r <= centre; ++r) dot += p[r * tile + i] * q[r * tile + i];
-            total += dot * v[i];
-        }
-    }
-    *output = total;
-    return pc::ScalarOps<T>::finite(*output);
-}
-
-template<class T, bool Backward, unsigned Capacity>
-bool scan_cpu_word(const uint64_t* word, unsigned m, uint64_t n, const T* dx, T* grad,
-    const T* left_mean, const T* right_mean, const T* coefs, const T* seeds, T* output, bool prefixes,
-    T* memory, bool checkpoint, unsigned owners, bool tiled) {
-    constexpr unsigned tile = 128;
     using Ops = pc::ScalarOps<T>;
     if (!m) { if constexpr (!Backward) *output = 1; return true; }
+    if constexpr (!Backward) if (!prefixes && m == 2 && right_mean) {
+        const T* a = dx + word[0] * n;
+        auto sum = hn::Zero(tag);
+        uint64_t i = 0;
+        if constexpr (lanes > 1) for (; n - i >= lanes; i += lanes)
+            sum = hn::MulAdd(hn::LoadU(tag, a + i), hn::LoadU(tag, right_mean + i), sum);
+        T total = hn::ReduceSum(tag, sum);
+        for (; i < n; ++i) total += a[i] * right_mean[i];
+        *output = total;
+        return Ops::finite(total);
+    }
+    const unsigned centre = (m - 1) / 2, modes = (m + 1) / 2;
+    const bool paired = !Backward && !prefixes;
+    const bool reuse_left = paired && centre == 1 && left_mean;
     unsigned rows[Capacity + 1] = {};
     for (unsigned j = 0; j < m; ++j) rows[j + 1] = rows[j] + 1 + std::min(j, m - 1 - j);
-    const unsigned modes = (m + 1) / 2;
+    auto counts = [&](unsigned j) { return rows[j + 1] - rows[j]; };
     const uint64_t tiles = (n - 1) / tile + 1;
-    T* buffers = memory + (checkpoint ? uint64_t(owners > 1 ? 2 : 1) * tiles * m : 0);
-    const unsigned row_size = rows[m] * tile, stride = (rows[m] + 2 * modes) * tile;
-    T* workspace = buffers + (Backward ? (checkpoint ? 1 : tiles) * row_size : 0);
-    T primal[Capacity + 1] = {}, adjoint[Capacity + 1] = {};
+    const unsigned state_len = Backward ? m : centre + 1;
+    const unsigned saved_rows = Backward ? rows[m] : paired ? centre + 1 : 0;
+    const unsigned row_size = saved_rows * tile;
+    T* buffers = memory + (checkpoint ? tiles * state_len : 0);
+    T* work = buffers + (saved_rows ? (checkpoint ? 1 : tiles) * row_size : 0);
+    T primal[Capacity + 1] = {}, dual[Capacity + 1] = {};
     if constexpr (Backward) {
         T invfact = 1;
-        for (unsigned j = 1; j <= m; ++j) {
-            adjoint[j] = seeds[j - 1];
-            invfact /= T(j);
-            if ((coefs && !Ops::finite(coefs[j - 1])) || !Ops::finite(adjoint[j]) || Ops::tiny(adjoint[j], invfact * adjoint[j])) return false;
+        for (unsigned j = 0; j < m; ++j) {
+            dual[j] = seeds[j];
+            invfact /= T(j + 1);
+            if ((coefs && !Ops::finite(coefs[j])) || !Ops::finite(seeds[j]) || Ops::tiny(seeds[j], invfact * seeds[j]))
+                return false;
         }
     }
-    auto primal_tile = [&](uint64_t k, T* state, T* saved, T* work) HWY_ATTR {
+    const unsigned left_last = Backward ? m - 1 : paired ? centre : m;
+    auto primal_tile = [&](uint64_t k, T* state, T* saved) HWY_ATTR {
         const uint64_t first = k * tile;
         const unsigned size = unsigned(std::min<uint64_t>(n - first, tile));
-        T* prev = saved ? saved : work;
+        T* prev = Backward || (paired && !centre) ? saved : work;
         std::fill_n(prev, size, T(1));
-        for (unsigned j = 1; j <= (Backward ? m - 1 : m); ++j) {
-            T* next = saved ? saved + rows[j] * tile : work + (j % 2) * modes * tile;
-            if (Backward && j == 1) {
+        for (unsigned j = 1; j <= left_last; ++j) {
+            T* next = Backward ? saved + rows[j] * tile : (paired && j == centre) ? saved : work + (j % 2) * modes * tile;
+            if (j == 1 && left_mean && (Backward || paired)) {
                 std::copy_n(left_mean + first, size, next);
-                if (rows[2] - rows[1] > 1) {
-                    const T* v = dx + word[0] * n + first;
-                    for (unsigned i = 0; i < size; ++i) next[tile + i] = -v[i];
-                }
-            } else coefficient_moment_row<Backward>(prev, next, dx + word[j - 1] * n + first,
-                rows[j] - rows[j - 1], j < m ? rows[j + 1] - rows[j] : 1, size, tile, state[j], tiled);
+                if (counts(1) > 1) std::copy_n(dx + word[0] * n + first, size, next + tile);
+            } else {
+                coefficient_moment_row<false, false>(prev, next, dx + word[j - 1] * n + first,
+                    counts(j - 1), j < m ? counts(j) : 1, size, tile, state[j], tiled);
+            }
             prev = next;
         }
     };
-    auto dual_tile = [&](uint64_t k, T* state, const T* saved, T* work) HWY_ATTR {
+    if (!reuse_left && (!checkpoint || left_last > 1)) {
+        for (uint64_t k = 0; k < tiles; ++k) {
+            if (checkpoint) std::copy_n(primal, state_len, memory + k * state_len);
+            primal_tile(k, primal, saved_rows ? (checkpoint ? buffers : buffers + k * row_size) : nullptr);
+        }
+    }
+    if constexpr (!Backward) {
+        if (prefixes) {
+            for (unsigned j = 1; j <= m; ++j) {
+                if (!Ops::finite(primal[j])) return false;
+                output[j - 1] = primal[j];
+            }
+            return true;
+        }
+    }
+    const T terminal = Backward ? seeds[m - 1] : T(1);
+    T total = 0;
+    for (uint64_t k = tiles; k-- > 0;) {
         const uint64_t first = k * tile;
         const unsigned size = unsigned(std::min<uint64_t>(n - first, tile));
-        T* prev = work;
-        std::fill_n(prev, size, state[m]);
-        for (unsigned j = m; j > 0; --j) {
-            const unsigned count = rows[j] - rows[j - 1];
-            if (saved) {
-                const T* p = saved + rows[j - 1] * tile;
-                T* dg = grad + word[j - 1] * n + first;
-                const Simd<T> tag;
-                constexpr unsigned lanes = unsigned(vec_batch_lanes<T>);
+        T* saved = checkpoint ? buffers : buffers + k * row_size;
+        if (!reuse_left && checkpoint) {
+            T left_state[Capacity + 1] = {};
+            std::copy_n(memory + k * state_len, state_len, left_state);
+            primal_tile(k, left_state, saved);
+        }
+        T* q = work;
+        std::fill_n(q, size, terminal);
+        for (unsigned j = m; j > (Backward ? 0 : centre); --j) {
+            const unsigned order = j - 1, count = counts(order);
+            if (Backward || order == centre) {
+                const T* p0 = reuse_left ? left_mean + first : (Backward ? saved + rows[order] * tile : saved);
+                const T* p1 = reuse_left ? dx + word[0] * n + first : p0 + tile;
+                T* dg = Backward ? grad + word[order] * n + first : nullptr;
+                const T* v = Backward ? nullptr : dx + word[centre] * n + first;
                 unsigned i = 0;
+                auto sum = hn::Zero(tag);
                 if constexpr (lanes > 1) for (; size - i >= lanes; i += lanes) {
-                    auto value = hn::LoadU(tag, dg + i);
-                    for (unsigned r = 0; r < count; ++r)
-                        value = hn::MulAdd(hn::LoadU(tag, p + r * tile + i), hn::LoadU(tag, prev + r * tile + i), value);
-                    hn::StoreU(value, tag, dg + i);
+                    auto dot = hn::Mul(hn::LoadU(tag, p0 + i), hn::LoadU(tag, q + i));
+                    if (count > 1) dot = hn::MulAdd(hn::LoadU(tag, p1 + i), hn::LoadU(tag, q + tile + i), dot);
+                    for (unsigned r = 2; r < count; ++r)
+                        dot = hn::MulAdd(hn::LoadU(tag, p0 + r * tile + i), hn::LoadU(tag, q + r * tile + i), dot);
+                    if constexpr (Backward) hn::StoreU(hn::Add(hn::LoadU(tag, dg + i), dot), tag, dg + i);
+                    else sum = hn::MulAdd(dot, hn::LoadU(tag, v + i), sum);
                 }
-                for (; i < size; ++i)
-                    for (unsigned r = 0; r < count; ++r) dg[i] += p[r * tile + i] * prev[r * tile + i];
+                if constexpr (!Backward) total += hn::ReduceSum(tag, sum);
+                for (; i < size; ++i) {
+                    T dot = p0[i] * q[i];
+                    if (count > 1) dot += p1[i] * q[tile + i];
+                    for (unsigned r = 2; r < count; ++r) dot += p0[r * tile + i] * q[r * tile + i];
+                    if constexpr (Backward) dg[i] += dot;
+                    else total += dot * v[i];
+                }
             }
-            if (j > 1) {
-                T* next = work + ((m - j + 1) % 2) * modes * tile;
-                if (j == m) {
-                    const T* v = dx + word[j - 1] * n + first;
-                    for (unsigned i = 0; i < size; ++i) next[i] = seeds[m - 2] + seeds[m - 1] * right_mean[first + i];
-                    if (rows[j - 1] - rows[j - 2] > 1) {
-                        const T scale = seeds[m - 1] * T(1. / 12.);
+            if (order > (Backward ? 0 : centre)) {
+                T* next = q == work ? work + modes * tile : work;
+                if (j == m && right_mean) {
+                    const T init = Backward ? seeds[m - 2] : T(0);
+                    for (unsigned i = 0; i < size; ++i) next[i] = terminal * right_mean[first + i] + init;
+                    if (counts(order - 1) > 1) {
+                        const T scale = T(-1. / 12.) * terminal;
+                        const T* v = dx + word[order] * n + first;
                         for (unsigned i = 0; i < size; ++i) next[tile + i] = scale * v[i];
                     }
-                } else coefficient_moment_row<false, true>(prev, next, dx + word[j - 1] * n + first,
-                    count, rows[j - 1] - rows[j - 2], size, tile, state[j - 1], tiled);
-                prev = next;
-            }
-        }
-    };
-    auto endpoints = [&](uint64_t begin, uint64_t end) HWY_ATTR {
-        for (uint64_t side = begin; side < end; ++side) {
-            if (!side) for (uint64_t t = 0; t < tiles; ++t) {
-                const uint64_t k = Backward ? tiles - 1 - t : t;
-                if (checkpoint) std::copy_n(primal, m, memory + k * m);
-                primal_tile(k, primal, Backward && !checkpoint ? buffers + k * row_size : nullptr, workspace);
-            } else for (uint64_t k = 0; k < tiles; ++k) {
-                std::copy_n(adjoint + 1, m, memory + (tiles + k) * m);
-                dual_tile(k, adjoint, nullptr, workspace + stride);
-            }
-        }
-    };
-    if (owners > 1) spawn_batch_threads(2, 2, endpoints);
-    else endpoints(0, 1);
-    if constexpr (Backward) {
-        auto reverse = [&](uint64_t begin, uint64_t end) HWY_ATTR {
-            for (uint64_t owner = begin; owner < end; ++owner) {
-                T left[Capacity + 1], right[Capacity + 1];
-                std::copy_n(seeds, m, right + 1);
-                T* work = workspace + owner * stride;
-                for (uint64_t k = tiles * owner / owners; k < tiles * (owner + 1) / owners; ++k) {
-                    T* saved = checkpoint ? buffers + owner * stride : buffers + k * row_size;
-                    if (checkpoint) {
-                        std::copy_n(memory + k * m, m, left);
-                        primal_tile(k, left, saved, work);
-                    }
-                    if (owners > 1) std::copy_n(memory + (tiles + k) * m, m, right + 1);
-                    dual_tile(k, right, saved, work);
+                } else {
+                    coefficient_moment_row<true, true>(q, next, dx + word[order] * n + first,
+                        count, counts(order - 1), size, tile, dual[order - 1], tiled);
                 }
+                q = next;
             }
-        };
-        if (owners > 1) spawn_batch_threads(owners, owners, reverse);
-        else reverse(0, 1);
-    } else for (unsigned j = 1; j <= m; ++j) {
-        if (!Ops::finite(primal[j])) return false;
-        if (prefixes || j == m) output[prefixes ? j - 1 : 0] = primal[j];
+        }
+    }
+    if constexpr (!Backward) {
+        *output = total;
+        return Ops::finite(*output);
     }
     return true;
 }
@@ -513,8 +411,7 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
     };
     std::vector<int64_t> left(d, -1), right(d, -1);
     uint64_t end_rows = 0;
-    const bool split_time = !Backward && !prefixes && batch == 1 && words.count == 1 && jobs > 1 && segments >= 8192 && m >= 6;
-    if (!split_time && (Backward || !prefixes)) for (uint64_t w = 0; w < words.count; ++w) {
+    if (Backward || !prefixes) for (uint64_t w = 0; w < words.count; ++w) {
         const auto depth = words.packed[w];
         if (depth < 2) continue;
         const auto* word = letters(w);
@@ -524,7 +421,6 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
     const uint64_t modes = (m + 1) / 2;
     const uint64_t workers = std::min<uint64_t>(jobs, pc::mul(batch, words.count));
     const uint64_t budget = pc::workspace_limit() / sizeof(T);
-    const uint64_t tile_tape = 128 * modes * ((m + 2) / 2);
     const uint64_t parts = std::min<uint64_t>(words.count, std::max<uint64_t>(1, workers / batch));
     const uint64_t jobs_count = pc::mul(batch, parts);
     constexpr unsigned lane_count = unsigned(vec_batch_lanes<T>);
@@ -535,7 +431,7 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
     const bool striped = lane_count > 1 && segments >= 4 * lane_count && !ta && !ll &&
         segments <= 1024 && padded <= INT32_MAX / dim && padded <= budget / stripe_all;
     const uint64_t n = striped ? padded : segments, size = pc::mul(d, n), tiles = (n - 1) / 128 + 1;
-    const bool tiled = !striped && !ta && !ll && lane_count > 1 && n >= 128 && dim <= INT32_MAX / 128;
+    const bool tiled = !striped && lane_count > 1 && n >= 128 && (ta || ll || dim <= INT32_MAX / 128);
     // Different word partitions have independent increment gradients.
     const uint64_t partial_size = Backward && parts > 1 ? pc::mul(jobs_count, size) : 0;
     if (partial_size > budget) return false;
@@ -543,50 +439,23 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
     const uint64_t endpoints_size = pc::mul(end_rows, n);
     uint64_t per_worker = pc::add(pc::mul(size, Backward && parts == 1 ? 2 : 1), endpoints_size);
     if (per_worker > allowance) return false;
-    const uint64_t full = pc::add(256 * modes, Backward ? pc::mul(tile_tape, tiles) : 0);
-    const bool checkpoint = Backward && tiles > 1 && (full > allowance - per_worker || full > (1u << 20) / sizeof(T));
-    const uint64_t tile_work = tile_tape + 256 * modes;
-    const uint64_t boundaries = pc::mul(tiles, m);
-    unsigned owners = 1;
-    if (checkpoint && jobs_count == 1 && m >= 8 && n >= 32768 && boundaries <= (allowance - per_worker) / 2)
-        owners = unsigned(std::max<uint64_t>(1, std::min<uint64_t>({(allowance - per_worker - 2 * boundaries) / tile_work, uint64_t(jobs), tiles})));
-    const uint64_t paired_size = !Backward && !prefixes ? pc::add(256 * modes, pc::mul(128 * modes, tiles)) : 0;
-    const uint64_t paired_small = paired_size ? pc::add(384 * modes, pc::mul(tiles, (m - 1) / 2)) : 0;
-    const bool paired_checkpoint = !split_time && paired_size > std::min<uint64_t>(allowance - per_worker, (768u << 10) / sizeof(T));
-    const uint64_t paired_space = split_time ? 512 * modes : paired_checkpoint ? paired_small : paired_size;
-    const bool paired = paired_space && paired_space <= allowance - per_worker;
-    const uint64_t scratch_size = striped ? n * stripe_rows : paired ? paired_space :
-        checkpoint ? pc::add(pc::mul(tile_work, owners), pc::mul(boundaries, owners > 1 ? 2 : 1)) : full;
+    const uint64_t saved_rows = Backward ? modes * ((m + 2) / 2) : !prefixes ? (m - 1) / 2 + 1 : 0;
+    const uint64_t state_len = Backward ? m : (m - 1) / 2 + 1;
+    const uint64_t full = pc::add(256 * modes, pc::mul(128 * saved_rows, tiles));
+    const bool checkpoint = saved_rows && tiles > 1 && (full > allowance - per_worker || full > (1u << 20) / sizeof(T));
+    const uint64_t scratch_size = striped ? n * stripe_rows :
+        checkpoint ? pc::add(pc::add(256 * modes, 128 * saved_rows), pc::mul(tiles, state_len)) : full;
     if (scratch_size > allowance - per_worker) return false;
     per_worker += scratch_size;
     std::vector<T> partial(partial_size);
     std::atomic<bool> valid{true};
-    auto packed_segment = [&](uint64_t i) {
-        return tiled && i < n / 128 * 128 ? i / 128 * 128 + i % (128 / lane_count) * lane_count + i % 128 / (128 / lane_count) : i;
+    auto slot_index = [&](uint64_t s) {
+        if (striped) return (s % (n / lane_count)) * lane_count + s / (n / lane_count);
+        if (tiled && s < n / 128 * 128) return s / 128 * 128 + s % (128 / lane_count) * lane_count + s % 128 / (128 / lane_count);
+        return s;
     };
     auto write_gradient = [&](const T* sums, T* result) HWY_ATTR {
         bool finite = true;
-        if (striped) {
-            if (compact) std::fill_n(result, length * dim, T(0));
-            for (uint64_t c = 0; c < d; ++c) {
-                const T* src = sums + c * n;
-                T* dst = result + (compact ? channels[c] : c);
-                T prev = 0;
-                for (unsigned lane = 0; lane < lane_count; ++lane) {
-                    const uint64_t start = lane * (n / lane_count);
-                    const uint64_t count = std::min(n / lane_count, segments - std::min(segments, start));
-                    for (uint64_t i = 0; i < count; ++i) {
-                        const uint64_t t = i * lane_count + lane;
-                        *dst = prev - src[t];
-                        finite = pc::ScalarOps<T>::finite(*dst) && finite;
-                        prev = src[t];
-                        dst += dim;
-                    }
-                }
-                *dst = prev;
-            }
-            return finite;
-        }
         if (compact) {
             std::fill_n(result, length * dim, T(0));
             for (uint64_t slot = 0; slot < d; ++slot) {
@@ -595,7 +464,7 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
                 const uint64_t column = ll && c >= dim ? c - dim : c;
                 T prev = 0;
                 for (uint64_t t = 0; t < length; ++t) {
-                    const T next = t + 1 == length ? T(0) : sums[slot * n + packed_segment(n - 1 - (ll ? 2 * t + (c < dim) : t))];
+                    const T next = t + 1 == length ? T(0) : sums[slot * n + slot_index(ll ? 2 * t + (c < dim) : t)];
                     T& dst = result[t * dim + column];
                     dst += prev - next;
                     finite = pc::ScalarOps<T>::finite(dst) && finite;
@@ -607,13 +476,12 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
         for (uint64_t c = 0; c < dim; ++c) {
             const T* p = sums + c * n;
             T prev = 0;
-            for (uint64_t t = 0; t + 1 < length; ++t) {
-                const T next = ll ? p[n - 2 - 2 * t] + p[dim * n + n - 1 - 2 * t] : p[packed_segment(n - 1 - t)];
+            for (uint64_t t = 0; t < length; ++t) {
+                const T next = t + 1 == length ? T(0) : ll ? p[slot_index(2 * t + 1)] + sums[(dim + c) * n + slot_index(2 * t)] : p[slot_index(t)];
                 result[t * dim + c] = prev - next;
                 finite = pc::ScalarOps<T>::finite(result[t * dim + c]) && finite;
                 prev = next;
             }
-            result[(length - 1) * dim + c] = prev;
         }
         return finite;
     };
@@ -645,11 +513,7 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
                     auto good = hn::Eq(hn::Zero(tag), hn::Zero(tag));
                     for (; n - t >= lanes; t += lanes) {
                         const bool full_tile = tiled && t < n / 128 * 128;
-                        uint64_t i = striped ? t / lanes : Backward ? n - t - lanes : t;
-                        if (full_tile) {
-                            i = t / 128 * 128 + t % 128 / lanes;
-                            if constexpr (Backward) i = n - 1 - i - (lanes - 1) * (128 / lanes);
-                        }
+                        const uint64_t i = striped ? t / lanes : full_tile ? t / 128 * 128 + t % 128 / lanes : t;
                         const T* pos = x + i * dim + c;
                         auto a_offsets = full_tile ? tile_offsets : offsets, b_offsets = a_offsets;
                         if (striped && n != segments && i + (lanes - 1) * (n / lanes) >= segments) {
@@ -657,34 +521,25 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
                             b_offsets = hn::Min(offsets, hn::Set(di, I((segments - i - 1) * dim)));
                         }
                         const auto a = hn::GatherIndex(tag, pos, a_offsets), b = hn::GatherIndex(tag, pos + dim, b_offsets);
-                        auto v = hn::Sub(b, a);
+                        const auto v = hn::Sub(b, a);
                         const auto half = hn::Mul(v, hn::Set(tag, T(.5)));
-                        if (p) {
-                            auto mean = hn::Add(hn::Sub(a, hn::Set(tag, start)), half);
-                            if constexpr (Backward) if (!striped) mean = hn::Reverse(tag, mean);
-                            hn::StoreU(mean, tag, p + t);
-                        }
-                        if (q) {
-                            auto mean = hn::Add(hn::Sub(hn::Set(tag, finish), b), half);
-                            if constexpr (Backward) if (!striped) mean = hn::Reverse(tag, mean);
-                            hn::StoreU(mean, tag, q + t);
-                        }
+                        if (p) hn::StoreU(hn::Add(hn::Sub(a, hn::Set(tag, start)), half), tag, p + t);
+                        if (q) hn::StoreU(hn::Add(hn::Sub(hn::Set(tag, finish), b), half), tag, q + t);
                         const auto mag = hn::Abs(v);
                         good = hn::And(good, hn::And(hn::Le(mag, hn::Set(tag, T(65536))),
                             hn::Or(hn::Eq(v, hn::Zero(tag)), hn::Ge(mag, hn::Set(tag, T(1e-20))))));
-                        if constexpr (Backward) if (!striped) v = hn::Reverse(tag, v);
                         hn::StoreU(v, tag, dx + slot * n + t);
                     }
                     ok = hn::AllTrue(tag, good) && ok;
                 }
                 for (; t < n; ++t) {
-                    const uint64_t i = Backward ? n - 1 - t : t;
-                    const T a = pc::point(x, i, c, dim, n, ta, ll, time);
-                    const T b = pc::point(x, i + 1, c, dim, n, ta, ll, time);
+                    const uint64_t dst = slot_index(t);
+                    const T a = pc::point(x, t, c, dim, segments, ta, ll, time);
+                    const T b = pc::point(x, t + 1, c, dim, segments, ta, ll, time);
                     const T v = b - a;
-                    if (p) p[t] = (a - start) + T(.5) * v;
-                    if (q) q[t] = (finish - b) + T(.5) * v;
-                    dx[slot * n + t] = v;
+                    if (p) p[dst] = (a - start) + T(.5) * v;
+                    if (q) q[dst] = (finish - b) + T(.5) * v;
+                    dx[slot * n + dst] = v;
                     ok = ok && std::abs(v) <= T(65536) && (v == 0 || std::abs(v) >= T(1e-20));
                 }
             }
@@ -707,10 +562,8 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
                 const T* q = depth >= 2 && right[word[depth - 1]] >= 0 ? endpoints + right[word[depth - 1]] * n : nullptr;
                 if (striped) ok = striped_word<T, Backward, Capacity>(word, depth, unsigned(n), dx, grad, p, q,
                     saved, adjoints, Backward ? nullptr : out + offset, prefixes, scratch);
-                else if (paired && depth >= 2) ok = paired_cpu_word<Capacity>(word, depth, n, dx, p, q, out + offset, scratch, paired_checkpoint, tiled, split_time);
-                else ok = scan_cpu_word<T, Backward, Capacity>(word, depth, n, dx, grad, p, q,
-                    saved, adjoints,
-                    Backward ? nullptr : out + offset, prefixes, scratch, checkpoint, owners, tiled);
+                else ok = tiled_cpu_word<T, Backward, Capacity>(word, depth, n, dx, grad, p, q,
+                    saved, adjoints, Backward ? nullptr : out + offset, prefixes, scratch, checkpoint, tiled);
             }
             if constexpr (Backward) {
                 for (uint64_t t = 0; ok && t < size; ++t) ok = pc::ScalarOps<T>::finite(grad[t]);

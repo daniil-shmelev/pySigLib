@@ -16,8 +16,6 @@
 
 namespace gpu_legendre {
 
-#include "cu_prefix_suffix_low_moments.cuh"
-
 struct Degrees {
     unsigned d, a, b;
     unsigned power[17], offset[18];
@@ -57,53 +55,6 @@ __global__ void map_levels(T* product, T* output, const T* seed, Degrees l,
                 if (id != UINT_MAX) value += upper[sample * stride + (row / letters * groups + id) * cols + l.offset[k - 1] + word % width_right];
             }
             output[pos] = value;
-        }
-    }
-}
-
-// One warp copies a factor row in signature level order.
-template<bool Top, bool Backward, typename T>
-__global__ void map_rows(T* product, T* upper, const T* seed, T* output, const unsigned* grow,
-    Mode mode, Mode next, Degrees l, uint64_t batch, uint64_t sig_stride,
-    uint64_t stride, bool scalar, int* flag, T limit) {
-    const unsigned rows = mode.head * mode.groups, letters = l.d * mode.groups;
-    const unsigned lane = threadIdx.x % 32;
-    for (uint64_t task = uint64_t(blockIdx.x) * 4 + threadIdx.x / 32; task < batch * rows; task += uint64_t(gridDim.x) * 4) {
-        const uint64_t sample = task / rows, base = sample * stride;
-        const unsigned row = unsigned(task % rows);
-        T* packed = product + base + row * mode.cols;
-        if constexpr (Top) {
-            const uint64_t pos = sample * sig_stride + l.offset[l.a] - !scalar + row;
-            if (!lane) {
-                if constexpr (Backward) {
-                    const T value = seed[pos];
-                    packed[0] = value;
-                    if (!(abs(value) <= limit)) atomicExch(flag, 1);
-                    if (row < l.offset[l.a] - !scalar && !(abs(seed[sample * sig_stride + row]) <= limit)) atomicExch(flag, 1);
-                } else output[pos] = packed[0];
-            }
-        }
-        for (unsigned k = 1; k <= mode.depth; ++k) {
-            const unsigned width = l.power[k - 1], off = l.offset[k];
-            const uint64_t pos = sample * sig_stride + l.offset[l.a + k] - !scalar + row * l.power[k];
-            for (unsigned y = 0; y < l.d; ++y) {
-                const unsigned col = y * width;
-                if constexpr (Backward) {
-                    for (unsigned x = lane; x < width; x += 32) {
-                        const T value = seed[pos + col + x];
-                        packed[off + col + x] = value;
-                        if (!(abs(value) <= limit)) atomicExch(flag, 1);
-                    }
-                } else {
-                    const unsigned group = next.groups ? grow[(row % letters) * l.d + y] : UINT_MAX;
-                    const T* higher = group == UINT_MAX ? nullptr : upper + base + (row / letters * next.groups + group) * next.cols + l.offset[k - 1];
-                    for (unsigned x = lane; x < width; x += 32) {
-                        const T value = packed[off + col + x] + (higher ? higher[x] : T(0));
-                        if constexpr (Top) output[pos + col + x] = value;
-                        else packed[off + col + x] = value;
-                    }
-                }
-            }
         }
     }
 }
@@ -183,17 +134,9 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     if (n > (192ULL << 20) / (sizeof(T) * l.offset[l.h + 1]))
         return !leaf && blocked<Backward>(path, seed, out, l, device, batch, n, scalar, stream, dimension,
             ta, ll, end_time, mul(mul(n, l.offset[l.h + 1]), Backward ? 12 : 5), ps_split);
+    if (l.d >= 24 && n <= 32) return false;
     if constexpr (std::is_same_v<T, float>) {
-        if (n < 32 && ((l.d >= 6 && l.m >= 7) || (!Backward && l.d == 3 && l.m >= 8))) return false;
-        if (l.m != 5 && l.d >= 10 && l.power[l.m] >= (1u << 18)) return false;
-    } else if (l.d >= 24 && n <= 32) return false;
-    if constexpr (!Backward) {
-        if ((!ps_split || ps_split == 3) && !leaf && !augmented && l.m <= 5 && l.d <= 4
-            && n * (l.m - 2) * (l.power[3] + l.offset[l.m - 2]) <= (128ULL << 20) / sizeof(T)) {
-            if (l.m == 5) small_forward<true>(path, out, l, device, batch, n, scalar, stream);
-            else small_forward<false>(path, out, l, device, batch, n, scalar, stream);
-            return true;
-        }
+        if (n < 32 && l.d >= 6 && l.m >= 7) return false;
     }
     // A shorter prefix removes the highest centre mode at odd depths.
     const bool wide = l.d >= 5 && l.m >= 5;
@@ -208,7 +151,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     const uint64_t length = (ll ? n / 2 : n) + 1, path_stride = length * dimension;
     const ScanShape scan(l, plan, unsigned(n));
     const bool native_products = !Backward && sizeof(T) == sizeof(float) && batch == 1 && n >= 8192 && l.d == 3 && l.m <= 9;
-    const bool fuse_products = !native_products && !Backward && (sizeof(T) == sizeof(float) || batch * n >= 1024);
+    const bool fuse_products = !native_products && !Backward;
     const bool alternating = ll && !ta && (sizeof(T) == sizeof(double) || n >= 1024);
     const uint64_t fused_area = alternating ? (sizeof(T) == 8 ? 1u << 20 : 65536) : 16384;
     uint64_t left_rows = 0, split_size = 0;
@@ -229,7 +172,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
     const bool long_path = batch <= 4 && n >= 16384 && scan_stride > (96ULL << 20) / sizeof(T)
         && (Backward || sizeof(T) == sizeof(float) || l.d == 2 || l.m >= 9);
     const uint64_t available = budget - std::min<uint64_t>(budget, 4ULL << 20);
-    const uint64_t limit = std::min<uint64_t>(192ULL << 20, available) / sizeof(T);
+    const uint64_t limit = std::min<uint64_t>(l.m < 6 ? (640ULL << 20) : (192ULL << 20), available) / sizeof(T);
     if (!leaf && (long_path || scan_stride > limit) && blocked<Backward>(path, seed, out, l, device, batch, n,
         scalar, stream, dimension, ta, ll, end_time, scan_stride, ps_split)) return true;
     if (scan_stride > limit) return false;
@@ -319,11 +262,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
                 const auto& m = plan.modes[0];
                 const Mode next = modes.size() > 1 ? modes[1] : Mode{};
                 const unsigned* grow = modes.size() > 1 ? indices + starts[0].grow : nullptr;
-                if (m.cols >= 64) {
-                    map_rows<true, Backward><<<make_cuda_1d_grid(count * m.rows(), 4), 128, 0, stream>>>(buf[0],
-                        buf[1], grad, result, grow, modes[0], next, levels, count,
-                        sig_stride, stride, scalar, flag, limit);
-                } else map_levels<Backward><<<grid(m.size()), 256, 0, stream>>>(buf[0], result, grad, levels,
+                map_levels<Backward><<<grid(m.size()), 256, 0, stream>>>(buf[0], result, grad, levels,
                     count, sig_stride, stride, scalar, buf[1], grow, next.groups,
                     next.cols, flag, limit);
                 CUDA_CHECK(cudaGetLastError());
@@ -340,9 +279,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
             CUDA_CHECK(cudaGetLastError());
             for (unsigned k = 2; k <= std::max(scan.p.depth, scan.q.depth); ++k) {
                 const uint64_t tasks = count * l.power[k] * ((k <= scan.q.depth) + (k <= scan.p.depth));
-                if (n >= 1024) scan_level<128, 4><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf, centres,
-                    Backward ? nullptr : result, scan, levels, k, count, stride, sig_stride, scalar);
-                else if (n >= 512) scan_level<128><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf, centres,
+                if (n >= 512) scan_level<128, 4><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf, centres,
                     Backward ? nullptr : result, scan, levels, k, count, stride, sig_stride, scalar);
                 else scan_level<32><<<make_cuda_1d_grid(tasks, 4), 128, 0, stream>>>(pre, suf, centres,
                     Backward ? nullptr : result, scan, levels, k, count, stride, sig_stride, scalar);
@@ -352,11 +289,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
             CudaMatrices<T> matrices{handle, count};
             auto transfer = [&]<bool Fold>(unsigned r) {
                 const auto& m = plan.modes[Fold ? r + 1 : r];
-                if (!Fold && m.cols >= 64) {
-                    map_rows<false, false><<<make_cuda_1d_grid(count * m.rows(), 4), 128, 0, stream>>>(
-                        buf[r % 2], buf[(r + 1) % 2], grad, result, indices + starts[r].grow,
-                        modes[r], modes[r + 1], levels, count, sig_stride, stride, scalar, flag, T(0));
-                } else expand<Fold><<<grid(m.size()), 256, 0, stream>>>(buf[r % 2], buf[(r + 1) % 2],
+                expand<Fold><<<grid(m.size()), 256, 0, stream>>>(buf[r % 2], buf[(r + 1) % 2],
                     indices + starts[r].grow, indices + starts[r + 1].offsets, indices + starts[r + 1].members,
                     modes[r], modes[r + 1], levels, count, stride);
                 CUDA_CHECK(cudaGetLastError());
@@ -429,7 +362,8 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
                     }
                     if (r + 1 < modes.size()) transfer.template operator()<true>(r);
                 } else {
-                    const uint64_t splits = native_products ? 0 : gpu_split_k::chunks(n, rows, cols);
+                    uint64_t splits = native_products ? 0 : gpu_split_k::chunks(n, rows, cols);
+                    if (!splits && !native_products && rows * cols <= 1024 && std::min(rows, cols) >= 2) splits = 1;
                     if (splits) gpu_split_k::gemm<true>(lhs, rhs, partial, product, count, n, rows, cols,
                         pitch, splits, stride, stride, true, stream);
                     else matrices.gemm({lhs, rows, n, pitch, 1, stride}, {rhs, n, cols, 1, pitch, stride},
@@ -442,9 +376,7 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
                 auto reverse = [&]<unsigned D>() {
                     for (unsigned k = std::max(scan.p.depth, scan.q.depth); k > 0; --k) {
                         const uint64_t tasks = count * l.power[k] * ((k <= scan.q.depth) + (k <= scan.p.depth));
-                        if (n >= 1024) scan_reverse_level<D, 128, 4><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf,
-                            dp, dq, centres, zp, zq, cp, cq, grad, scan, levels, k, count, stride, sig_stride, scalar);
-                        else if (n >= 512) scan_reverse_level<D, 128><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf,
+                        if (n >= 512) scan_reverse_level<D, 128, 4><<<make_cuda_1d_grid(tasks, 1), 128, 0, stream>>>(pre, suf,
                             dp, dq, centres, zp, zq, cp, cq, grad, scan, levels, k, count, stride, sig_stride, scalar);
                         else scan_reverse_level<D, 32><<<make_cuda_1d_grid(tasks, 4), 128, 0, stream>>>(pre, suf,
                             dp, dq, centres, zp, zq, cp, cq, grad, scan, levels, k, count, stride, sig_stride, scalar);
