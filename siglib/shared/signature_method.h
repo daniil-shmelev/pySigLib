@@ -37,19 +37,25 @@ inline uint64_t tensor_width(uint64_t dimension, uint64_t degree, uint64_t segme
 template<class T>
 bool use_prefix_suffix_cuda_quadratic(uint64_t batch, uint64_t dimension, uint64_t segments, bool backward) {
     constexpr bool fp64 = std::is_same_v<T, double>;
+    if constexpr (fp64) {
+        if (!backward && batch <= 4 && segments <= 8192) {
+            if (segments >= 2048 && (dimension <= 4 || dimension == 8)) return true;
+            if (dimension >= 48 && dimension <= 128 && segments >= 1024 && segments <= 4096) return true;
+        }
+        return false;
+    }
     if (batch > 128)
-        return backward && batch <= 256 && segments <= 64 && dimension >= (fp64 ? 128 : 96) && dimension <= 128;
+        return backward && batch <= 256 && segments <= 64 && dimension >= 96 && dimension <= 128;
 
-    if (!backward && batch <= 4 && segments >= 2048 && segments <= 8192
-        && (dimension == 8 || (fp64 && dimension <= 4))) return true;
+    if (!backward && batch <= 4 && segments >= 2048 && segments <= 8192 && dimension == 8) return true;
     if (segments > 4096) return false;
     if (dimension == 4 && batch >= 16 && batch <= 32 && segments >= 2048) return true;
     if (dimension < 48 || dimension > 128) return false;
     if (!backward)
-        return (batch <= 4 && dimension >= (fp64 ? 48 : 96) && segments >= 1024)
+        return (batch <= 4 && dimension >= 96 && segments >= 1024)
+            || (dimension >= 64 && batch >= 16 && segments >= 256)
             || (dimension >= 96 && batch >= (dimension == 128 ? 8 : 16) && segments >= 256);
     if (dimension >= 64 && batch > 16 && segments >= 128) return true;
-    if constexpr (fp64) return dimension == 128 && (batch >= 128 || (batch >= 3 && segments >= 64));
     return (dimension >= 96 && batch >= 64) || (dimension == 128 && batch >= 8 && segments >= 256);
 }
 
@@ -65,8 +71,8 @@ bool use_prefix_suffix_cuda_cubic(uint64_t batch, uint64_t dimension, uint64_t s
     if (backward && dimension >= 48 && dimension <= 64 && segments >= 64 && segments <= 1024) return true;
     if (batch < 8) return false;
     if (backward)
-        return (dimension >= 16 && dimension <= 24 && segments >= 128)
-            || (!fp64 && dimension >= 8 && dimension < 16 && segments >= (batch >= 16 ? 256ULL : 512ULL));
+        return (dimension >= 12 && dimension <= 24 && segments >= (fp64 ? 64ULL : 96ULL))
+            || (!fp64 && dimension >= 8 && dimension < 12 && segments >= (batch >= 16 ? 256ULL : 512ULL));
     return (dimension == 8 && segments >= 1536 && (!fp64 || batch <= 16))
         || (fp64 && ((dimension == 12 && batch <= 16 && segments >= 512)
             || (dimension == 16 && segments >= 256) || (dimension >= 20 && dimension <= 24 && segments >= 768)));
@@ -86,37 +92,42 @@ bool use_prefix_suffix_cuda(uint64_t batch, uint64_t dimension, uint64_t length,
                 if (degree == 10) return segments >= 256 && (batch <= 2 || segments <= 12288);
                 return segments >= 1024 && (degree != 9 || segments <= 24576);
             }
+            if (!backward && degree >= 8 && segments >= 1024) return true;
             if (!backward && batch == 1 && degree == 7 && segments >= 4096) return true;
             if (!backward && segments >= 8192) return batch == 1 || (degree == 8 && batch == 2);
         } else if (segments >= 8192 && degree <= 8) return true;
     }
     if constexpr (std::is_same_v<T, float>) {
+        if (dimension == 2 && degree >= 12 && segments >= 512 && segments <= 4096 && batch <= 32) return true;
         const uint64_t min_segments = batch >= 16 ? 128 : 256;
         if (backward && degree == 4 && batch >= 8 && segments <= 4096
-            && ((dimension == 4 && segments >= min_segments) || (dimension == 8 && segments >= 2 * min_segments))) return true;
-        if (backward && dimension == 4 && degree == 5 && batch >= 16 && batch <= 32 && segments >= 256 && segments <= 4096)
-            return true;
+            && dimension == 8 && segments >= 2 * min_segments) return true;
     }
     if (segments > 4096 || dimension > 32 || (batch > 128 && (dimension > 4 || segments < 128 || degree < 6)))
         return false;
     const uint64_t width = tensor_width(dimension, degree, segments, 1ULL << 24);
     if (!width) return false;
-    // The grouped Horner kernels change the crossover with matrix multiplication.
     const bool grouped = (dimension <= 4 || dimension == 6 || dimension == 8 || dimension == 10
         || dimension == 12 || dimension == 16 || dimension == 24 || dimension == 32)
         && degree >= (dimension <= 4 ? 6 : 4) && degree <= (dimension <= 4 ? 16 : (dimension == 6 ? 9 : 8));
     const bool dimension_six_tree = dimension == 6 && degree >= 7 && degree <= 9;
     const uint64_t work = batch <= UINT64_MAX / segments ? batch * segments : UINT64_MAX;
+    if constexpr (std::is_same_v<T, double>) {
+        if (batch <= 32 && segments >= 64) {
+            if (dimension == 2 && degree >= (backward ? 10 : 12)) return true;
+            if (!backward && dimension == 4 && (degree >= 8 || (degree >= 6 && segments >= 256))) return true;
+        }
+    }
     if (batch >= 8 && segments >= 128 && dimension <= 4) {
         if constexpr (std::is_same_v<T, double>) {
             if ((dimension == 2 && degree >= 12)
                 || (dimension == 3 && degree >= (backward ? 6 : 8))
                 || (dimension == 4 && degree >= (backward ? 6 : 7))) return true;
         } else if (backward) {
-            if (dimension == 2 && degree >= 12 && (segments >= 256 || batch >= 32)) return true;
-            if (dimension == 3 && ((degree >= 9 && (work >= 4096 || (degree >= 10 && segments >= 256)))
-                || (degree == 8 && segments >= 256 && work >= 8192))) return true;
-            if (dimension == 4 && degree >= 6 && work >= 4096) return true;
+            if (dimension == 2 && degree >= 12 && segments >= 512) return true;
+            if (dimension == 3 && ((degree >= 10 && segments >= 256)
+                || (degree >= 8 && segments >= 512))) return true;
+            if (dimension == 4 && (degree >= 8 || (degree >= 6 && segments >= 512))) return true;
         } else if (segments >= 256 && ((dimension == 3 && degree >= 11)
             || (dimension == 4 && degree >= (batch > 32 || segments >= 512 ? 8 : 9)))) return true;
     }
@@ -131,10 +142,8 @@ bool use_prefix_suffix_cuda(uint64_t batch, uint64_t dimension, uint64_t length,
     }
     if (batch >= 8 && batch <= 32 && segments >= 128) {
         if constexpr (std::is_same_v<T, double>) {
-            if (backward) {
-                if (dimension == 4 && degree == 4 && segments >= 256) return true;
-            } else if ((dimension == 3 && (degree == 6 || (degree == 7 && segments >= 256)))
-                || (dimension == 4 && degree == 5 && batch >= 16 && segments >= 512)) return true;
+            if (!backward && ((dimension == 3 && (degree == 6 || (degree == 7 && segments >= 256)))
+                || (dimension == 4 && degree == 5 && batch >= 16 && segments >= 512))) return true;
         }
         if (backward && dimension == 3 && segments >= 256 && (degree == 5 || (degree == 4 && batch == 32))) return true;
     }
@@ -154,6 +163,8 @@ bool use_prefix_suffix_cuda(uint64_t batch, uint64_t dimension, uint64_t length,
             && segments >= 128 && segments <= 512) return true;
         if (!backward && dimension > 4 && degree >= 4 && !grouped && work >= 256 && width >= 32768)
             return true;
+        if (!backward && dimension == 5 && degree >= 5 && batch <= 32 && segments >= 128)
+            return true;
         if (!backward && dimension == 3 && degree >= 9 && batch <= 4
             && (segments >= 1024 || (degree >= 10 && segments >= 128))) return true;
         if (!backward) {
@@ -161,16 +172,14 @@ bool use_prefix_suffix_cuda(uint64_t batch, uint64_t dimension, uint64_t length,
             return dimension > 4 && degree >= 4 && work >= 512 && ((!grouped && width >= 4096)
                 || (width >= 131072 && degree * (degree - 1) >= 3 * dimension));
         }
-        if (batch <= 32 && dimension == 2 && degree >= 14 && segments <= 64)
-            return false;
-        if (batch <= 32 && dimension == 3 && degree >= 10 && degree <= 12
-            && (segments <= 64 || (batch >= 8 && segments <= 256)))
+        if (batch <= 32 && dimension == 2 && degree >= 14 && segments < 64)
             return false;
         if (batch <= 32 && dimension_six_tree && segments <= 64) return false;
         if (dimension == 2)
             return degree >= (batch <= 4 ? 10 : 12) && (segments >= 128 || width >= 16384 || batch >= 8)
                 && (batch <= 32 || width >= 65536);
         if (dimension == 3) {
+            if (batch <= 4 && degree == 4 && segments >= 512) return true;
             if (batch >= 4 && segments < 128) {
                 if (degree == 7 && segments >= 32 && (segments >= 64 || work >= 512)) return true;
                 if ((degree == 8 && work >= 256) || (degree == 9 && work >= 128)) return true;
@@ -179,10 +188,11 @@ bool use_prefix_suffix_cuda(uint64_t batch, uint64_t dimension, uint64_t length,
         }
         if (dimension == 4)
             return degree >= 5 && (segments >= 64 || work >= 512 || width >= 65536);
-        return width >= 4096 && (batch <= 32 || width >= 16384);
+        return (batch <= 32 && segments >= 64 && degree >= 4 && width >= 625)
+            || (width >= 4096 && (batch <= 32 || width >= 16384));
     }
     if (!backward) return !(dimension_six_tree && segments >= 64)
-        && dimension > 4 && width >= 65536 && batch * width >= 2097152 && work >= 512;
+        && dimension > 4 && segments >= 256 && width >= 65536 && batch * width >= 2097152 && work >= 512;
     if (!grouped) return width >= 4096 && work >= 128;
     if (dimension == 2) return false;
     if (dimension == 3) return width >= 196608 && (work >= 512 || (width >= 1048576 && work >= 128));
@@ -200,6 +210,14 @@ bool use_prefix_suffix_augmented(uint64_t batch, uint64_t dimension, uint64_t le
     const uint64_t d = dimension * (1 + lead_lag) + time_aug, n = (length - 1) * (1 + lead_lag);
     if (!cuda && d >= 5)
         return d <= 8 && n >= 64 && tensor_width(d, degree, n, n >= 128 ? 1ULL << 23 : 1ULL << 20) > 4096;
+    if (cuda && batch >= 2 && batch <= 32) {
+        if constexpr (std::is_same_v<T, double>) {
+            if (degree == 4 && d >= 5 && n >= 128) return true;
+            if (d == 4 && degree == 6 && n >= 256) return true;
+        } else if (backward && lead_lag && degree == 4 && d >= 6 && n >= 192 && batch >= 16) {
+            return true;
+        }
+    }
     if (length < 65 || degree < 5) return false;
     const bool wide = d == 5 && (degree == 7 || degree == 8);
     if (wide && n >= 256) return true;
@@ -226,7 +244,7 @@ bool use_prefix_suffix_augmented(uint64_t batch, uint64_t dimension, uint64_t le
             && degree >= 6 && degree <= 8) return true;
         if (d == 3 && degree == 8) return (lead_lag && batch >= 8 && n >= 512)
             || (n >= 1024 && (!lead_lag || batch >= 4));
-        return deep || (d == 4 && degree == 5 && n >= 256);
+        return deep || (d == 4 && degree == 5 && n >= 512);
     }
     return deep || (d == 3 && degree == 6 && n >= 256 && cuda)
         || (d == 4 && degree == 5 && n >= 256 && cuda && backward);
