@@ -292,6 +292,18 @@ CPSIG_SIG_KERNEL = _bind_float_pair(
                c_int),
 )
 
+CPSIG_SIG_KERNEL_PATHS = _bind_float_pair(
+    CPSIG, "sig_kernel_paths",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_bool, c_bool,
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_int, T, c_int),
+)
+
+CPSIG_SIG_KERNEL_PATHS_BACKPROP = _bind_float_pair(
+    CPSIG, "sig_kernel_paths_backprop",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64,
+               c_bool, c_bool, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_int, T, c_int),
+)
+
 CPSIG_SIG_KERNEL_POLY = _bind_float_pair(
     CPSIG, "sig_kernel_poly",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool,

@@ -80,7 +80,7 @@ struct SmallBuf_ {
 	const Elem* data() const { return ptr; }
 };
 
-template<template<std::floating_point, uint64_t> class Op, std::floating_point T, class... Args>
+template<template<typename, uint64_t> class Op, std::floating_point T, class... Args>
 FORCE_INLINE void dispatch_dim_(uint64_t dim, Args&&... args) {
 	switch (dim) {
 	case 2:  return Op<T, 2>::run(std::forward<Args>(args)...);
@@ -890,7 +890,7 @@ void signature_horner_single_path_(const Path<T>& path, T* out, uint64_t degree,
 	}
 }
 
-template<std::floating_point T, uint64_t D>
+template<typename T, uint64_t D>
 struct CallSignatureHornerOp_ {
 	static FORCE_INLINE void run(const Path<T>& path, T* out, uint64_t degree, bool scalar_term) {
 		signature_horner_single_path_<T, D>(path, out, degree, scalar_term);
@@ -1178,7 +1178,7 @@ void signature_horner_lanes_group_(
 
 template<class Tag>
 struct SignatureHornerLanesDispatch_ {
-	template<std::floating_point T, uint64_t D>
+	template<typename T, uint64_t D>
 	struct Op {
 		static void run(
 			const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t aug_dim,
@@ -1525,7 +1525,7 @@ void sig_backprop_quadratic_path_(
 	}
 }
 
-template<std::floating_point T, uint64_t D>
+template<typename T, uint64_t D>
 struct SigBackpropQuadraticOp_ {
 	static void run(
 		const T* path, T* out, const T* sig_derivs,
@@ -1991,7 +1991,7 @@ void sig_backprop_horner_lanes_group_(
 
 template<class Tag>
 struct SigBackpropHornerLanesDispatch_ {
-	template<std::floating_point T, uint64_t D>
+	template<typename T, uint64_t D>
 	struct Op {
 		static void run(
 			const T* path, T* out, const T* sig_derivs, const T* sig,
@@ -2362,7 +2362,7 @@ void sig_backprop_single_path_(
 	}
 }
 
-template<std::floating_point T, uint64_t D>
+template<typename T, uint64_t D>
 struct SigBackpropSinglePathOp_ {
 	static FORCE_INLINE void run(
 		const T* path_ptr, T* out_ptr, const T* deriv_ptr, const T* sig_ptr,

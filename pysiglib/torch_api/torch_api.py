@@ -29,7 +29,7 @@ from ..log_sig_combine import log_sig_combine as log_sig_combine_forward
 from ..log_sig_combine import log_sig_combine_backprop
 from ..logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
 from ..logsig_to_sig_backprop import logsig_to_sig_backprop
-from ..sig_kernel import sig_kernel as sig_kernel_forward, _ensure_3d
+from ..sig_kernel import sig_kernel as sig_kernel_forward, _ensure_3d, _should_save_kernel_grid
 from ..sig_kernel_backprop import sig_kernel_backprop
 from ..sig_kernel import sig_kernel_gram as sig_kernel_gram_forward
 from ..sig_kernel_backprop import sig_kernel_gram_backprop
@@ -353,19 +353,36 @@ def _log_sig_via_combine_torch(path, degree, time_aug, lead_lag, end_time, n_job
 class SigKernel(torch.autograd.Function):
     @staticmethod
     def forward(ctx, path1, path2, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, return_grid):
+        has_saved_grid = False
         if method == "polynomial":
             result, solver_state = sig_kernel_forward(
                 path1, path2, dyadic_order=dyadic_order, method=method, order=order,
                 static_kernel=static_kernel, time_aug=time_aug,
                 lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
                 return_grid=return_grid, _return_state=True)
-        else:
+        elif return_grid:
             solver_state = sig_kernel_forward(
                 path1, path2, dyadic_order=dyadic_order, method=method, order=order,
                 static_kernel=static_kernel, time_aug=time_aug,
                 lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
                 return_grid=True)
-            result = solver_state if return_grid else solver_state[..., -1, -1]
+            result = solver_state
+            has_saved_grid = True
+        elif _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag):
+            solver_state = sig_kernel_forward(
+                path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+                static_kernel=static_kernel, time_aug=time_aug,
+                lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+                return_grid=True)
+            result = solver_state[..., -1, -1]
+            has_saved_grid = True
+        else:
+            result = sig_kernel_forward(
+                path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+                static_kernel=static_kernel, time_aug=time_aug,
+                lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+                return_grid=False)
+            solver_state = path1.new_empty((0,))
 
         ctx.save_for_backward(solver_state, path1, path2)
         ctx.batch_shape = path1.shape[:-2]
@@ -377,6 +394,7 @@ class SigKernel(torch.autograd.Function):
         ctx.lead_lag = lead_lag
         ctx.end_time = end_time
         ctx.return_grid = return_grid
+        ctx.has_saved_grid = has_saved_grid
         ctx.n_jobs = n_jobs
 
         return result
@@ -397,7 +415,7 @@ class SigKernel(torch.autograd.Function):
                 flat_k_grid = None
                 flat_state = solver_state.reshape(-1, *solver_state.shape[-4:])
             else:
-                flat_k_grid = solver_state.reshape(-1, solver_state.shape[-2], solver_state.shape[-1])
+                flat_k_grid = solver_state.reshape(-1, solver_state.shape[-2], solver_state.shape[-1]) if ctx.has_saved_grid else None
                 flat_state = None
             if ctx.return_grid:
                 flat_grad = grad_output.reshape(-1, grad_output.shape[-2], grad_output.shape[-1])
@@ -405,7 +423,7 @@ class SigKernel(torch.autograd.Function):
                 flat_grad = grad_output.reshape(-1)
         else:
             flat_path1, flat_path2, flat_grad = path1, path2, grad_output
-            flat_k_grid = None if ctx.method == "polynomial" else solver_state
+            flat_k_grid = solver_state if (ctx.method != "polynomial" and ctx.has_saved_grid) else None
             flat_state = solver_state if ctx.method == "polynomial" else None
 
         new_derivs = sig_kernel_backprop(flat_grad, flat_path1, flat_path2, dyadic_order=ctx.dyadic_order,
@@ -454,14 +472,13 @@ sig_kernel.__doc__ = sig_kernel_forward.__doc__
 class SigKernelGram(torch.autograd.Function):
     @staticmethod
     def forward(ctx, path1, path2, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid):
-        compute_grid = return_grid or method == "finite_difference"
         result = sig_kernel_gram_forward(
             path1, path2, dyadic_order=dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
             end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
-            return_grid=compute_grid)
+            return_grid=return_grid)
 
-        solver_grid = result if compute_grid else path1.new_empty((0,))
+        solver_grid = result if (return_grid and method == "finite_difference") else path1.new_empty((0,))
         ctx.save_for_backward(solver_grid, path1, path2)
         ctx.symmetric = path1 is path2
 
@@ -476,9 +493,7 @@ class SigKernelGram(torch.autograd.Function):
         ctx.max_batch = max_batch
         ctx.return_grid = return_grid
 
-        if return_grid or method == "polynomial":
-            return result
-        return result[..., -1, -1]
+        return result
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -494,7 +509,7 @@ class SigKernelGram(torch.autograd.Function):
                                          static_kernel=ctx.static_kernel,
                                          time_aug=ctx.time_aug, lead_lag=ctx.lead_lag, end_time=ctx.end_time,
                                          left_deriv=left_deriv, right_deriv=right_deriv,
-                                         k_grid=None if ctx.method == "polynomial" else solver_grid,
+                                         k_grid=solver_grid if (ctx.return_grid and ctx.method == "finite_difference") else None,
                                          n_jobs=ctx.n_jobs, return_grid=ctx.return_grid, max_batch=ctx.max_batch)
 
         return new_derivs[0], new_derivs[1], None, None, None, None, None, None, None, None, None, None

@@ -40,6 +40,13 @@ _NORMALIZE_WARNING = (
     "Affected entries will be set to NaN."
 )
 
+_NON_FINITE_WARNING = (
+    "sig_kernel produced NaN or Inf values. This is typically caused by "
+    "paths with large increments, leading to numerical overflow in the "
+    "PDE solver. Consider normalizing your paths or using a static kernel "
+    "(e.g., pysiglib.RBFKernel) to bound the inner products."
+)
+
 _SIG_KERNEL_METHODS = ("finite_difference", "polynomial")
 
 
@@ -82,12 +89,99 @@ def _safe_normalize(result, k1, k2, func_name, stacklevel=2):
 from .dtypes import (
     CPSIG_SIG_KERNEL_POLY,
     CPSIG_SIG_KERNEL,
+    CPSIG_SIG_KERNEL_PATHS,
     CUSIG_SIG_KERNEL_POLY,
     CUSIG_SIG_KERNEL,
     DTYPES,
 )
 from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
-from .static_kernels import StaticKernel, LinearKernel, Context
+from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
+
+
+_AUTO_GRAM_BUDGET_BYTES = 128 << 20
+
+
+def _builtin_static_kernel_spec(static_kernel):
+    """Return (kernel_type, kernel_param) for fused CPU static kernels, or None."""
+    if static_kernel is None or type(static_kernel) is LinearKernel:
+        return 0, 1.0
+    if type(static_kernel) is ScaledLinearKernel:
+        return 0, float(static_kernel._scale_sq)
+    if type(static_kernel) is RBFKernel:
+        return 1, float(static_kernel._one_over_sigma)
+    return None
+
+
+def _auto_gram_chunk_size(max_batch, batch1, batch2, gl1, gl2, l1, l2, dtype, need_grid):
+    """Compute a pair chunk size for gram fallbacks, capping peak temporary memory."""
+    if max_batch != -1:
+        return max_batch * max_batch
+    elem_bytes = 4 if dtype == "float32" else 8
+    gram_bytes = max(l1 - 1, 1) * max(l2 - 1, 1) * elem_bytes
+    grid_bytes = (gl1 * gl2 * elem_bytes) if need_grid else 0
+    per_pair = max(1, 2 * gram_bytes + grid_bytes)
+    chunk = max(1, _AUTO_GRAM_BUDGET_BYTES // per_pair)
+    return min(chunk, max(1, batch1 * batch2))
+
+
+def _has_non_finite(arr):
+    if isinstance(arr, np.ndarray):
+        return not np.isfinite(arr).all()
+    if arr.device.type == "cpu":
+        return not np.isfinite(arr.detach().numpy()).all()
+    return not torch.isfinite(arr).all().item()
+
+
+def _has_negative(arr):
+    if isinstance(arr, np.ndarray):
+        return bool((arr < 0).any())
+    if arr.device.type == "cpu":
+        return bool((arr.detach().numpy() < 0).any())
+    return (arr < 0).any().item()
+
+
+def _array_ptr(arr, dtype_str):
+    if isinstance(arr, np.ndarray):
+        return arr.ctypes.data_as(POINTER(DTYPES[dtype_str]))
+    return cast(arr.data_ptr(), POINTER(DTYPES[dtype_str]))
+
+
+def _alloc_cpu_array(shape, dtype_str, type_, zero=False):
+    if type_ == "numpy":
+        dt = np.float32 if dtype_str == "float32" else np.float64
+        return np.zeros(shape, dtype=dt) if zero else np.empty(shape, dtype=dt)
+    dt = torch.float32 if dtype_str == "float32" else torch.float64
+    return torch.zeros(shape, dtype=dt, device="cpu") if zero else torch.empty(shape, dtype=dt, device="cpu")
+
+
+def _maybe_transform_pair(p1, p2, symmetric, time_aug, lead_lag, end_time, n_jobs):
+    if not (time_aug or lead_lag):
+        return p1, p2
+    p1_t = transform_path(p1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    p2_t = p1_t if symmetric else transform_path(p2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    return p1_t, p2_t
+
+
+def _warn_if_non_finite(arr, stacklevel=2):
+    has_bad = _has_non_finite(arr)
+    if has_bad:
+        warnings.warn(_NON_FINITE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
+    return has_bad
+
+
+def _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag):
+    if not (isinstance(path1, torch.Tensor) and isinstance(path2, torch.Tensor) and path1.ndim >= 2 and path2.ndim >= 2):
+        return False
+    if path1.device.type == "cpu" and _builtin_static_kernel_spec(static_kernel) is not None:
+        return False
+    try:
+        do1, do2 = parse_dyadic_order(dyadic_order)
+        l1 = (2 * path1.shape[-2] - 1) if lead_lag else path1.shape[-2]
+        l2 = (2 * path2.shape[-2] - 1) if lead_lag else path2.shape[-2]
+        bsz = path1.numel() // max(1, path1.shape[-2] * path1.shape[-1])
+        return bsz * dyadic_grid_length(l1, do1) * dyadic_grid_length(l2, do2) * path1.element_size() <= _AUTO_GRAM_BUDGET_BYTES
+    except Exception:
+        return False
 
 def sig_kernel(
         path1 : Union[np.ndarray, torch.Tensor],
@@ -248,70 +342,65 @@ def sig_kernel(
             return result.data, state
         return result.data
 
-    torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
-    torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
-
-    ctx = Context()
-
-    if static_kernel is None:
-        static_kernel = LinearKernel()
-    elif not isinstance(static_kernel, StaticKernel):
+    if static_kernel is not None and not isinstance(static_kernel, StaticKernel):
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
 
-    gram = static_kernel(ctx, torch_path1, torch_path2)
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+    builtin_spec = (
+        _builtin_static_kernel_spec(static_kernel)
+        if data.device == "cpu" and method == "finite_difference" and not return_grid
+        else None
+    )
 
-    if method == "polynomial":
-        state = gram.new_empty(
-            (data.batch_size, data.length[0] - 1, data.length[1] - 1, 2, order + 1)
-        ) if _return_state else None
-        state_ptr = None if state is None else cast(
-            state.data_ptr(), POINTER(DTYPES[data.dtype]))
-
-    if method == "polynomial" and data.device == "cpu":
-        err_code = CPSIG_SIG_KERNEL_POLY[data.dtype](
-            gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
-            data.length[0], data.length[1], order, return_grid, n_jobs)
-    elif method == "polynomial":
-        err_code = CUSIG_SIG_KERNEL_POLY[data.dtype](
-            gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
-            data.length[0], data.length[1], order, return_grid)
-    elif data.device == "cpu":
-        err_code = CPSIG_SIG_KERNEL[data.dtype](
-            gram_ptr, result.data_ptr, data.batch_size, data.dimension,
-            data.length[0], data.length[1],
-            dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
+    if builtin_spec is not None:
+        k_type, k_param = builtin_spec
+        err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
+            data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
+            data.batch_size, data.batch_size, False, False,
+            data.dimension, data.length[0], data.length[1],
+            dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
     else:
-        err_code = CUSIG_SIG_KERNEL[data.dtype](
-            gram_ptr, result.data_ptr, data.batch_size, data.dimension,
-            data.length[0], data.length[1],
-            dyadic_order_1, dyadic_order_2, return_grid)
+        torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
+        torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
+
+        ctx = Context()
+        sk = LinearKernel() if static_kernel is None else static_kernel
+        gram = sk(ctx, torch_path1, torch_path2)
+        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+
+        if method == "polynomial":
+            state = gram.new_empty(
+                (data.batch_size, data.length[0] - 1, data.length[1] - 1, 2, order + 1)
+            ) if _return_state else None
+            state_ptr = None if state is None else cast(
+                state.data_ptr(), POINTER(DTYPES[data.dtype]))
+
+        if method == "polynomial" and data.device == "cpu":
+            err_code = CPSIG_SIG_KERNEL_POLY[data.dtype](
+                gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
+                data.length[0], data.length[1], order, return_grid, n_jobs)
+        elif method == "polynomial":
+            err_code = CUSIG_SIG_KERNEL_POLY[data.dtype](
+                gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
+                data.length[0], data.length[1], order, return_grid)
+        elif data.device == "cpu":
+            err_code = CPSIG_SIG_KERNEL[data.dtype](
+                gram_ptr, result.data_ptr, data.batch_size, data.dimension,
+                data.length[0], data.length[1],
+                dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
+        else:
+            err_code = CUSIG_SIG_KERNEL[data.dtype](
+                gram_ptr, result.data_ptr, data.batch_size, data.dimension,
+                data.length[0], data.length[1],
+                dyadic_order_1, dyadic_order_2, return_grid)
     if err_code:
         raise Exception(
             "Error in pysiglib.sig_kernel: "
             + err_msg(err_code, result.device))
 
-    if isinstance(result.data, np.ndarray):
-        has_bad = np.isnan(result.data).any() or np.isinf(result.data).any()
-    else:
-        has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
-
-    if has_bad:
-        warnings.warn(
-            "sig_kernel produced NaN or Inf values. This is typically caused by "
-            "paths with large increments, leading to numerical overflow in the "
-            "PDE solver. Consider normalizing your paths or using a static kernel "
-            "(e.g., pysiglib.RBFKernel) to bound the inner products.",
-            RuntimeWarning,
-            stacklevel=2
-        )
+    has_bad = _warn_if_non_finite(result.data, stacklevel=2)
 
     if path1 is path2 and not has_bad and not return_grid:
-        if isinstance(result.data, np.ndarray):
-            has_neg = (result.data < 0).any()
-        else:
-            has_neg = (result.data < 0).any().item()
-        if has_neg:
+        if _has_negative(result.data):
             warnings.warn(
                 "sig_kernel produced negative K(X, X) values."
                 "This is typically caused by PDE-solver instability at large "
@@ -493,6 +582,9 @@ def sig_kernel_gram(
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
 
+    if static_kernel is not None and not isinstance(static_kernel, StaticKernel):
+        raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
+
     batch_shape_1 = tuple(path1.shape[:-2])
     batch_shape_2 = batch_shape_1 if symmetric else tuple(path2.shape[:-2])
 
@@ -501,28 +593,50 @@ def sig_kernel_gram(
 
     data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"], False)
 
-    # Use torch for simplicity
+    batch1 = data.data[0].batch_size
+    batch2 = data.data[1].batch_size
+    out_shape = batch_shape_1 + batch_shape_2
+
+    if data.device == "cpu" and method == "finite_difference" and not return_grid:
+        builtin_spec = _builtin_static_kernel_spec(static_kernel)
+        if builtin_spec is not None:
+            k_type, k_param = builtin_spec
+            res = _alloc_cpu_array((batch1, batch2), data.dtype, data.type_)
+            if batch1 > 0 and batch2 > 0:
+                p1_arr, p2_arr = _maybe_transform_pair(
+                    data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
+                err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
+                    _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
+                    _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
+                    p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
+                    do1, do2, k_type, k_param, n_jobs)
+                if err_code:
+                    raise Exception("Error in pysiglib.sig_kernel_gram: " + err_msg(err_code, data.device))
+                _warn_if_non_finite(res, stacklevel=2)
+                if normalize:
+                    d1 = sig_kernel(p1_arr, p1_arr, dyadic_order=dyadic_order, method=method,
+                                    static_kernel=static_kernel, n_jobs=n_jobs)
+                    d2 = d1 if symmetric else sig_kernel(
+                        p2_arr, p2_arr, dyadic_order=dyadic_order, method=method,
+                        static_kernel=static_kernel, n_jobs=n_jobs)
+                    res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
+            return res.reshape(out_shape) if out_shape else res.squeeze()
+
+    # Use torch for fallback paths (CUDA, return_grid=True, polynomial, custom static kernels)
     path1 = torch.as_tensor(data.path[0])
     path2 = torch.as_tensor(data.path[1])
 
-    batch1 = path1.shape[0]
-    batch2 = path2.shape[0]
-
-    if max_batch == -1:
-        max_batch = max(batch1, batch2)
+    gl1 = dyadic_grid_length(data.length[0], do1) if method == "finite_difference" else data.length[0]
+    gl2 = dyadic_grid_length(data.length[1], do2) if method == "finite_difference" else data.length[1]
 
     ####################################
     # Now run computation in batches
     ####################################
 
-    if return_grid:
-        gl1 = dyadic_grid_length(data.length[0], do1)
-        gl2 = dyadic_grid_length(data.length[1], do2)
-
     if symmetric:
         # Symmetric case: only compute upper triangle pairs, mirror to lower.
-        # Cannot mirror grids when dyadic orders differ (gl1 != gl2), so fall through.
-        if return_grid and gl1 != gl2:
+        # When dyadic orders differ, K(x_i, x_j) != K(x_j, x_i) so fall through.
+        if do1 != do2:
             symmetric = False
 
     if symmetric:
@@ -538,7 +652,8 @@ def sig_kernel_gram(
     else:
         res = torch.empty(batch1, batch2, dtype=path1.dtype, device=path1.device)
 
-    chunk_size = max_batch * max_batch
+    chunk_size = _auto_gram_chunk_size(
+        max_batch, batch1, batch2, gl1, gl2, data.length[0], data.length[1], data.dtype, return_grid)
     for start in range(0, idx_i.shape[0], chunk_size):
         end = min(start + chunk_size, idx_i.shape[0])
         ci = idx_i[start:end]
@@ -566,7 +681,6 @@ def sig_kernel_gram(
                         end_time=end_time, n_jobs=n_jobs) if not symmetric else d1
         res = _safe_normalize(res, d1.unsqueeze(1), d2.unsqueeze(0), "sig_kernel_gram(normalize=True)")
 
-    out_shape = batch_shape_1 + batch_shape_2
     if return_grid:
         out_shape = out_shape + (res.shape[-2], res.shape[-1])
     res = res.reshape(out_shape) if out_shape else res.squeeze()
