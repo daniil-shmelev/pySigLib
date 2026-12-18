@@ -29,13 +29,7 @@ from ..log_sig_combine import log_sig_combine as log_sig_combine_forward
 from ..log_sig_combine import log_sig_combine_backprop
 from ..logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
 from ..logsig_to_sig_backprop import logsig_to_sig_backprop
-from ..sig_kernel import (
-    sig_kernel as sig_kernel_forward,
-    _ensure_3d,
-    _builtin_static_kernel_spec,
-    _AUTO_GRAM_BUDGET_BYTES,
-)
-from ..param_checks import parse_dyadic_order, dyadic_grid_length
+from ..sig_kernel import sig_kernel as sig_kernel_forward, _ensure_3d, _should_save_kernel_grid
 from ..sig_kernel_backprop import sig_kernel_backprop
 from ..sig_kernel import sig_kernel_gram as sig_kernel_gram_forward
 from ..sig_kernel_backprop import sig_kernel_gram_backprop
@@ -374,39 +368,21 @@ class SigKernel(torch.autograd.Function):
                 return_grid=True)
             result = solver_state
             has_saved_grid = True
+        elif _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag):
+            solver_state = sig_kernel_forward(
+                path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+                static_kernel=static_kernel, time_aug=time_aug,
+                lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+                return_grid=True)
+            result = solver_state[..., -1, -1]
+            has_saved_grid = True
         else:
-            use_fused_cpu = (
-                isinstance(path1, torch.Tensor)
-                and path1.device.type == "cpu"
-                and _builtin_static_kernel_spec(static_kernel) is not None
-            )
-            save_grid = False
-            if not use_fused_cpu and isinstance(path1, torch.Tensor) and isinstance(path2, torch.Tensor) and path1.ndim >= 2 and path2.ndim >= 2:
-                try:
-                    do1, do2 = parse_dyadic_order(dyadic_order)
-                    l1 = (2 * path1.shape[-2] - 1) if lead_lag else path1.shape[-2]
-                    l2 = (2 * path2.shape[-2] - 1) if lead_lag else path2.shape[-2]
-                    dl1 = dyadic_grid_length(l1, do1)
-                    dl2 = dyadic_grid_length(l2, do2)
-                    bsz = path1.numel() // max(1, path1.shape[-2] * path1.shape[-1])
-                    save_grid = bsz * dl1 * dl2 * path1.element_size() <= _AUTO_GRAM_BUDGET_BYTES
-                except Exception:
-                    save_grid = False
-            if save_grid:
-                solver_state = sig_kernel_forward(
-                    path1, path2, dyadic_order=dyadic_order, method=method, order=order,
-                    static_kernel=static_kernel, time_aug=time_aug,
-                    lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
-                    return_grid=True)
-                result = solver_state[..., -1, -1]
-                has_saved_grid = True
-            else:
-                result = sig_kernel_forward(
-                    path1, path2, dyadic_order=dyadic_order, method=method, order=order,
-                    static_kernel=static_kernel, time_aug=time_aug,
-                    lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
-                    return_grid=False)
-                solver_state = path1.new_empty((0,))
+            result = sig_kernel_forward(
+                path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+                static_kernel=static_kernel, time_aug=time_aug,
+                lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
+                return_grid=False)
+            solver_state = path1.new_empty((0,))
 
         ctx.save_for_backward(solver_state, path1, path2)
         ctx.batch_shape = path1.shape[:-2]

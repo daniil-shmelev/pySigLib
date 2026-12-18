@@ -40,6 +40,13 @@ _NORMALIZE_WARNING = (
     "Affected entries will be set to NaN."
 )
 
+_NON_FINITE_WARNING = (
+    "sig_kernel produced NaN or Inf values. This is typically caused by "
+    "paths with large increments, leading to numerical overflow in the "
+    "PDE solver. Consider normalizing your paths or using a static kernel "
+    "(e.g., pysiglib.RBFKernel) to bound the inner products."
+)
+
 _SIG_KERNEL_METHODS = ("finite_difference", "polynomial")
 
 
@@ -137,6 +144,44 @@ def _array_ptr(arr, dtype_str):
     if isinstance(arr, np.ndarray):
         return arr.ctypes.data_as(POINTER(DTYPES[dtype_str]))
     return cast(arr.data_ptr(), POINTER(DTYPES[dtype_str]))
+
+
+def _alloc_cpu_array(shape, dtype_str, type_, zero=False):
+    if type_ == "numpy":
+        dt = np.float32 if dtype_str == "float32" else np.float64
+        return np.zeros(shape, dtype=dt) if zero else np.empty(shape, dtype=dt)
+    dt = torch.float32 if dtype_str == "float32" else torch.float64
+    return torch.zeros(shape, dtype=dt, device="cpu") if zero else torch.empty(shape, dtype=dt, device="cpu")
+
+
+def _maybe_transform_pair(p1, p2, symmetric, time_aug, lead_lag, end_time, n_jobs):
+    if not (time_aug or lead_lag):
+        return p1, p2
+    p1_t = transform_path(p1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    p2_t = p1_t if symmetric else transform_path(p2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    return p1_t, p2_t
+
+
+def _warn_if_non_finite(arr, stacklevel=2):
+    has_bad = _has_non_finite(arr)
+    if has_bad:
+        warnings.warn(_NON_FINITE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
+    return has_bad
+
+
+def _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag):
+    if not (isinstance(path1, torch.Tensor) and isinstance(path2, torch.Tensor) and path1.ndim >= 2 and path2.ndim >= 2):
+        return False
+    if path1.device.type == "cpu" and _builtin_static_kernel_spec(static_kernel) is not None:
+        return False
+    try:
+        do1, do2 = parse_dyadic_order(dyadic_order)
+        l1 = (2 * path1.shape[-2] - 1) if lead_lag else path1.shape[-2]
+        l2 = (2 * path2.shape[-2] - 1) if lead_lag else path2.shape[-2]
+        bsz = path1.numel() // max(1, path1.shape[-2] * path1.shape[-1])
+        return bsz * dyadic_grid_length(l1, do1) * dyadic_grid_length(l2, do2) * path1.element_size() <= _AUTO_GRAM_BUDGET_BYTES
+    except Exception:
+        return False
 
 def sig_kernel(
         path1 : Union[np.ndarray, torch.Tensor],
@@ -352,17 +397,7 @@ def sig_kernel(
             "Error in pysiglib.sig_kernel: "
             + err_msg(err_code, result.device))
 
-    has_bad = _has_non_finite(result.data)
-
-    if has_bad:
-        warnings.warn(
-            "sig_kernel produced NaN or Inf values. This is typically caused by "
-            "paths with large increments, leading to numerical overflow in the "
-            "PDE solver. Consider normalizing your paths or using a static kernel "
-            "(e.g., pysiglib.RBFKernel) to bound the inner products.",
-            RuntimeWarning,
-            stacklevel=2
-        )
+    has_bad = _warn_if_non_finite(result.data, stacklevel=2)
 
     if path1 is path2 and not has_bad and not return_grid:
         if _has_negative(result.data):
@@ -566,54 +601,25 @@ def sig_kernel_gram(
         builtin_spec = _builtin_static_kernel_spec(static_kernel)
         if builtin_spec is not None:
             k_type, k_param = builtin_spec
-            if data.type_ == "numpy":
-                np_dtype = np.float32 if data.dtype == "float32" else np.float64
-                res = np.empty((batch1, batch2), dtype=np_dtype)
-            else:
-                pt_dtype = torch.float32 if data.dtype == "float32" else torch.float64
-                res = torch.empty((batch1, batch2), dtype=pt_dtype, device="cpu")
-
+            res = _alloc_cpu_array((batch1, batch2), data.dtype, data.type_)
             if batch1 > 0 and batch2 > 0:
-                p1_arr = data.path[0]
-                p2_arr = data.path[1]
-                if time_aug or lead_lag:
-                    p1_arr = transform_path(p1_arr, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-                    p2_arr = p1_arr if symmetric else transform_path(
-                        p2_arr, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-
+                p1_arr, p2_arr = _maybe_transform_pair(
+                    data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
                 err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
-                    _array_ptr(p1_arr, data.dtype),
-                    _array_ptr(p2_arr, data.dtype),
-                    _array_ptr(res, data.dtype),
-                    batch1, batch2, True, (symmetric and do1 == do2),
+                    _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
+                    _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
                     p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
                     do1, do2, k_type, k_param, n_jobs)
                 if err_code:
-                    raise Exception(
-                        "Error in pysiglib.sig_kernel_gram: "
-                        + err_msg(err_code, data.device))
-
-                if _has_non_finite(res):
-                    warnings.warn(
-                        "sig_kernel produced NaN or Inf values. This is typically caused by "
-                        "paths with large increments, leading to numerical overflow in the "
-                        "PDE solver. Consider normalizing your paths or using a static kernel "
-                        "(e.g., pysiglib.RBFKernel) to bound the inner products.",
-                        RuntimeWarning,
-                        stacklevel=2
-                    )
-
+                    raise Exception("Error in pysiglib.sig_kernel_gram: " + err_msg(err_code, data.device))
+                _warn_if_non_finite(res, stacklevel=2)
                 if normalize:
                     d1 = sig_kernel(p1_arr, p1_arr, dyadic_order=dyadic_order, method=method,
                                     static_kernel=static_kernel, n_jobs=n_jobs)
                     d2 = d1 if symmetric else sig_kernel(
                         p2_arr, p2_arr, dyadic_order=dyadic_order, method=method,
                         static_kernel=static_kernel, n_jobs=n_jobs)
-                    if data.type_ == "numpy":
-                        res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
-                    else:
-                        res = _safe_normalize(res, d1.unsqueeze(1), d2.unsqueeze(0), "sig_kernel_gram(normalize=True)")
-
+                    res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
             return res.reshape(out_shape) if out_shape else res.squeeze()
 
     # Use torch for fallback paths (CUDA, return_grid=True, polynomial, custom static kernels)
