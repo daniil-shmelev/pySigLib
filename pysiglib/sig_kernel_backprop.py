@@ -24,8 +24,8 @@ from .transform_path import transform_path
 from .transform_path_backprop import transform_path_backprop
 from .sig_kernel import (
     sig_kernel, _ensure_3d, _parse_sig_kernel_method,
-    _builtin_static_kernel_spec, _auto_gram_chunk_size, _array_ptr,
-    _alloc_cpu_array, _maybe_transform_pair,
+    _builtin_static_kernel_spec, _use_fused_sig_kernel_paths,
+    _auto_gram_chunk_size, _array_ptr, _alloc_array, _maybe_transform_pair,
 )
 from .param_checks import check_type, check_n_jobs, dyadic_grid_length
 from .error_codes import err_msg
@@ -38,6 +38,7 @@ from .dtypes import (
     CUSIG_SIG_KERNEL,
     CUSIG_SIG_KERNEL_POLY_BACKPROP,
     CUSIG_SIG_KERNEL_BACKPROP,
+    CUSIG_SIG_KERNEL_PATHS_BACKPROP,
 )
 from .data_handlers import (
     MultiplePathInputHandler, ScalarInputHandler, GridOutputHandler,
@@ -45,22 +46,32 @@ from .data_handlers import (
 )
 from .static_kernels import StaticKernel, LinearKernel, Context
 
-def _fused_sig_kernel_paths_backprop_cpu(
+def _fused_sig_kernel_paths_backprop(
         p1_arr, p2_arr, derivs_ptr, batch1, batch2, is_gram, symmetric,
-        do1, do2, k_type, k_param, dtype_str, type_,
+        do1, do2, k_type, k_param, dtype_str, type_, device,
         left_deriv, right_deriv, time_aug, lead_lag, end_time, n_jobs, func_name
 ):
-    ld = _alloc_cpu_array(p1_arr.shape, dtype_str, type_) if left_deriv else None
-    rd = _alloc_cpu_array(p2_arr.shape, dtype_str, type_) if right_deriv else None
-    err_code = CPSIG_SIG_KERNEL_PATHS_BACKPROP[dtype_str](
-        _array_ptr(p1_arr, dtype_str), _array_ptr(p2_arr, dtype_str), derivs_ptr,
-        _array_ptr(ld, dtype_str) if left_deriv else None,
-        _array_ptr(rd, dtype_str) if right_deriv else None,
-        batch1, batch2, is_gram, symmetric,
-        p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
-        do1, do2, k_type, k_param, n_jobs)
+    out_dev = p1_arr.device if type_ == "torch" else "cpu"
+    ld = _alloc_array(p1_arr.shape, dtype_str, type_, device=out_dev) if left_deriv else None
+    rd = _alloc_array(p2_arr.shape, dtype_str, type_, device=out_dev) if right_deriv else None
+    if device == "cpu":
+        err_code = CPSIG_SIG_KERNEL_PATHS_BACKPROP[dtype_str](
+            _array_ptr(p1_arr, dtype_str), _array_ptr(p2_arr, dtype_str), derivs_ptr,
+            _array_ptr(ld, dtype_str) if left_deriv else None,
+            _array_ptr(rd, dtype_str) if right_deriv else None,
+            batch1, batch2, is_gram, symmetric,
+            p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
+            do1, do2, k_type, k_param, n_jobs)
+    else:
+        err_code = CUSIG_SIG_KERNEL_PATHS_BACKPROP[dtype_str](
+            _array_ptr(p1_arr, dtype_str), _array_ptr(p2_arr, dtype_str), derivs_ptr,
+            _array_ptr(ld, dtype_str) if left_deriv else None,
+            _array_ptr(rd, dtype_str) if right_deriv else None,
+            batch1, batch2, is_gram, symmetric,
+            p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
+            do1, do2, k_type, k_param)
     if err_code:
-        raise Exception("Error in pysiglib." + func_name + ": " + err_msg(err_code, "cpu"))
+        raise Exception("Error in pysiglib." + func_name + ": " + err_msg(err_code, device))
     if lead_lag or time_aug:
         ld = transform_path_backprop(ld, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if left_deriv else None
         rd = transform_path_backprop(rd, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if right_deriv else None
@@ -306,14 +317,16 @@ def sig_kernel_backprop(
     if static_kernel is not None and not isinstance(static_kernel, StaticKernel):
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
 
-    if data.device == "cpu" and method == "finite_difference" and not return_grid and k_grid is None:
+    if method == "finite_difference" and not return_grid and k_grid is None:
         builtin_spec = _builtin_static_kernel_spec(static_kernel)
-        if builtin_spec is not None:
-            return _fused_sig_kernel_paths_backprop_cpu(
+        if builtin_spec is not None and _use_fused_sig_kernel_paths(
+            data.device, data.dimension, dyadic_order_1, dyadic_order_2, False, data.dtype, builtin_spec[0]
+        ):
+            return _fused_sig_kernel_paths_backprop(
                 data.path[0], data.path[1], derivs_data.data_ptr,
                 data.batch_size, data.batch_size, False, False,
                 dyadic_order_1, dyadic_order_2, builtin_spec[0], builtin_spec[1],
-                data.dtype, data.type_, left_deriv, right_deriv,
+                data.dtype, data.type_, data.device, left_deriv, right_deriv,
                 time_aug, lead_lag, end_time, n_jobs, "sig_kernel_backprop")
 
     torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))  # Avoids data copy
@@ -538,9 +551,11 @@ def sig_kernel_gram_backprop(
     batch1 = data.data[0].batch_size
     batch2 = data.data[1].batch_size
 
-    if data.device == "cpu" and method == "finite_difference" and not return_grid and k_grid is None:
+    if method == "finite_difference" and not return_grid and k_grid is None:
         builtin_spec = _builtin_static_kernel_spec(static_kernel)
-        if builtin_spec is not None:
+        if builtin_spec is not None and _use_fused_sig_kernel_paths(
+            data.device, data.dimension, do1, do2, True, data.dtype, builtin_spec[0]
+        ):
             derivs_data = ScalarInputHandler(derivs, True, "derivs")
             if not (derivs_data.type_ == data.type_ and derivs_data.device == data.device):
                 raise ValueError("derivs, path1 and path2 must all be numpy arrays or all torch tensors on the same device")
@@ -549,16 +564,17 @@ def sig_kernel_gram_backprop(
             if derivs_data.batch_size != batch1 * batch2:
                 raise ValueError("derivs shape does not match batch sizes of path1 and path2")
 
+            out_dev = data.path[0].device if data.type_ == "torch" else "cpu"
             if batch1 == 0 or batch2 == 0:
-                ld = _alloc_cpu_array((*batch_shape_1, data.data[0].data_length, data.data[0].data_dimension), data.dtype, data.type_, zero=True) if left_deriv else None
-                rd = _alloc_cpu_array((*batch_shape_2, data.data[1].data_length, data.data[1].data_dimension), data.dtype, data.type_, zero=True) if right_deriv else None
+                ld = _alloc_array((*batch_shape_1, data.data[0].data_length, data.data[0].data_dimension), data.dtype, data.type_, device=out_dev, zero=True) if left_deriv else None
+                rd = _alloc_array((*batch_shape_2, data.data[1].data_length, data.data[1].data_dimension), data.dtype, data.type_, device=out_dev, zero=True) if right_deriv else None
                 return ld, rd
 
             p1_arr, p2_arr = _maybe_transform_pair(
                 data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
-            ld, rd = _fused_sig_kernel_paths_backprop_cpu(
+            ld, rd = _fused_sig_kernel_paths_backprop(
                 p1_arr, p2_arr, derivs_data.data_ptr, batch1, batch2, True, (symmetric and do1 == do2),
-                do1, do2, builtin_spec[0], builtin_spec[1], data.dtype, data.type_,
+                do1, do2, builtin_spec[0], builtin_spec[1], data.dtype, data.type_, data.device,
                 left_deriv, right_deriv, time_aug, lead_lag, end_time, n_jobs, "sig_kernel_gram_backprop")
             if ld is not None:
                 ld = ld.reshape(*batch_shape_1, *ld.shape[-2:])
@@ -568,7 +584,7 @@ def sig_kernel_gram_backprop(
 
     derivs = torch.as_tensor(derivs)
 
-    # Use torch for fallback paths (CUDA, return_grid=True, explicit k_grid, polynomial, custom static kernels)
+    # Use torch for fallback paths (large-dimension CUDA, return_grid=True, explicit k_grid, polynomial, custom static kernels)
     path1 = torch.as_tensor(data.path[0])
     path2 = torch.as_tensor(data.path[1])
     if k_grid is not None:
@@ -645,7 +661,7 @@ def sig_kernel_gram_backprop(
                 elif method == "polynomial":
                     k_t = None
                 elif can_transpose_k:
-                    k_t = k[off].transpose(-2, -1)
+                    k_t = k[off].transpose(-2, -1).contiguous()
                 else:
                     k_t = sig_kernel(
                         path1_t, path2_t, dyadic_order=dyadic_order, method=method, order=order,

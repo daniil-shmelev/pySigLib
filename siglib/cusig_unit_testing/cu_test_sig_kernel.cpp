@@ -625,6 +625,91 @@ TEST(sigKernelBackpropGridTest, ManualTest) {
         EXPECT_TRUE(abs(true_[i] - out_grid[i]) < EPSILON);
 }
 
+TEST(sigKernelPathsCudaTest, LinearAndRbfForwardAndFiniteDiffBackprop) {
+    const uint64_t B1 = 3, B2 = 2, L1 = 6, L2 = 5, D = 3;
+    std::vector<double> p1(B1 * L1 * D), p2(B2 * L2 * D);
+    for (uint64_t i = 0; i < p1.size(); ++i) p1[i] = 0.15 * std::sin(0.37 * i + 0.5);
+    for (uint64_t i = 0; i < p2.size(); ++i) p2[i] = 0.15 * std::cos(0.41 * i + 0.2);
+
+    double *d_p1 = nullptr, *d_p2 = nullptr, *d_out = nullptr, *d_der = nullptr, *d_g1 = nullptr, *d_g2 = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_p1, p1.size() * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_p2, p2.size() * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_out, B1 * B1 * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_der, B1 * B1 * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_g1, p1.size() * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_g2, p1.size() * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_p1, p1.data(), p1.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_p2, p2.data(), p2.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+
+    std::vector<double> der_asym(B1 * B2), der_sym(B1 * B1);
+    for (uint64_t i = 0; i < der_asym.size(); ++i) der_asym[i] = 0.25 * (static_cast<int>(i % 5) - 2);
+    for (uint64_t i = 0; i < der_sym.size(); ++i) der_sym[i] = 0.2 * (static_cast<int>(i % 7) - 3);
+
+    const double eps = 1e-6;
+    for (int ktype : { 0, 1 }) {
+        const double param = (ktype == 0) ? 0.64 : 1.25;
+        for (uint64_t do1 : { uint64_t(0), uint64_t(1), uint64_t(2) }) {
+            // Asymmetric Gram forward + backward finite-diff check
+            ASSERT_EQ(cudaMemcpy(d_p1, p1.data(), p1.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(d_p2, p2.data(), p2.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(d_der, der_asym.data(), der_asym.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(sig_kernel_paths_backprop_cuda_d(
+                d_p1, d_p2, d_der, d_g1, d_g2, B1, B2, true, false, D, L1, L2, do1, do1, ktype, param), 0);
+            std::vector<double> g1(p1.size()), g2(p2.size());
+            ASSERT_EQ(cudaMemcpy(g1.data(), d_g1, g1.size() * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(g2.data(), d_g2, g2.size() * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+
+            auto eval_loss = [&](const std::vector<double>& x, const std::vector<double>& y, bool sym, const std::vector<double>& w) {
+                const uint64_t b2 = sym ? B1 : B2, l2 = sym ? L1 : L2;
+                EXPECT_EQ(cudaMemcpy(d_p1, x.data(), x.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+                if (!sym) EXPECT_EQ(cudaMemcpy(d_p2, y.data(), y.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+                EXPECT_EQ(sig_kernel_paths_cuda_d(
+                    d_p1, sym ? d_p1 : d_p2, d_out, B1, b2, true, sym, D, L1, l2, do1, do1, ktype, param), 0);
+                std::vector<double> out(B1 * b2);
+                EXPECT_EQ(cudaMemcpy(out.data(), d_out, out.size() * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+                double s = 0.0;
+                for (uint64_t i = 0; i < out.size(); ++i) s += out[i] * w[i];
+                return s;
+            };
+
+            for (uint64_t idx : { uint64_t(0), uint64_t(7), uint64_t(p1.size() - 1) }) {
+                auto xp = p1, xm = p1;
+                xp[idx] += eps; xm[idx] -= eps;
+                const double fd = (eval_loss(xp, p2, false, der_asym) - eval_loss(xm, p2, false, der_asym)) / (2.0 * eps);
+                EXPECT_NEAR(g1[idx], fd, 1e-6);
+            }
+            for (uint64_t idx : { uint64_t(0), uint64_t(5), uint64_t(p2.size() - 1) }) {
+                auto yp = p2, ym = p2;
+                yp[idx] += eps; ym[idx] -= eps;
+                const double fd = (eval_loss(p1, yp, false, der_asym) - eval_loss(p1, ym, false, der_asym)) / (2.0 * eps);
+                EXPECT_NEAR(g2[idx], fd, 1e-6);
+            }
+
+            // Symmetric Gram forward + backward finite-diff check (asymmetric upstream derivs)
+            ASSERT_EQ(cudaMemcpy(d_p1, p1.data(), p1.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(d_der, der_sym.data(), der_sym.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(sig_kernel_paths_backprop_cuda_d(
+                d_p1, d_p1, d_der, d_g1, d_g2, B1, B1, true, true, D, L1, L1, do1, do1, ktype, param), 0);
+            std::vector<double> sg1(p1.size()), sg2(p1.size());
+            ASSERT_EQ(cudaMemcpy(sg1.data(), d_g1, sg1.size() * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(sg2.data(), d_g2, sg2.size() * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (uint64_t idx : { uint64_t(0), uint64_t(11), uint64_t(p1.size() - 1) }) {
+                auto xp = p1, xm = p1;
+                xp[idx] += eps; xm[idx] -= eps;
+                const double fd = (eval_loss(xp, xp, true, der_sym) - eval_loss(xm, xm, true, der_sym)) / (2.0 * eps);
+                EXPECT_NEAR(sg1[idx] + sg2[idx], fd, 1e-6);
+            }
+        }
+    }
+
+    // Argument validation
+    EXPECT_EQ(sig_kernel_paths_cuda_d(d_p1, d_p2, d_out, B1, B2, true, false, 0, L1, L2, 0, 0, 0, 1.0), 2);
+    EXPECT_EQ(sig_kernel_paths_cuda_d(d_p1, d_p2, d_out, B1, B2, true, false, D, L1, L2, 0, 0, 2, 1.0), 2);
+    EXPECT_EQ(sig_kernel_paths_cuda_d(d_p1, d_p2, d_out, B1, B2, true, false, D, L1, L2, 0, 0, 1, 0.0), 2);
+
+    cudaFree(d_p1); cudaFree(d_p2); cudaFree(d_out); cudaFree(d_der); cudaFree(d_g1); cudaFree(d_g2);
+}
+
 TEST(transformPathForwardCudaTest, TimeAugTest) {
     auto f = transform_path_cuda_d;
     uint64_t dimension = 2, length = 3;
