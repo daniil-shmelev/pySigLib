@@ -29,6 +29,10 @@ HWY_EXPORT_T(sig_kernel_f, sig_kernel_<float>);
 HWY_EXPORT_T(sig_kernel_d, sig_kernel_<double>);
 HWY_EXPORT_T(sig_kernel_backprop_f, batch_sig_kernel_backprop_<float>);
 HWY_EXPORT_T(sig_kernel_backprop_d, batch_sig_kernel_backprop_<double>);
+HWY_EXPORT_T(sig_kernel_paths_f, sig_kernel_paths_<float>);
+HWY_EXPORT_T(sig_kernel_paths_d, sig_kernel_paths_<double>);
+HWY_EXPORT_T(sig_kernel_paths_backprop_f, sig_kernel_paths_backprop_<float>);
+HWY_EXPORT_T(sig_kernel_paths_backprop_d, sig_kernel_paths_backprop_<double>);
 
 extern "C" {
 
@@ -48,6 +52,22 @@ extern "C" {
 
 	CPSIG_API int sig_kernel_backprop_d(const double* gram, double* out, const double* derivs, const double* k_grid, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs) noexcept {
 		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_kernel_backprop_d)(gram, out, derivs, k_grid, batch_size, dimension, length1, length2, dyadic_order_1, dyadic_order_2, return_grid, n_jobs));
+	}
+
+	CPSIG_API int sig_kernel_paths_f(const float* path1, const float* path2, float* out, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, float kernel_param, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_kernel_paths_f)(path1, path2, out, batch1, batch2, is_gram, symmetric, dimension, length1, length2, dyadic_order_1, dyadic_order_2, kernel_type, kernel_param, n_jobs));
+	}
+
+	CPSIG_API int sig_kernel_paths_d(const double* path1, const double* path2, double* out, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, double kernel_param, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_kernel_paths_d)(path1, path2, out, batch1, batch2, is_gram, symmetric, dimension, length1, length2, dyadic_order_1, dyadic_order_2, kernel_type, kernel_param, n_jobs));
+	}
+
+	CPSIG_API int sig_kernel_paths_backprop_f(const float* path1, const float* path2, const float* derivs, float* grad1, float* grad2, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, float kernel_param, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_kernel_paths_backprop_f)(path1, path2, derivs, grad1, grad2, batch1, batch2, is_gram, symmetric, dimension, length1, length2, dyadic_order_1, dyadic_order_2, kernel_type, kernel_param, n_jobs));
+	}
+
+	CPSIG_API int sig_kernel_paths_backprop_d(const double* path1, const double* path2, const double* derivs, double* grad1, double* grad2, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, double kernel_param, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_kernel_paths_backprop_d)(path1, path2, derivs, grad1, grad2, batch1, batch2, is_gram, symmetric, dimension, length1, length2, dyadic_order_1, dyadic_order_2, kernel_type, kernel_param, n_jobs));
 	}
 }
 

@@ -652,6 +652,30 @@ extern "C" {
 	[[nodiscard]] CPSIG_API int sig_kernel_f(const float* gram, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid = false, int n_jobs = 1) noexcept;
 	/** @copydoc sig_kernel_f */
 	[[nodiscard]] CPSIG_API int sig_kernel_d(const double* gram, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid = false, int n_jobs = 1) noexcept;
+
+	/**
+	* @brief Computes paired or Gram-matrix signature kernels directly from paths for built-in static kernels.
+	*
+	* @param path1 Pointer to first batch of paths (row-major), size = `batch1 * length1 * dimension`.
+	* @param path2 Pointer to second batch of paths (row-major), size = `batch2 * length2 * dimension`.
+	* @param out Pointer to output buffer: size `batch1` if `!is_gram`, or `batch1 * batch2` if `is_gram`.
+	* @param batch1 Batch size of `path1`.
+	* @param batch2 Batch size of `path2`.
+	* @param is_gram If true, computes all-pairs Gram matrix `(batch1, batch2)`; otherwise paired `(batch1,)`.
+	* @param symmetric If true (only valid when `is_gram`), exploits `path1 == path2` symmetry.
+	* @param dimension Dimension of the paths.
+	* @param length1 Length of `path1`.
+	* @param length2 Length of `path2`.
+	* @param dyadic_order_1 Dyadic refinement for `path1`.
+	* @param dyadic_order_2 Dyadic refinement for `path2`.
+	* @param kernel_type Built-in static kernel id: 0 = linear/scaled-linear (`kernel_param = scale^2`), 1 = RBF (`kernel_param = 1/sigma`).
+	* @param kernel_param Scalar parameter for the static kernel.
+	* @param n_jobs Number of threads (1 = serial, -1 = all available).
+	* @return Status code (0 = success).
+	*/
+	[[nodiscard]] CPSIG_API int sig_kernel_paths_f(const float* path1, const float* path2, float* out, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, float kernel_param, int n_jobs = 1) noexcept;
+	/** @copydoc sig_kernel_paths_f */
+	[[nodiscard]] CPSIG_API int sig_kernel_paths_d(const double* path1, const double* path2, double* out, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, double kernel_param, int n_jobs = 1) noexcept;
 	/** @} */
 
 	/** @defgroup polynomial_sig_kernel_functions Polynomial signature kernel functions
@@ -799,6 +823,32 @@ extern "C" {
 	[[nodiscard]] CPSIG_API int sig_kernel_backprop_f(const float* gram, float* out, const float* derivs, const float* k_grid, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid = false, int n_jobs = 1) noexcept;
 	/** @copydoc sig_kernel_backprop_f */
 	[[nodiscard]] CPSIG_API int sig_kernel_backprop_d(const double* gram, double* out, const double* derivs, const double* k_grid, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid = false, int n_jobs = 1) noexcept;
+
+	/**
+	* @brief Fused backpropagation through paired or Gram-matrix signature kernels directly to path gradients.
+	*
+	* @param path1 Pointer to first batch of paths, size = `batch1 * length1 * dimension`.
+	* @param path2 Pointer to second batch of paths, size = `batch2 * length2 * dimension`.
+	* @param derivs Pointer to upstream scalar derivatives: size `batch1` if `!is_gram`, or `batch1 * batch2` if `is_gram`.
+	* @param grad1 Optional output buffer for `path1` gradients (nullable if not needed), size = `batch1 * length1 * dimension`.
+	* @param grad2 Optional output buffer for `path2` gradients (nullable if not needed), size = `batch2 * length2 * dimension`.
+	* @param batch1 Batch size of `path1`.
+	* @param batch2 Batch size of `path2`.
+	* @param is_gram If true, backpropagates through the `(batch1, batch2)` Gram matrix; otherwise paired `(batch1,)`.
+	* @param symmetric If true (only valid when `is_gram` and `dyadic_order_1 == dyadic_order_2`), exploits `path1 == path2` symmetry.
+	* @param dimension Dimension of the paths.
+	* @param length1 Length of `path1`.
+	* @param length2 Length of `path2`.
+	* @param dyadic_order_1 Dyadic refinement for `path1`.
+	* @param dyadic_order_2 Dyadic refinement for `path2`.
+	* @param kernel_type Built-in static kernel id: 0 = linear/scaled-linear (`kernel_param = scale^2`), 1 = RBF (`kernel_param = 1/sigma`).
+	* @param kernel_param Scalar parameter for the static kernel.
+	* @param n_jobs Number of threads (1 = serial, -1 = all available).
+	* @return Status code (0 = success).
+	*/
+	[[nodiscard]] CPSIG_API int sig_kernel_paths_backprop_f(const float* path1, const float* path2, const float* derivs, float* grad1, float* grad2, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, float kernel_param, int n_jobs = 1) noexcept;
+	/** @copydoc sig_kernel_paths_backprop_f */
+	[[nodiscard]] CPSIG_API int sig_kernel_paths_backprop_d(const double* path1, const double* path2, const double* derivs, double* grad1, double* grad2, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, double kernel_param, int n_jobs = 1) noexcept;
 	/** @} */
 
 	/** @defgroup branched_sig_kernel_backprop_functions Branched signature kernel backprop functions

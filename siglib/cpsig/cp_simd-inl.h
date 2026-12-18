@@ -352,49 +352,6 @@ FORCE_INLINE void vec_add_scaled(T* out, const T* a, const T* b, T scalar, uint6
     for (; k < size; ++k) out[k] = (a[k] + b[k]) * scalar;
 }
 
-template<typename T, typename IndexFn>
-FORCE_INLINE void vec_kernel_diag_step(T* RESTRICT next, T* RESTRICT h, const T* RESTRICT prev, const T* RESTRICT prev_m1, const T* RESTRICT prev_prev_m1, const T* RESTRICT gram_a, const T* RESTRICT gram_b, IndexFn idx, uint64_t count) {
-    const Simd<T> d;
-    constexpr size_t n = vec_batch_lanes<T>;
-    uint64_t k = 0;
-    for (; n > 1 && k + n <= count; k += n) {
-        auto va = hn::Zero(d), vb = hn::Zero(d);
-#if HWY_TARGET != HWY_SCALAR
-        if constexpr (std::is_same_v<T, double> && n == 4) {
-            const hn::Half<Simd<T>> dh;
-            const auto gi0 = idx(k), gi1 = idx(k + 1), gi2 = idx(k + 2), gi3 = idx(k + 3);
-            const auto a_lo = hn::InterleaveLower(hn::Set(dh, gram_a[gi0]), hn::Set(dh, gram_a[gi1]));
-            const auto a_hi = hn::InterleaveLower(hn::Set(dh, gram_a[gi2]), hn::Set(dh, gram_a[gi3]));
-            const auto b_lo = hn::InterleaveLower(hn::Set(dh, gram_b[gi0]), hn::Set(dh, gram_b[gi1]));
-            const auto b_hi = hn::InterleaveLower(hn::Set(dh, gram_b[gi2]), hn::Set(dh, gram_b[gi3]));
-            va = hn::Combine(d, a_hi, a_lo);
-            vb = hn::Combine(d, b_hi, b_lo);
-        }
-        else
-#endif
-        {
-            alignas(vec_batch_bytes) T a[n], b[n];
-            for (size_t j = 0; j < n; ++j) {
-                const auto gi = idx(k + j);
-                a[j] = gram_a[gi]; b[j] = gram_b[gi];
-            }
-            va = hn::Load(d, a);
-            vb = hn::Load(d, b);
-        }
-        const auto west = hn::LoadU(d, prev_m1 + k);
-        const auto sum = hn::Add(hn::LoadU(d, prev + k), west);
-        const auto delta = hn::MulAdd(sum, va, hn::Mul(hn::LoadU(d, prev_prev_m1 + k), vb));
-        const auto horizontal = hn::Add(hn::LoadU(d, h + k), delta);
-        hn::StoreU(horizontal, d, h + k);
-        hn::StoreU(hn::Add(west, horizontal), d, next + k);
-    }
-    for (; k < count; ++k) {
-        const auto gi = idx(k);
-        h[k] += (prev[k] + prev_m1[k]) * gram_a[gi] + prev_prev_m1[k] * gram_b[gi];
-        next[k] = prev_m1[k] + h[k];
-    }
-}
-
 template<typename T>
 FORCE_INLINE void vec_batch_fill(T* out, T value) { const Simd<T> d; hn::Store(hn::Set(d, value), d, out); }
 template<typename T>
