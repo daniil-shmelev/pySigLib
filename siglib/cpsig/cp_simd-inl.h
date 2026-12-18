@@ -46,65 +46,95 @@ using FullSimd = hn::CappedTag<T, full_vec_bytes / sizeof(T)>;
 template<typename T>
 inline constexpr size_t full_vec_lanes = hn::MaxLanes(FullSimd<T>());
 
-template<typename T, size_t Count, size_t Offset = 0>
-FORCE_INLINE void vec_mult_add_fixed(T* RESTRICT out, const T* RESTRICT other, T scalar) {
+template<typename T, size_t Count, size_t Offset = 0, class Op>
+FORCE_INLINE void for_each_fixed_chunk(Op& op) {
     constexpr size_t rem = Count - Offset;
     if constexpr (rem == 0) {
         return;
     }
     else if constexpr (full_vec_lanes<T> > 1 && rem >= full_vec_lanes<T>) {
-        const FullSimd<T> d;
-        hn::StoreU(hn::MulAdd(hn::LoadU(d, other + Offset), hn::Set(d, scalar), hn::LoadU(d, out + Offset)), d, out + Offset);
-        vec_mult_add_fixed<T, Count, Offset + full_vec_lanes<T>>(out, other, scalar);
+        op.vec(FullSimd<T>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + full_vec_lanes<T>>(op);
+    }
+    else if constexpr (full_vec_lanes<T> > 8 && rem >= 8) {
+        op.vec(hn::CappedTag<T, 8>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + 8>(op);
     }
     else if constexpr (full_vec_lanes<T> > 4 && rem >= 4) {
-        const hn::CappedTag<T, 4> d4;
-        hn::StoreU(hn::MulAdd(hn::LoadU(d4, other + Offset), hn::Set(d4, scalar), hn::LoadU(d4, out + Offset)), d4, out + Offset);
-        vec_mult_add_fixed<T, Count, Offset + 4>(out, other, scalar);
+        op.vec(hn::CappedTag<T, 4>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + 4>(op);
     }
     else if constexpr (full_vec_lanes<T> > 2 && rem >= 2 && (HWY_ARCH_X86 || std::is_same_v<T, double>)) {
-        const hn::CappedTag<T, 2> d2;
-        hn::StoreU(hn::MulAdd(hn::LoadU(d2, other + Offset), hn::Set(d2, scalar), hn::LoadU(d2, out + Offset)), d2, out + Offset);
-        vec_mult_add_fixed<T, Count, Offset + 2>(out, other, scalar);
+        op.vec(hn::CappedTag<T, 2>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + 2>(op);
     }
     else {
-        out[Offset] += other[Offset] * scalar;
-        vec_mult_add_fixed<T, Count, Offset + 1>(out, other, scalar);
+        op.scalar(Offset);
+        for_each_fixed_chunk<T, Count, Offset + 1>(op);
     }
 }
 
-template<typename T, size_t Count, size_t Offset = 0>
+template<typename T>
+struct VecMultAssignOp_ {
+    T* RESTRICT out;
+    const T* RESTRICT other;
+    T s;
+    template<class Tag>
+    FORCE_INLINE void vec(Tag d, size_t off) const {
+        hn::StoreU(hn::Mul(hn::LoadU(d, other + off), hn::Set(d, s)), d, out + off);
+    }
+    FORCE_INLINE void scalar(size_t off) const { out[off] = other[off] * s; }
+};
+
+template<typename T, size_t Count>
+FORCE_INLINE void vec_mult_assign_fixed(T* RESTRICT out, const T* RESTRICT other, T scalar) {
+    VecMultAssignOp_<T> op{ out, other, scalar };
+    for_each_fixed_chunk<T, Count>(op);
+}
+
+template<typename T>
+struct VecMultAddOp_ {
+    T* RESTRICT out;
+    const T* RESTRICT other;
+    T s;
+    template<class Tag>
+    FORCE_INLINE void vec(Tag d, size_t off) const {
+        hn::StoreU(hn::MulAdd(hn::LoadU(d, other + off), hn::Set(d, s), hn::LoadU(d, out + off)), d, out + off);
+    }
+    FORCE_INLINE void scalar(size_t off) const { out[off] += other[off] * s; }
+};
+
+template<typename T, size_t Count>
+FORCE_INLINE void vec_mult_add_fixed(T* RESTRICT out, const T* RESTRICT other, T scalar) {
+    VecMultAddOp_<T> op{ out, other, scalar };
+    for_each_fixed_chunk<T, Count>(op);
+}
+
+template<typename T>
+struct VecDotMultAddOp_ {
+    const T* RESTRICT row;
+    const T* RESTRICT z;
+    T* RESTRICT acc;
+    T s;
+    T sum;
+    template<class Tag>
+    FORCE_INLINE void vec(Tag d, size_t off) {
+        const auto r = hn::LoadU(d, row + off);
+        hn::StoreU(hn::MulAdd(r, hn::Set(d, s), hn::LoadU(d, acc + off)), d, acc + off);
+        sum += hn::ReduceSum(d, hn::Mul(r, hn::LoadU(d, z + off)));
+    }
+    FORCE_INLINE void scalar(size_t off) {
+        const T r = row[off];
+        acc[off] += r * s;
+        sum += r * z[off];
+    }
+};
+
+template<typename T, size_t Count>
 FORCE_INLINE T vec_dot_mult_add_fixed(const T* RESTRICT row, const T* RESTRICT z, T* RESTRICT acc, T scalar) {
-    constexpr size_t rem = Count - Offset;
-    if constexpr (rem == 0) {
-        return static_cast<T>(0);
-    }
-    else if constexpr (full_vec_lanes<T> > 1 && rem >= full_vec_lanes<T>) {
-        const FullSimd<T> d;
-        const auto r = hn::LoadU(d, row + Offset);
-        hn::StoreU(hn::MulAdd(r, hn::Set(d, scalar), hn::LoadU(d, acc + Offset)), d, acc + Offset);
-        const T head = hn::ReduceSum(d, hn::Mul(r, hn::LoadU(d, z + Offset)));
-        return head + vec_dot_mult_add_fixed<T, Count, Offset + full_vec_lanes<T>>(row, z, acc, scalar);
-    }
-    else if constexpr (full_vec_lanes<T> > 4 && rem >= 4) {
-        const hn::CappedTag<T, 4> d4;
-        const auto r = hn::LoadU(d4, row + Offset);
-        hn::StoreU(hn::MulAdd(r, hn::Set(d4, scalar), hn::LoadU(d4, acc + Offset)), d4, acc + Offset);
-        const T head = hn::ReduceSum(d4, hn::Mul(r, hn::LoadU(d4, z + Offset)));
-        return head + vec_dot_mult_add_fixed<T, Count, Offset + 4>(row, z, acc, scalar);
-    }
-    else if constexpr (full_vec_lanes<T> > 2 && rem >= 2 && (HWY_ARCH_X86 || std::is_same_v<T, double>)) {
-        const hn::CappedTag<T, 2> d2;
-        const auto r = hn::LoadU(d2, row + Offset);
-        hn::StoreU(hn::MulAdd(r, hn::Set(d2, scalar), hn::LoadU(d2, acc + Offset)), d2, acc + Offset);
-        const T head = hn::ReduceSum(d2, hn::Mul(r, hn::LoadU(d2, z + Offset)));
-        return head + vec_dot_mult_add_fixed<T, Count, Offset + 2>(row, z, acc, scalar);
-    }
-    else {
-        const T r = row[Offset];
-        acc[Offset] += r * scalar;
-        return r * z[Offset] + vec_dot_mult_add_fixed<T, Count, Offset + 1>(row, z, acc, scalar);
-    }
+    VecDotMultAddOp_<T> op{ row, z, acc, scalar, static_cast<T>(0) };
+    for_each_fixed_chunk<T, Count>(op);
+    return op.sum;
 }
 
 template<typename T>
