@@ -30,8 +30,10 @@ struct CudaPathWorkspaces {
 	struct Entry {
 		std::unique_ptr<CudaBatchWorkspace<std::byte>> buffer;
 		std::unique_ptr<CudaBatchWorkspace<std::byte>> signature_backward;
+		std::unique_ptr<CudaBatchWorkspace<std::byte>> sig_kernel;
 		std::shared_ptr<void> prefix_suffix_state;
 		size_t requested_bytes = 0;
+		size_t sig_kernel_requested_bytes = 0;
 	};
 	std::mutex mutex;
 	std::unordered_map<int, Entry> devices;

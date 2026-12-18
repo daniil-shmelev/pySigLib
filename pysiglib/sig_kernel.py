@@ -92,6 +92,7 @@ from .dtypes import (
     CPSIG_SIG_KERNEL_PATHS,
     CUSIG_SIG_KERNEL_POLY,
     CUSIG_SIG_KERNEL,
+    CUSIG_SIG_KERNEL_PATHS,
     DTYPES,
 )
 from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
@@ -102,7 +103,7 @@ _AUTO_GRAM_BUDGET_BYTES = 128 << 20
 
 
 def _builtin_static_kernel_spec(static_kernel):
-    """Return (kernel_type, kernel_param) for fused CPU static kernels, or None."""
+    """Return (kernel_type, kernel_param) for fused built-in static kernels, or None."""
     if static_kernel is None or type(static_kernel) is LinearKernel:
         return 0, 1.0
     if type(static_kernel) is ScaledLinearKernel:
@@ -110,6 +111,21 @@ def _builtin_static_kernel_spec(static_kernel):
     if type(static_kernel) is RBFKernel:
         return 1, float(static_kernel._one_over_sigma)
     return None
+
+
+def _use_fused_sig_kernel_paths(device, dimension, do1, do2, is_gram, dtype_str, k_type):
+    if device == "cpu":
+        return True
+    if device != "cuda" or do1 != do2 or do1 > 2:
+        return False
+    is_f32 = (dtype_str == "float32")
+    if is_gram:
+        if k_type == 1:
+            return dimension <= (16 if is_f32 else 12)
+        return dimension <= (24 if is_f32 else 16)
+    if k_type == 1:
+        return dimension <= (16 if is_f32 else 4)
+    return dimension <= (16 if is_f32 else 12)
 
 
 def _auto_gram_chunk_size(max_batch, batch1, batch2, gl1, gl2, l1, l2, dtype, need_grid):
@@ -146,12 +162,12 @@ def _array_ptr(arr, dtype_str):
     return cast(arr.data_ptr(), POINTER(DTYPES[dtype_str]))
 
 
-def _alloc_cpu_array(shape, dtype_str, type_, zero=False):
+def _alloc_array(shape, dtype_str, type_, device="cpu", zero=False):
     if type_ == "numpy":
         dt = np.float32 if dtype_str == "float32" else np.float64
         return np.zeros(shape, dtype=dt) if zero else np.empty(shape, dtype=dt)
     dt = torch.float32 if dtype_str == "float32" else torch.float64
-    return torch.zeros(shape, dtype=dt, device="cpu") if zero else torch.empty(shape, dtype=dt, device="cpu")
+    return torch.zeros(shape, dtype=dt, device=device) if zero else torch.empty(shape, dtype=dt, device=device)
 
 
 def _maybe_transform_pair(p1, p2, symmetric, time_aug, lead_lag, end_time, n_jobs):
@@ -169,13 +185,17 @@ def _warn_if_non_finite(arr, stacklevel=2):
     return has_bad
 
 
-def _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag):
+def _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag, time_aug=False):
     if not (isinstance(path1, torch.Tensor) and isinstance(path2, torch.Tensor) and path1.ndim >= 2 and path2.ndim >= 2):
         return False
-    if path1.device.type == "cpu" and _builtin_static_kernel_spec(static_kernel) is not None:
-        return False
+    spec = _builtin_static_kernel_spec(static_kernel)
     try:
         do1, do2 = parse_dyadic_order(dyadic_order)
+        if spec is not None:
+            eff_dim = (2 if lead_lag else 1) * path1.shape[-1] + (1 if time_aug else 0)
+            dtype_str = str(path1.dtype)[6:]
+            if _use_fused_sig_kernel_paths(path1.device.type, eff_dim, do1, do2, False, dtype_str, spec[0]):
+                return False
         l1 = (2 * path1.shape[-2] - 1) if lead_lag else path1.shape[-2]
         l2 = (2 * path2.shape[-2] - 1) if lead_lag else path2.shape[-2]
         bsz = path1.numel() // max(1, path1.shape[-2] * path1.shape[-1])
@@ -347,17 +367,28 @@ def sig_kernel(
 
     builtin_spec = (
         _builtin_static_kernel_spec(static_kernel)
-        if data.device == "cpu" and method == "finite_difference" and not return_grid
+        if method == "finite_difference" and not return_grid
         else None
     )
+    if builtin_spec is not None and not _use_fused_sig_kernel_paths(
+        data.device, data.dimension, dyadic_order_1, dyadic_order_2, False, data.dtype, builtin_spec[0]
+    ):
+        builtin_spec = None
 
     if builtin_spec is not None:
         k_type, k_param = builtin_spec
-        err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
-            data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
-            data.batch_size, data.batch_size, False, False,
-            data.dimension, data.length[0], data.length[1],
-            dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
+        if data.device == "cpu":
+            err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
+                data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
+                data.batch_size, data.batch_size, False, False,
+                data.dimension, data.length[0], data.length[1],
+                dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
+        else:
+            err_code = CUSIG_SIG_KERNEL_PATHS[data.dtype](
+                data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
+                data.batch_size, data.batch_size, False, False,
+                data.dimension, data.length[0], data.length[1],
+                dyadic_order_1, dyadic_order_2, k_type, k_param)
     else:
         torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
         torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
@@ -597,19 +628,29 @@ def sig_kernel_gram(
     batch2 = data.data[1].batch_size
     out_shape = batch_shape_1 + batch_shape_2
 
-    if data.device == "cpu" and method == "finite_difference" and not return_grid:
+    if method == "finite_difference" and not return_grid:
         builtin_spec = _builtin_static_kernel_spec(static_kernel)
-        if builtin_spec is not None:
+        if builtin_spec is not None and _use_fused_sig_kernel_paths(
+            data.device, data.dimension, do1, do2, True, data.dtype, builtin_spec[0]
+        ):
             k_type, k_param = builtin_spec
-            res = _alloc_cpu_array((batch1, batch2), data.dtype, data.type_)
+            out_dev = data.path[0].device if data.type_ == "torch" else "cpu"
+            res = _alloc_array((batch1, batch2), data.dtype, data.type_, device=out_dev)
             if batch1 > 0 and batch2 > 0:
                 p1_arr, p2_arr = _maybe_transform_pair(
                     data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
-                err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
-                    _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
-                    _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
-                    p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
-                    do1, do2, k_type, k_param, n_jobs)
+                if data.device == "cpu":
+                    err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
+                        _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
+                        _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
+                        p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
+                        do1, do2, k_type, k_param, n_jobs)
+                else:
+                    err_code = CUSIG_SIG_KERNEL_PATHS[data.dtype](
+                        _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
+                        _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
+                        p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
+                        do1, do2, k_type, k_param)
                 if err_code:
                     raise Exception("Error in pysiglib.sig_kernel_gram: " + err_msg(err_code, data.device))
                 _warn_if_non_finite(res, stacklevel=2)
@@ -622,7 +663,7 @@ def sig_kernel_gram(
                     res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
             return res.reshape(out_shape) if out_shape else res.squeeze()
 
-    # Use torch for fallback paths (CUDA, return_grid=True, polynomial, custom static kernels)
+    # Use torch for fallback paths (large-dimension CUDA, return_grid=True, polynomial, custom static kernels)
     path1 = torch.as_tensor(data.path[0])
     path2 = torch.as_tensor(data.path[1])
 

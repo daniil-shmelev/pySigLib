@@ -535,6 +535,18 @@ CUSIG_SIG_KERNEL = _bind_float_pair(
     lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool),
 )
 
+CUSIG_SIG_KERNEL_PATHS = _bind_float_pair(
+    CUSIG, "sig_kernel_paths_cuda",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_bool, c_bool,
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_int, T),
+)
+
+CUSIG_SIG_KERNEL_PATHS_BACKPROP = _bind_float_pair(
+    CUSIG, "sig_kernel_paths_backprop_cuda",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64,
+               c_bool, c_bool, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_int, T),
+)
+
 CUSIG_SIG_KERNEL_POLY = _bind_float_pair(
     CUSIG, "sig_kernel_poly_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool),

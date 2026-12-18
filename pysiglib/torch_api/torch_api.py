@@ -368,7 +368,7 @@ class SigKernel(torch.autograd.Function):
                 return_grid=True)
             result = solver_state
             has_saved_grid = True
-        elif _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag):
+        elif _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag, time_aug):
             solver_state = sig_kernel_forward(
                 path1, path2, dyadic_order=dyadic_order, method=method, order=order,
                 static_kernel=static_kernel, time_aug=time_aug,
