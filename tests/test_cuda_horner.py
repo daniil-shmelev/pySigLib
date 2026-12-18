@@ -220,3 +220,57 @@ def test_cuda_horner_backward_device_changes(batch, segments, dimension):
         device = torch.device("cuda", index)
         actual = pysiglib.sig_backprop(path.to(device), signature.to(device), seeds.to(device), 4, method="horner")
         torch.testing.assert_close(actual.cpu(), expected, atol=2e-10, rtol=2e-10)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("scalar_term", [False, True])
+@pytest.mark.parametrize("batch,length,dimension,degree,time_aug,lead_lag", [
+    (160, 17, 3, 3, False, False),
+    (512, 9, 3, 3, False, False),
+    (160, 17, 2, 3, True, False),
+    (4, 2, 12, 2, False, False),
+    (4, 19, 12, 2, True, False),
+    (4, 19, 12, 2, False, True),
+    (4, 19, 12, 2, True, True),
+    (5, 11, 7, 4, False, False),
+    (3, 11, 9, 4, False, False),
+    (2, 11, 19, 3, False, False),
+    (2, 11, 17, 4, False, False),
+    (3, 521, 3, 4, False, False),
+    (3, 301, 2, 4, False, True),
+    (2, 301, 3, 4, True, True),
+])
+def test_cuda_horner_specialized_and_chunked_paths(
+    dtype, scalar_term, batch, length, dimension, degree, time_aug, lead_lag
+):
+    generator = torch.Generator().manual_seed(913)
+    scale = 0.02 if length > 100 else 0.05
+    path = scale * torch.randn(batch, length, dimension, generator=generator, dtype=dtype).cumsum(dim=1)
+    options = dict(method="horner", scalar_term=scalar_term, time_aug=time_aug,
+                   lead_lag=lead_lag, end_time=1.3)
+    expected = pysiglib.sig(path, degree, **options)
+    device_path = path.cuda()
+    actual = pysiglib.sig(device_path, degree, **options)
+    tolerance = 4e-4 if dtype == torch.float32 else 2e-10
+    torch.testing.assert_close(actual.cpu(), expected, atol=tolerance, rtol=tolerance)
+    seeds = 0.05 * torch.randn(expected.shape, generator=generator, dtype=dtype)
+    options.pop("scalar_term")
+    expected_grad = pysiglib.sig_backprop(path, expected, seeds, degree, **options)
+    actual_grad = pysiglib.sig_backprop(device_path, actual, seeds.cuda(), degree, **options)
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, atol=tolerance, rtol=tolerance)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("scalar_term", [False, True])
+def test_cuda_horner_chunked_global_scratch_fallback(scalar_term):
+    generator = torch.Generator().manual_seed(917)
+    path = 0.01 * torch.randn(1, 350, 3, generator=generator, dtype=torch.float64).cumsum(dim=1)
+    expected = pysiglib.sig(path, 9, method="horner", scalar_term=scalar_term)
+    device_path = path.cuda()
+    actual = pysiglib.sig(device_path, 9, method="horner", scalar_term=scalar_term)
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-10, rtol=2e-10)
+    seeds = 0.05 * torch.randn(expected.shape, generator=generator, dtype=torch.float64)
+    expected_grad = pysiglib.sig_backprop(path, expected, seeds, 9, method="horner")
+    actual_grad = pysiglib.sig_backprop(device_path, actual, seeds.cuda(), 9, method="horner")
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, atol=2e-10, rtol=2e-10)
