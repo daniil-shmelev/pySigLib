@@ -14,8 +14,8 @@
  * ========================================================================= */
 
 template<bool Reverse, typename T>
-HWY_INLINE hn::Vec<Simd<T>> scan_midpoints(Simd<T> d, hn::Vec<Simd<T>> z, T& carry) {
-    constexpr size_t lanes = vec_batch_lanes<T>;
+HWY_INLINE hn::Vec<FullSimd<T>> scan_midpoints(FullSimd<T> d, hn::Vec<FullSimd<T>> z, T& carry) {
+    constexpr size_t lanes = full_vec_lanes<T>;
     auto shift = [&](auto v, size_t k) {
         if constexpr (Reverse) return hn::SlideDownLanes(d, v, k);
         else return hn::SlideUpLanes(d, v, k);
@@ -55,8 +55,8 @@ void scan_moments(const T* inc, T* moments, T* low, bool scalar,
                 const T* h1 = lower + s.first[1] * n;
                 T sum = 0;
                 uint64_t t = 0;
-                const Simd<T> tag;
-                constexpr size_t lanes = vec_batch_lanes<T>;
+                const FullSimd<T> tag;
+                constexpr size_t lanes = full_vec_lanes<T>;
                 if constexpr (lanes > 1) for (; n - t >= lanes; t += lanes) {
                     const uint64_t i = Suffix ? n - t - lanes : t;
                     const auto v1 = hn::LoadU(tag, v + i), z = hn::Mul(hn::LoadU(tag, prior + i), v1);
@@ -99,8 +99,8 @@ void reverse_moments(const T* inc, T* moments, T* grad, T* dv, const T* low,
                 T carry = low ? low[l.offset[k] - !scalar + w] : T(0);
                 T* z = dz + w * n;
                 uint64_t t = 0;
-                const Simd<T> tag;
-                constexpr size_t lanes = vec_batch_lanes<T>;
+                const FullSimd<T> tag;
+                constexpr size_t lanes = full_vec_lanes<T>;
                 if constexpr (lanes > 1) for (; n - t >= lanes; t += lanes) {
                     const uint64_t i = Suffix ? t : n - t - lanes;
                     hn::StoreU(scan_midpoints<!Suffix, T>(tag, hn::LoadU(tag, g + i), carry), tag, z + i);
@@ -130,8 +130,8 @@ void reverse_moments(const T* inc, T* moments, T* grad, T* dv, const T* low,
                     const T* g = grad + (s.first[r] + l.offset[k] + w) * n;
                     T* du = dv + c2 * n;
                     const T scale = -T(1) / T(4 * (2 * r + 1) * (2 * r + 3));
-                    const Simd<T> tag;
-                    constexpr size_t lanes = vec_batch_lanes<T>;
+                    const FullSimd<T> tag;
+                    constexpr size_t lanes = full_vec_lanes<T>;
                     uint64_t i = first;
                     if constexpr (lanes > 1) for (; end - i >= lanes; i += lanes) {
                         const auto t = hn::Mul(hn::Set(tag, scale), hn::LoadU(tag, g + i));
@@ -263,8 +263,8 @@ void scanned_legendre_path(const T* path, const T* seed, T* out, bool scalar, co
                     const unsigned ex = m.parent[g], pair = ex / d;
                     const uint64_t u = (prev.first_group + pair % prev.groups) * n, x = (pair / prev.groups) * n, y = (ex % d) * n;
                     const T* grad = dm + (m.first_group + g) * n;
-                    const Simd<T> tag;
-                    constexpr size_t lanes = vec_batch_lanes<T>;
+                    const FullSimd<T> tag;
+                    constexpr size_t lanes = full_vec_lanes<T>;
                     uint64_t i = first;
                     if constexpr (lanes > 1) for (; end - i >= lanes; i += lanes) {
                         const auto t = hn::Mul(hn::Set(tag, scale), hn::LoadU(tag, grad + i));

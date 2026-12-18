@@ -253,8 +253,19 @@ bool use_prefix_suffix_long(uint64_t batch, uint64_t dimension, uint64_t length,
         && degree >= 6 && degree <= 8 && (backward || degree == 8 || (degree == 7 && std::is_same_v<T, float>));
 }
 
-inline bool use_prefix_suffix_cpu_backward(uint64_t batch, uint64_t dimension, uint64_t segments, uint64_t degree) {
+template<class T>
+inline bool use_prefix_suffix_cpu_backward(uint64_t batch, uint64_t dimension, uint64_t segments, uint64_t degree, int cpu_jobs) {
     if (dimension <= 1) return false;
+    if (degree == 4 && dimension <= 10) {
+        constexpr bool fp64 = std::is_same_v<T, double>;
+        const uint64_t min_batch = fp64 ? 2ULL : 4ULL;
+        if (batch >= min_batch) {
+            if (cpu_jobs == 1) return false;
+            if (dimension <= 4 && batch >= 8) return false;
+            if (dimension == 5 && (fp64 ? batch >= 8 : (batch >= 64 || segments <= 256))) return false;
+            if (batch >= 64) return false;
+        }
+    }
     const uint64_t limit = dimension <= 8 && segments >= 128 ? 1ULL << 23 : 1ULL << 20;
     const uint64_t width = tensor_width(dimension, degree, segments, limit);
     if (!width) return false;
@@ -276,6 +287,7 @@ bool use_prefix_suffix_cpu(uint64_t batch, uint64_t dimension, uint64_t length, 
             && (segments >= 2048 || (!backward && dimension >= 32 && segments * dimension >= 4096));
     if (dimension > 32) return false;
     if (degree == 3 && dimension <= 24 && segments >= 256) {
+        if (backward && batch >= 8 && dimension <= (cpu_jobs == 1 ? 8ULL : 6ULL)) return false;
         if (dimension >= 12 || (backward && dimension >= 4)) return true;
         if (dimension >= 8 && segments >= (batch >= 8 ? 1024ULL : 3072ULL)) return true;
     }
@@ -313,8 +325,8 @@ bool use_prefix_suffix(int method, uint64_t ps_split, uint64_t batch, uint64_t d
     if (!cuda && backward && !correction_len && degree >= 4 && length <= 4097) {
         if ((time_aug || lead_lag) && dimension > 6) return false;
         const uint64_t multiplier = lead_lag ? 2 : 1;
-        return use_prefix_suffix_cpu_backward(batch, dimension * multiplier + time_aug,
-            (length - 1) * multiplier, degree);
+        return use_prefix_suffix_cpu_backward<T>(batch, dimension * multiplier + time_aug,
+            (length - 1) * multiplier, degree, cpu_jobs);
     }
     if (time_aug || lead_lag)
         return !correction_len && use_prefix_suffix_augmented<T>(batch, dimension, length, degree,

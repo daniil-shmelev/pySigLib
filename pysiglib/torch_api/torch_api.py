@@ -80,7 +80,7 @@ class Sig(torch.autograd.Function):
                            end_time=end_time, correction=correction, n_jobs=n_jobs, method=method,
                            ps_split=ps_split)
 
-        saved_correction = path.new_empty((0,)) if correction is None else correction.detach().clone()
+        saved_correction = None if correction is None else correction.detach().clone()
         ctx.save_for_backward(path, sig_, saved_correction)
         ctx.degree = degree
         ctx.scalar_term = scalar_term
@@ -98,7 +98,7 @@ class Sig(torch.autograd.Function):
         if torch.is_grad_enabled():
             raise NotImplementedError("Signature computation supports first-order reverse differentiation only")
         path, sig_, saved_correction = ctx.saved_tensors
-        correction = saved_correction if saved_correction.numel() != 0 else None
+        correction = saved_correction if (saved_correction is not None and saved_correction.numel() != 0) else None
         grad = sig_backprop(path, sig_, grad_output, ctx.degree, time_aug=ctx.time_aug, lead_lag=ctx.lead_lag,
                             end_time=ctx.end_time, correction=correction, n_jobs=ctx.n_jobs, method=ctx.method,
                             ps_split=ctx.ps_split)
