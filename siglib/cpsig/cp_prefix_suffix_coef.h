@@ -37,9 +37,9 @@ FORCE_INLINE T legendre_scale(unsigned r) {
 // Each SIMD lane scans a contiguous time interval. Only its boundary sum crosses lanes.
 // When ScaledPair is true, reads virtual (prev0 * s0 + a0, prev1 * s1) directly without copying.
 template<bool Reverse, bool Dual, bool ScaledPair = false, class T>
-hn::Vec<Simd<T>> striped_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, const T* HWY_RESTRICT dx,
+HWY_ATTR hn::Vec<Simd<T>> striped_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, const T* HWY_RESTRICT dx,
     unsigned previous, unsigned count, unsigned n, hn::Vec<Simd<T>> bias, T seed, T& endpoint,
-    const T* HWY_RESTRICT prev1_opt = nullptr, T s0 = T(1), T a0 = T(0), T s1 = T(1)) HWY_ATTR {
+    const T* HWY_RESTRICT prev1_opt = nullptr, T s0 = T(1), T a0 = T(0), T s1 = T(1)) {
     const Simd<T> tag;
     constexpr unsigned lanes = unsigned(vec_batch_lanes<T>);
     constexpr T correction = (Reverse ? T(1) : T(-1)) * (Dual ? T(1) : T(1. / 12.));
@@ -157,8 +157,8 @@ void coefficient_moment_row(const T* HWY_RESTRICT prev, T* HWY_RESTRICT next, co
 // Elementwise zero-scratch fast paths shared by both striped and tiled evaluators (m <= 3).
 // Returns 1 if handled & valid, 0 if handled & invalid, -1 if not handled.
 template<class T, bool Backward>
-int low_degree_cpu_word(const uint64_t* word, unsigned m, uint64_t n, const T* dx, T* grad,
-    const T* left_mean, const T* right_mean, const T* end_delta, const T* seeds, T* output, bool prefixes) HWY_ATTR {
+HWY_ATTR int low_degree_cpu_word(const uint64_t* word, unsigned m, uint64_t n, const T* dx, T* grad,
+    const T* left_mean, const T* right_mean, const T* end_delta, const T* seeds, T* output, bool prefixes) {
     const Simd<T> tag;
     constexpr unsigned lanes = unsigned(vec_batch_lanes<T>);
     using Ops = pc::ScalarOps<T>;
