@@ -32,6 +32,7 @@ struct CudaPathWorkspaces {
 		std::unique_ptr<CudaBatchWorkspace<std::byte>> signature_backward;
 		std::unique_ptr<CudaBatchWorkspace<std::byte>> sig_kernel;
 		std::shared_ptr<void> prefix_suffix_state;
+		std::shared_ptr<void> sig_coef_state;
 		size_t requested_bytes = 0;
 		size_t sig_kernel_requested_bytes = 0;
 	};

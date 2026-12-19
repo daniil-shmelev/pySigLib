@@ -122,22 +122,29 @@ def check_log_sig_method(method):
         raise ValueError("method must be one of 0, 1, 2 or 3. Got " + str(method) + " instead.")
 
 def check_word(word, max_val, word_name):
-    if not isinstance(word, tuple):
+    if type(word) is not tuple and not isinstance(word, tuple):
         raise TypeError(word_name + " must be a tuple of integers.")
 
     for i in word:
-        if not isinstance(i, int):
+        if type(i) is not int and not isinstance(i, int):
             raise TypeError(
                 word_name + " must be a tuple of integers. Found element of type " + str(type(i)) + " instead.")
         if not 0 <= i < max_val:
             raise ValueError(word_name + " must only contain letters in the range [0, " + str(max_val) + ")")
 
 def check_word_list(arr, max_val, arr_name):
-    if not isinstance(arr, list):
+    if type(arr) is not list and not isinstance(arr, list):
         raise TypeError(arr_name + " must be a list of tuples of integers.")
 
     for word in arr:
-        check_word(word, max_val, "Every word in " + arr_name)
+        if type(word) is not tuple and not isinstance(word, tuple):
+            raise TypeError("Every word in " + arr_name + " must be a tuple of integers.")
+        for i in word:
+            if type(i) is not int and not isinstance(i, int):
+                raise TypeError(
+                    "Every word in " + arr_name + " must be a tuple of integers. Found element of type " + str(type(i)) + " instead.")
+            if not 0 <= i < max_val:
+                raise ValueError("Every word in " + arr_name + " must only contain letters in the range [0, " + str(max_val) + ")")
 
 def check_word_or_word_list(param, max_val, param_name):
     try:

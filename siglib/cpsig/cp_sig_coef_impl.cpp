@@ -22,8 +22,6 @@
 #include "cpsig.h"
 #include "cp_sig_coef.h"
 #include "macros.h"
-
-#include "cp_path.h"
 #include "cp_simd-inl.h"
 #include <array>
 
@@ -31,646 +29,698 @@ HWY_BEFORE_NAMESPACE();
 namespace cpsig {
 namespace HWY_NAMESPACE {
 
-template<std::floating_point T>
-FORCE_INLINE void single_sig_coef_(
-	const Path<T>& path,
-	T* out,
-	const uint64_t* multi_idx,
-	uint64_t degree,
-	T* coefs,
-	T* incr,
-	const T* one_over_fact,
-	bool prefixes
-) {
-	Point<T> prev_pt(path.begin());
-	Point<T> next_pt(++path.begin());
-	const Point<T> end_pt(path.end());
+constexpr uint64_t k_horner_stack_deg = 24;
+constexpr uint64_t k_horner_precomp_stack = 2048;
+constexpr uint64_t k_horner_precomp_cap = 32768;
 
-	coefs[0] = static_cast<T>(1.);
-
-	T product = static_cast<T>(1.);
-	for (uint64_t i = 0; i < degree; ++i) {
-		incr[i] = next_pt[multi_idx[i]] - prev_pt[multi_idx[i]];
-		product *= incr[i];
-		coefs[i + 1] = product * one_over_fact[i + 1];
+template<class T, uint64_t StackCap>
+struct SmallBuf_ {
+	alignas(64) std::array<T, StackCap> stack;
+	std::vector<T> heap;
+	T* ptr = stack.data();
+	explicit SmallBuf_(uint64_t n) {
+		if (n > StackCap) { heap.resize(n); ptr = heap.data(); }
 	}
+	T* data() { return ptr; }
+};
 
-	++prev_pt;
-	++next_pt;
+template<class T>
+FORCE_INLINE void fill_inv_fact_(T* ovf, T* signed_ovf, uint64_t max_degree) {
+	ovf[0] = T(1);
+	if (signed_ovf) signed_ovf[0] = T(1);
+	T sgn = T(-1);
+	for (uint64_t i = 1; i <= max_degree; ++i, sgn = -sgn) {
+		ovf[i] = ovf[i - 1] / T(i);
+		if (signed_ovf) signed_ovf[i] = sgn * ovf[i];
+	}
+}
 
-	for (; next_pt != end_pt; ++prev_pt, ++next_pt) {
-		for (uint64_t i = 0; i < degree; ++i) {
-			incr[i] = next_pt[multi_idx[i]] - prev_pt[multi_idx[i]];
-		}
+template<class T>
+FORCE_INLINE T load_seg_dx_(
+	const T* path, uint64_t t, uint64_t c, uint64_t dim, uint64_t aug_dim,
+	bool time_aug, bool lead_lag, T dt
+) {
+	if (time_aug && c == aug_dim - 1) return dt;
+	if (!lead_lag) return path[t * dim + c] - path[(t - 1) * dim + c];
+	const bool lead = c >= dim;
+	const uint64_t r0 = (t - 1 + lead) >> 1, r1 = (t + lead) >> 1;
+	if (r0 == r1) return T(0);
+	const uint64_t col = lead ? c - dim : c;
+	return path[r1 * dim + col] - path[r0 * dim + col];
+}
 
-		for (uint64_t i = degree; i > 0; --i) {
-			T acc = one_over_fact[i];
-			for (uint64_t j = 0; j + 1 < i; ++j) {
-				acc = acc * incr[j] + coefs[j + 1] * one_over_fact[i - j - 1];
+template<class T>
+FORCE_INLINE void scatter_seg_grad_(
+	T* out, uint64_t t, uint64_t c, T val, uint64_t dim, uint64_t aug_dim,
+	bool time_aug, bool lead_lag
+) {
+	if (time_aug && c == aug_dim - 1) return;
+	if (!lead_lag) { out[t * dim + c] += val; out[(t - 1) * dim + c] -= val; return; }
+	const bool lead = c >= dim;
+	const uint64_t r0 = (t - 1 + lead) >> 1, r1 = (t + lead) >> 1;
+	if (r0 == r1) return;
+	const uint64_t col = lead ? c - dim : c;
+	out[r1 * dim + col] += val;
+	out[r0 * dim + col] -= val;
+}
+
+template<class T>
+HWY_ATTR void precompute_group_dx_(
+	const T* gp, uint64_t flat_path_len, uint64_t count, uint64_t length, uint64_t segments,
+	uint64_t dim, uint64_t aug_dim, bool time_aug, bool lead_lag, T dt, T* HWY_RESTRICT dx_grp
+) {
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	if (!lead_lag) {
+		for (uint64_t s = 0; s < segments; ++s) {
+			T* row = dx_grp + s * aug_dim * lanes;
+			for (uint64_t c = 0; c < dim; ++c) {
+				T* dst = row + c * lanes;
+				const T* p0 = gp + s * dim + c, *p1 = p0 + dim;
+				for (uint64_t l = 0; l < count; ++l) dst[l] = p1[l * flat_path_len] - p0[l * flat_path_len];
+				for (uint64_t l = count; l < lanes; ++l) dst[l] = T(0);
 			}
-			coefs[i] += acc * incr[i - 1];
+			if (time_aug) std::fill_n(row + dim * lanes, lanes, dt);
+		}
+		return;
+	}
+	for (uint64_t k = 0; k + 1 < length; ++k) {
+		T* row_even = dx_grp + (2 * k) * aug_dim * lanes;
+		T* row_odd = dx_grp + (2 * k + 1) * aug_dim * lanes;
+		for (uint64_t c = 0; c < dim; ++c) {
+			T* d_lead = row_even + (dim + c) * lanes, *d_lag = row_odd + c * lanes;
+			std::fill_n(row_even + c * lanes, lanes, T(0));
+			std::fill_n(row_odd + (dim + c) * lanes, lanes, T(0));
+			const T* p0 = gp + k * dim + c, *p1 = p0 + dim;
+			for (uint64_t l = 0; l < count; ++l) {
+				const T dv = p1[l * flat_path_len] - p0[l * flat_path_len];
+				d_lead[l] = dv;
+				d_lag[l] = dv;
+			}
+			for (uint64_t l = count; l < lanes; ++l) { d_lead[l] = T(0); d_lag[l] = T(0); }
+		}
+		if (time_aug) {
+			std::fill_n(row_even + 2 * dim * lanes, lanes, dt);
+			std::fill_n(row_odd + 2 * dim * lanes, lanes, dt);
 		}
 	}
+}
 
-	if (!prefixes) {
-		*out = coefs[degree];
-	}
-	else {
-		for (uint64_t i = 0; i < degree; ++i) {
-			out[i] = coefs[i + 1];
+template<class T>
+HWY_ATTR void scatter_group_grad_(
+	const T* HWY_RESTRICT grad_grp, T* HWY_RESTRICT gout, uint64_t flat_path_len, uint64_t count,
+	uint64_t length, uint64_t segments, uint64_t dim, uint64_t aug_dim, bool lead_lag
+) {
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	for (uint64_t l = 0; l < count; ++l) {
+		T* op = gout + l * flat_path_len;
+		for (uint64_t c = 0; c < dim; ++c) {
+			T prev = T(0);
+			for (uint64_t k = 0; k + 1 < length; ++k) {
+				const T next = !lead_lag
+					? grad_grp[(k * aug_dim + c) * lanes + l]
+					: grad_grp[((2 * k) * aug_dim + dim + c) * lanes + l]
+					  + grad_grp[((2 * k + 1) * aug_dim + c) * lanes + l];
+				op[k * dim + c] = prev - next;
+				prev = next;
+			}
+			op[(length - 1) * dim + c] = prev;
 		}
 	}
 }
 
-template<std::floating_point T, uint64_t degree>
-void single_sig_coef_template_(
-	const Path<T>& path,
-	T* out,
-	const uint64_t* multi_idx,
-	T* coefs,
-	T* incr,
-	const T* one_over_fact,
-	bool prefixes
+template<class T, uint64_t FixedDeg>
+HWY_ATTR void horner_fwd_precomp_(
+	const T* HWY_RESTRICT dx_grp, const uint64_t* indices, uint64_t dyn_deg,
+	uint64_t segments, uint64_t aug_dim, const T* ovf, T* HWY_RESTRICT coefs
 ) {
-	single_sig_coef_(path, out, multi_idx, degree, coefs, incr, one_over_fact, prefixes);
+	const Simd<T> d;
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	const uint64_t row_stride = aug_dim * lanes;
+	if constexpr (FixedDeg >= 1 && FixedDeg <= 4) {
+		uint64_t off[FixedDeg];
+		for (uint64_t i = 0; i < FixedDeg; ++i) off[i] = indices[i] * lanes;
+		hn::Vec<Simd<T>> cv[FixedDeg + 1];
+		auto prod = hn::Set(d, T(1));
+		for (uint64_t i = 0; i < FixedDeg; ++i) {
+			prod = hn::Mul(prod, hn::LoadU(d, dx_grp + off[i]));
+			cv[i + 1] = hn::Mul(prod, hn::Set(d, ovf[i + 1]));
+		}
+		const T* row = dx_grp + row_stride;
+		for (uint64_t s = 1; s < segments; ++s, row += row_stride) {
+			hn::Vec<Simd<T>> dv[FixedDeg];
+			for (uint64_t i = 0; i < FixedDeg; ++i) dv[i] = hn::LoadU(d, row + off[i]);
+			for (uint64_t i = FixedDeg; i > 0; --i) {
+				auto acc = hn::Set(d, ovf[i]);
+				for (uint64_t j = 0; j + 1 < i; ++j)
+					acc = hn::MulAdd(acc, dv[j], hn::Mul(cv[j + 1], hn::Set(d, ovf[i - j - 1])));
+				cv[i] = hn::MulAdd(acc, dv[i - 1], cv[i]);
+			}
+		}
+		for (uint64_t i = 1; i <= FixedDeg; ++i) hn::StoreU(cv[i], d, coefs + i * lanes);
+		return;
+	}
+	const uint64_t deg = FixedDeg ? FixedDeg : dyn_deg;
+	auto prod = hn::Set(d, T(1));
+	for (uint64_t i = 0; i < deg; ++i) {
+		prod = hn::Mul(prod, hn::LoadU(d, dx_grp + indices[i] * lanes));
+		hn::StoreU(hn::Mul(prod, hn::Set(d, ovf[i + 1])), d, coefs + (i + 1) * lanes);
+	}
+	const T* row = dx_grp + row_stride;
+	for (uint64_t s = 1; s < segments; ++s, row += row_stride) {
+		for (uint64_t i = deg; i > 0; --i) {
+			auto acc = hn::Set(d, ovf[i]);
+			for (uint64_t j = 0; j + 1 < i; ++j)
+				acc = hn::MulAdd(acc, hn::LoadU(d, row + indices[j] * lanes),
+					hn::Mul(hn::LoadU(d, coefs + (j + 1) * lanes), hn::Set(d, ovf[i - j - 1])));
+			T* dst = coefs + i * lanes;
+			hn::StoreU(hn::MulAdd(acc, hn::LoadU(d, row + indices[i - 1] * lanes), hn::LoadU(d, dst)), d, dst);
+		}
+	}
 }
 
-template<std::floating_point T>
-void call_single_sig_coef_(
-	const Path<T>& path,
-	T* out,
-	const uint64_t* multi_idx,
-	uint64_t degree,
-	T* coefs,
-	T* incr,
-	const T* one_over_fact,
-	bool prefixes
+template<class T, uint64_t FixedDeg>
+HWY_ATTR void horner_bwd_precomp_(
+	const T* HWY_RESTRICT dx_grp, T* HWY_RESTRICT grad_grp, const uint64_t* indices, uint64_t dyn_deg,
+	uint64_t segments, uint64_t aug_dim, const T* ovf, const T* signed_ovf,
+	T* HWY_RESTRICT c_buf, T* HWY_RESTRICT d_buf, T* HWY_RESTRICT states
 ) {
-	switch (degree) {
-	case 1:  return single_sig_coef_template_<T, 1>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 2:  return single_sig_coef_template_<T, 2>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 3:  return single_sig_coef_template_<T, 3>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 4:  return single_sig_coef_template_<T, 4>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 5:  return single_sig_coef_template_<T, 5>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 6:  return single_sig_coef_template_<T, 6>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 7:  return single_sig_coef_template_<T, 7>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 8:  return single_sig_coef_template_<T, 8>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 9:  return single_sig_coef_template_<T, 9>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 10: return single_sig_coef_template_<T, 10>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 11: return single_sig_coef_template_<T, 11>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 12: return single_sig_coef_template_<T, 12>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 13: return single_sig_coef_template_<T, 13>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 14: return single_sig_coef_template_<T, 14>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 15: return single_sig_coef_template_<T, 15>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 16: return single_sig_coef_template_<T, 16>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 17: return single_sig_coef_template_<T, 17>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 18: return single_sig_coef_template_<T, 18>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 19: return single_sig_coef_template_<T, 19>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	case 20: return single_sig_coef_template_<T, 20>(path, out, multi_idx, coefs, incr, one_over_fact, prefixes);
-	default:
-		return single_sig_coef_<T>(path, out, multi_idx, degree, coefs, incr, one_over_fact, prefixes);
-	}
+	const Simd<T> d;
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	const uint64_t row_stride = aug_dim * lanes;
+	const auto zero = hn::Zero(d);
 
-}
-
-
-template<std::floating_point T>
-void sig_coef_(
-	const T* path,
-	T* out,
-	const uint64_t* multi_idx,
-	uint64_t num_multi_idx, // len(multi_idx)
-	const uint64_t* degrees, // [ len(multi_index[i]) for i in 0:num_multi_index ]
-	uint64_t dimension,
-	uint64_t length,
-	bool time_aug,
-	bool lead_lag,
-	T end_time,
-	bool prefixes
-) {
-
-	if (dimension == 0) { throw std::invalid_argument("sig_coef received path of dimension 0"); }
-
-	uint64_t max_degree = 0;
-	uint64_t result_length = 0;
-	uint64_t idx_total = 0;
-	for (uint64_t i = 0; i < num_multi_idx; ++i) {
-		max_degree = std::max(max_degree, degrees[i]);
-		result_length += (prefixes && degrees[i]) ? degrees[i] : 1;
-		idx_total += degrees[i];
-	}
-
-	const uint64_t aug_dim = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
-	for (uint64_t k = 0; k < idx_total; ++k)
-		if (multi_idx[k] >= aug_dim)
-			throw std::invalid_argument("sig_coef: multi_idx element out of range");
-
-	if (length <= 1) {
-		std::fill(out, out + result_length, static_cast<T>(0.));
-		uint64_t offset = 0;
-		for (uint64_t i = 0; i < num_multi_idx; ++i) {
-			if (!degrees[i]) out[offset] = static_cast<T>(1.);
-			offset += (prefixes && degrees[i]) ? degrees[i] : 1;
+	if constexpr (FixedDeg >= 1 && FixedDeg <= 4) {
+		uint64_t off[FixedDeg];
+		hn::Vec<Simd<T>> cv[FixedDeg + 1], adj[FixedDeg];
+		for (uint64_t i = 0; i < FixedDeg; ++i) {
+			off[i] = indices[i] * lanes;
+			cv[i + 1] = hn::LoadU(d, c_buf + (i + 1) * lanes);
+			adj[i] = hn::LoadU(d, d_buf + i * lanes);
+		}
+		for (uint64_t s = segments; s-- > 0;) {
+			const T* row = dx_grp + s * row_stride;
+			T* grow = grad_grp + s * row_stride;
+			hn::Vec<Simd<T>> dv[FixedDeg], upd[FixedDeg], st_arr[FixedDeg];
+			for (uint64_t i = 0; i < FixedDeg; ++i) {
+				dv[i] = hn::LoadU(d, row + off[i]);
+				upd[i] = zero;
+			}
+			if (s == 0) {
+				for (uint64_t i = 1; i <= FixedDeg; ++i) cv[i] = zero;
+			} else {
+				for (uint64_t i = FixedDeg; i > 0; --i) {
+					auto acc = hn::Set(d, signed_ovf[i]);
+					for (uint64_t j = 0; j + 1 < i; ++j)
+						acc = hn::MulAdd(acc, dv[j], hn::Mul(cv[j + 1], hn::Set(d, signed_ovf[i - j - 1])));
+					cv[i] = hn::MulAdd(acc, dv[i - 1], cv[i]);
+				}
+			}
+			for (uint64_t i = 1; i <= FixedDeg; ++i) {
+				auto st = hn::Set(d, ovf[i]);
+				st_arr[0] = st;
+				for (uint64_t j = 0; j + 1 < i; ++j) {
+					st = hn::MulAdd(st, dv[j], hn::Mul(cv[j + 1], hn::Set(d, ovf[i - j - 1])));
+					st_arr[j + 1] = st;
+				}
+				const auto out_d = adj[i - 1];
+				upd[i - 1] = hn::MulAdd(out_d, st, upd[i - 1]);
+				auto sd = hn::Mul(out_d, dv[i - 1]);
+				for (uint64_t j = i - 1; j-- > 0;) {
+					upd[j] = hn::MulAdd(sd, st_arr[j], upd[j]);
+					adj[j] = hn::MulAdd(sd, hn::Set(d, ovf[i - j - 1]), adj[j]);
+					sd = hn::Mul(sd, dv[j]);
+				}
+			}
+			for (uint64_t k = 0; k < FixedDeg; ++k) {
+				T* gdst = grow + off[k];
+				hn::StoreU(hn::Add(hn::LoadU(d, gdst), upd[k]), d, gdst);
+			}
 		}
 		return;
 	}
 
-	Path<T> path_obj(path, dimension, length, time_aug, lead_lag, end_time);
-
-	T* out_ptr = out;
-
-	auto workspace = std::make_unique<T[]>(3 * max_degree + 2);
-	T* incr = workspace.get();
-	T* one_over_fact = incr + max_degree;
-	T* coefs = one_over_fact + max_degree + 1;
-
-	one_over_fact[0] = static_cast<T>(1.);
-	for (uint64_t i = 1; i < max_degree + 1; ++i) {
-		one_over_fact[i] = one_over_fact[i - 1] / i;
-	}
-
-	const uint64_t* multi_idx_ptr = multi_idx;
-
-	for (uint64_t i = 0; i < num_multi_idx; ++i) {
-		uint64_t degree = degrees[i];
-
-		if (!degree) {
-			*out_ptr = static_cast<T>(1.);
-			++out_ptr;
-			continue;
+	const uint64_t deg = FixedDeg ? FixedDeg : dyn_deg;
+	for (uint64_t s = segments; s-- > 0;) {
+		const T* row = dx_grp + s * row_stride;
+		T* grow = grad_grp + s * row_stride;
+		if (s == 0) {
+			for (uint64_t i = 1; i <= deg; ++i) hn::StoreU(zero, d, c_buf + i * lanes);
+		} else {
+			for (uint64_t i = deg; i > 0; --i) {
+				auto acc = hn::Set(d, signed_ovf[i]);
+				for (uint64_t j = 0; j + 1 < i; ++j)
+					acc = hn::MulAdd(acc, hn::LoadU(d, row + indices[j] * lanes),
+						hn::Mul(hn::LoadU(d, c_buf + (j + 1) * lanes), hn::Set(d, signed_ovf[i - j - 1])));
+				T* dst = c_buf + i * lanes;
+				hn::StoreU(hn::MulAdd(acc, hn::LoadU(d, row + indices[i - 1] * lanes), hn::LoadU(d, dst)), d, dst);
+			}
 		}
-
-		call_single_sig_coef_<T>(path_obj, out_ptr, multi_idx_ptr, degree, coefs, incr, one_over_fact, prefixes);
-		out_ptr += prefixes ? degree : 1;
-		multi_idx_ptr += degree;
+		for (uint64_t i = 1; i <= deg; ++i) {
+			auto st = hn::Set(d, ovf[i]);
+			hn::StoreU(st, d, states);
+			for (uint64_t j = 0; j + 1 < i; ++j) {
+				st = hn::MulAdd(st, hn::LoadU(d, row + indices[j] * lanes),
+					hn::Mul(hn::LoadU(d, c_buf + (j + 1) * lanes), hn::Set(d, ovf[i - j - 1])));
+				hn::StoreU(st, d, states + (j + 1) * lanes);
+			}
+			const auto out_d = hn::LoadU(d, d_buf + (i - 1) * lanes);
+			T* glast = grow + indices[i - 1] * lanes;
+			hn::StoreU(hn::MulAdd(out_d, st, hn::LoadU(d, glast)), d, glast);
+			auto sd = hn::Mul(out_d, hn::LoadU(d, row + indices[i - 1] * lanes));
+			for (uint64_t j = i - 1; j-- > 0;) {
+				T* gj = grow + indices[j] * lanes;
+				hn::StoreU(hn::MulAdd(sd, hn::LoadU(d, states + j * lanes), hn::LoadU(d, gj)), d, gj);
+				T* dj = d_buf + j * lanes;
+				hn::StoreU(hn::MulAdd(sd, hn::Set(d, ovf[i - j - 1]), hn::LoadU(d, dj)), d, dj);
+				sd = hn::Mul(sd, hn::LoadU(d, row + indices[j] * lanes));
+			}
+		}
 	}
+}
 
+template<class T, bool WordMode>
+FORCE_INLINE void load_dx_lanes_(
+	const T* base_path, uint64_t flat_path_len, uint64_t count,
+	const uint64_t* indices, const uint64_t* const* wptr, uint64_t deg,
+	uint64_t t, uint64_t dim, uint64_t aug_dim, bool plain, bool time_aug, bool lead_lag, T dt, T* incr
+) {
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	if (plain) {
+		const T* b0 = base_path + (t - 1) * dim, *b1 = b0 + dim;
+		for (uint64_t i = 0; i < deg; ++i) {
+			T* dst = incr + i * lanes;
+			if constexpr (!WordMode) {
+				const uint64_t c = indices[i];
+				for (uint64_t l = 0; l < count; ++l) dst[l] = b1[l * flat_path_len + c] - b0[l * flat_path_len + c];
+			} else {
+				for (uint64_t l = 0; l < count; ++l) { const uint64_t c = wptr[l][i]; dst[l] = b1[c] - b0[c]; }
+			}
+		}
+		return;
+	}
+	for (uint64_t i = 0; i < deg; ++i) {
+		T* dst = incr + i * lanes;
+		for (uint64_t l = 0; l < count; ++l) {
+			const uint64_t c = WordMode ? wptr[l][i] : indices[i];
+			const T* xp = WordMode ? base_path : base_path + l * flat_path_len;
+			dst[l] = load_seg_dx_(xp, t, c, dim, aug_dim, time_aug, lead_lag, dt);
+		}
+	}
+}
+
+// Streaming SIMD Horner (handles both batch-SIMD fallback when L*D > precomp cap and word-SIMD for B < lanes, incl. cnt == 1).
+template<class T, bool WordMode>
+HWY_ATTR void horner_fwd_stream_simd_(
+	const T* base_path, uint64_t flat_path_len, uint64_t count,
+	const uint64_t* indices, const uint64_t* const* wptr, uint64_t deg,
+	uint64_t segments, uint64_t dim, uint64_t aug_dim, bool plain, bool time_aug, bool lead_lag, T dt,
+	const T* ovf, T* HWY_RESTRICT coefs, T* HWY_RESTRICT incr
+) {
+	const Simd<T> d;
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	load_dx_lanes_<T, WordMode>(base_path, flat_path_len, count, indices, wptr, deg, 1, dim, aug_dim, plain, time_aug, lead_lag, dt, incr);
+	auto prod = hn::Set(d, T(1));
+	for (uint64_t i = 0; i < deg; ++i) {
+		prod = hn::Mul(prod, hn::LoadU(d, incr + i * lanes));
+		hn::StoreU(hn::Mul(prod, hn::Set(d, ovf[i + 1])), d, coefs + (i + 1) * lanes);
+	}
+	for (uint64_t t = 2; t <= segments; ++t) {
+		load_dx_lanes_<T, WordMode>(base_path, flat_path_len, count, indices, wptr, deg, t, dim, aug_dim, plain, time_aug, lead_lag, dt, incr);
+		for (uint64_t i = deg; i > 0; --i) {
+			auto acc = hn::Set(d, ovf[i]);
+			for (uint64_t j = 0; j + 1 < i; ++j)
+				acc = hn::MulAdd(acc, hn::LoadU(d, incr + j * lanes),
+					hn::Mul(hn::LoadU(d, coefs + (j + 1) * lanes), hn::Set(d, ovf[i - j - 1])));
+			T* dst = coefs + i * lanes;
+			hn::StoreU(hn::MulAdd(acc, hn::LoadU(d, incr + (i - 1) * lanes), hn::LoadU(d, dst)), d, dst);
+		}
+	}
+}
+
+template<class T, bool WordMode>
+HWY_ATTR void horner_bwd_stream_simd_(
+	const T* base_path, T* base_out, uint64_t flat_path_len, uint64_t count,
+	const uint64_t* indices, const uint64_t* const* wptr, uint64_t deg,
+	uint64_t segments, uint64_t dim, uint64_t aug_dim, bool plain, bool time_aug, bool lead_lag, T dt,
+	const T* ovf, const T* signed_ovf,
+	T* HWY_RESTRICT c_buf, T* HWY_RESTRICT d_buf, T* HWY_RESTRICT incr,
+	T* HWY_RESTRICT states, T* HWY_RESTRICT cur_upd, T* HWY_RESTRICT prev_upd
+) {
+	const Simd<T> d;
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+	const auto zero = hn::Zero(d);
+	for (uint64_t t = segments; t >= 1; --t) {
+		load_dx_lanes_<T, WordMode>(base_path, flat_path_len, count, indices, wptr, deg, t, dim, aug_dim, plain, time_aug, lead_lag, dt, incr);
+		if (t == 1) {
+			for (uint64_t i = 1; i <= deg; ++i) hn::StoreU(zero, d, c_buf + i * lanes);
+		} else {
+			for (uint64_t i = deg; i > 0; --i) {
+				auto acc = hn::Set(d, signed_ovf[i]);
+				for (uint64_t j = 0; j + 1 < i; ++j)
+					acc = hn::MulAdd(acc, hn::LoadU(d, incr + j * lanes),
+						hn::Mul(hn::LoadU(d, c_buf + (j + 1) * lanes), hn::Set(d, signed_ovf[i - j - 1])));
+				T* dst = c_buf + i * lanes;
+				hn::StoreU(hn::MulAdd(acc, hn::LoadU(d, incr + (i - 1) * lanes), hn::LoadU(d, dst)), d, dst);
+			}
+		}
+		for (uint64_t k = 0; k < deg; ++k) hn::StoreU(zero, d, cur_upd + k * lanes);
+		for (uint64_t i = 1; i <= deg; ++i) {
+			auto st = hn::Set(d, ovf[i]);
+			hn::StoreU(st, d, states);
+			for (uint64_t j = 0; j + 1 < i; ++j) {
+				st = hn::MulAdd(st, hn::LoadU(d, incr + j * lanes),
+					hn::Mul(hn::LoadU(d, c_buf + (j + 1) * lanes), hn::Set(d, ovf[i - j - 1])));
+				hn::StoreU(st, d, states + (j + 1) * lanes);
+			}
+			const auto out_d = hn::LoadU(d, d_buf + (i - 1) * lanes);
+			T* u_last = cur_upd + (i - 1) * lanes;
+			hn::StoreU(hn::MulAdd(out_d, st, hn::LoadU(d, u_last)), d, u_last);
+			auto sd = hn::Mul(out_d, hn::LoadU(d, incr + (i - 1) * lanes));
+			for (uint64_t j = i - 1; j-- > 0;) {
+				T* uj = cur_upd + j * lanes;
+				hn::StoreU(hn::MulAdd(sd, hn::LoadU(d, states + j * lanes), hn::LoadU(d, uj)), d, uj);
+				T* dj = d_buf + j * lanes;
+				hn::StoreU(hn::MulAdd(sd, hn::Set(d, ovf[i - j - 1]), hn::LoadU(d, dj)), d, dj);
+				sd = hn::Mul(sd, hn::LoadU(d, incr + j * lanes));
+			}
+		}
+		for (uint64_t i = 0; i < deg; ++i) {
+			const T* cu = cur_upd + i * lanes;
+			T* pu = prev_upd + i * lanes;
+			for (uint64_t l = 0; l < count; ++l) {
+				const uint64_t c = WordMode ? wptr[l][i] : indices[i];
+				T* op = WordMode ? base_out : base_out + l * flat_path_len;
+				if (!lead_lag) {
+					if (!(time_aug && c == aug_dim - 1)) op[t * dim + c] += cu[l] - pu[l];
+					pu[l] = cu[l];
+				} else {
+					scatter_seg_grad_(op, t, c, cu[l], dim, aug_dim, time_aug, true);
+				}
+			}
+		}
+	}
+	if (!lead_lag) {
+		for (uint64_t i = 0; i < deg; ++i) {
+			const T* pu = prev_upd + i * lanes;
+			for (uint64_t l = 0; l < count; ++l) {
+				const uint64_t c = WordMode ? wptr[l][i] : indices[i];
+				if (time_aug && c == aug_dim - 1) continue;
+				(WordMode ? base_out : base_out + l * flat_path_len)[c] -= pu[l];
+			}
+		}
+	}
+}
+
+struct HornerWordMeta {
+	uint64_t max_degree = 0, result_length = 0, idx_total = 0, aug_dim = 0, segments = 0;
+};
+
+struct HornerWordOrder {
+	SmallBuf_<uint64_t, 64> idx_off, out_off, ord;
+	HornerWordOrder(const uint64_t* degrees, uint64_t num_words, bool prefixes, bool sort_by_deg)
+		: idx_off(num_words), out_off(num_words), ord(num_words) {
+		uint64_t ci = 0, co = 0;
+		for (uint64_t w = 0; w < num_words; ++w) {
+			idx_off.data()[w] = ci;
+			out_off.data()[w] = co;
+			ord.data()[w] = w;
+			ci += degrees[w];
+			co += (prefixes && degrees[w]) ? degrees[w] : 1;
+		}
+		if (sort_by_deg && num_words > 1)
+			std::stable_sort(ord.data(), ord.data() + num_words, [&](uint64_t a, uint64_t b) { return degrees[a] < degrees[b]; });
+	}
+};
+
+template<class T>
+HornerWordMeta validate_horner_meta_(
+	const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees,
+	uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, bool prefixes, int n_jobs, const char* op
+) {
+	if (dimension == 0) throw std::invalid_argument(std::string(op) + " received path of dimension 0");
+	if (n_jobs == 0) throw std::invalid_argument("n_jobs cannot be 0");
+	HornerWordMeta m;
+	for (uint64_t i = 0; i < num_multi_idx; ++i) {
+		m.max_degree = std::max(m.max_degree, degrees[i]);
+		m.result_length += (prefixes && degrees[i]) ? degrees[i] : 1;
+		m.idx_total += degrees[i];
+	}
+	m.aug_dim = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
+	for (uint64_t k = 0; k < m.idx_total; ++k)
+		if (multi_idx[k] >= m.aug_dim)
+			throw std::invalid_argument(std::string(op) + ": multi_idx element out of range");
+	m.segments = length > 1 ? (length - 1) * (lead_lag ? 2 : 1) : 0;
+	return m;
 }
 
 template<std::floating_point T>
 void sig_coef_(
-	const T* path,
-	T* out,
-	const uint64_t* multi_idx,
-	uint64_t num_multi_idx, // len(multi_idx)
-	const uint64_t* degrees, // [ len(multi_index[i]) for i in 0:num_multi_index ]
-	uint64_t batch_size,
-	uint64_t dimension,
-	uint64_t length,
-	bool time_aug,
-	bool lead_lag,
-	T end_time,
-	bool prefixes,
-	int n_jobs
-)
-{
-	//Deal with trivial cases
-	if (dimension == 0) { throw std::invalid_argument("sig_coef received path of dimension 0"); }
+	const T* path, T* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees,
+	uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, T end_time, bool prefixes
+) {
+	sig_coef_<T>(path, out, multi_idx, num_multi_idx, degrees, 1, dimension, length, time_aug, lead_lag, end_time, prefixes, 1);
+}
 
-	Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
-
-	//General case and degree = 1 case
-	const uint64_t flat_path_length = dimension * length;
-	uint64_t result_length = 0;
-
-	if (prefixes) {
-		for (uint64_t i = 0; i < num_multi_idx; ++i)
-			result_length += degrees[i] ? degrees[i] : 1;
-	}
-	else {
-		result_length = num_multi_idx;
-	}
-
-	constexpr uint64_t lanes = vec_batch_lanes<T>;
-	if constexpr (lanes > 1) {
-		if (batch_size >= lanes && length > 1 && num_multi_idx) {
-			uint64_t max_degree = 0, idx_total = 0;
+template<std::floating_point T>
+void sig_coef_(
+	const T* path, T* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees,
+	uint64_t batch_size, uint64_t dimension, uint64_t length,
+	bool time_aug, bool lead_lag, T end_time, bool prefixes, int n_jobs
+) {
+	const auto m = validate_horner_meta_<T>(multi_idx, num_multi_idx, degrees, dimension, length, time_aug, lead_lag, prefixes, n_jobs, "sig_coef");
+	if (batch_size == 0 || num_multi_idx == 0) return;
+	const uint64_t flat_path_len = dimension * length;
+	if (length <= 1) {
+		for (uint64_t b = 0; b < batch_size; ++b) {
+			T* dst = out + b * m.result_length;
+			std::fill_n(dst, m.result_length, T(0));
+			uint64_t off = 0;
 			for (uint64_t i = 0; i < num_multi_idx; ++i) {
-				max_degree = std::max(max_degree, degrees[i]);
-				idx_total += degrees[i];
+				if (!degrees[i]) dst[off] = T(1);
+				off += (prefixes && degrees[i]) ? degrees[i] : 1;
 			}
-			for (uint64_t i = 0; i < idx_total; ++i)
-				if (multi_idx[i] >= dummy_path_obj.dimension())
-					throw std::invalid_argument("sig_coef: multi_idx element out of range");
-			constexpr uint64_t stack_degree = 20;
-			std::array<T, stack_degree + 1> local_one_over_fact;
-			std::vector<T> heap_one_over_fact;
-			if (max_degree > stack_degree)
-				heap_one_over_fact.resize(max_degree + 1);
-			T* const one_over_fact = max_degree > stack_degree
-				? heap_one_over_fact.data() : local_one_over_fact.data();
-			one_over_fact[0] = T(1);
-			for (uint64_t i = 1; i <= max_degree; ++i)
-				one_over_fact[i] = one_over_fact[i - 1] / i;
-			const uint64_t groups = (batch_size + lanes - 1) / lanes;
-			auto work_range = [&](uint64_t start, uint64_t end) HWY_ATTR {
-				const Simd<T> d;
-				std::array<T, (2 * stack_degree + 1) * lanes> local_workspace;
-				std::vector<T> heap_workspace;
-				if (max_degree > stack_degree)
-					heap_workspace.resize((2 * max_degree + 1) * lanes);
-				T* const coefs = max_degree > stack_degree
-					? heap_workspace.data() : local_workspace.data();
-				T* const increments = coefs + (max_degree + 1) * lanes;
-				std::fill_n(increments, max_degree * lanes, T(0));
-				for (uint64_t group = start; group < end; ++group) {
-					const uint64_t first = group * lanes;
-					const uint64_t count = std::min(lanes, batch_size - first);
-					const T* group_path = path + first * flat_path_length;
-					const uint64_t* indices = multi_idx;
-					uint64_t out_offset = 0;
-					for (uint64_t word = 0; word < num_multi_idx; ++word) {
-						const uint64_t degree = degrees[word];
-						if (!degree) {
-							for (uint64_t lane = 0; lane < count; ++lane)
-								out[(first + lane) * result_length + out_offset] = T(1);
-							++out_offset;
-							continue;
+		}
+		return;
+	}
+
+	SmallBuf_<T, k_horner_stack_deg + 1> ovf_buf(m.max_degree + 1);
+	fill_inv_fact_<T>(ovf_buf.data(), nullptr, m.max_degree);
+	const T* ovf = ovf_buf.data();
+	const T dt = end_time / T(m.segments);
+	const bool plain = !time_aug && !lead_lag;
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+
+	if (lanes > 1 && batch_size >= lanes) {
+		const uint64_t groups = (batch_size + lanes - 1) / lanes;
+		const uint64_t dx_elems = m.segments * m.aug_dim * lanes;
+		const bool use_precomp = dx_elems <= k_horner_precomp_cap;
+		auto work_range = [&](uint64_t start, uint64_t end) HWY_ATTR {
+			SmallBuf_<T, (2 * k_horner_stack_deg + 1) * lanes> ws((2 * m.max_degree + 1) * lanes);
+			T* coefs = ws.data(), *incr = coefs + (m.max_degree + 1) * lanes;
+			SmallBuf_<T, k_horner_precomp_stack> dx_buf(use_precomp ? dx_elems : 1);
+			if (!use_precomp) std::fill_n(incr, m.max_degree * lanes, T(0));
+			for (uint64_t group = start; group < end; ++group) {
+				const uint64_t first = group * lanes, count = std::min(lanes, batch_size - first);
+				const T* gp = path + first * flat_path_len;
+				if (use_precomp)
+					precompute_group_dx_<T>(gp, flat_path_len, count, length, m.segments, dimension, m.aug_dim, time_aug, lead_lag, dt, dx_buf.data());
+				const uint64_t* indices = multi_idx;
+				uint64_t out_off = 0;
+				for (uint64_t w = 0; w < num_multi_idx; ++w) {
+					const uint64_t deg = degrees[w];
+					if (!deg) {
+						for (uint64_t l = 0; l < count; ++l) out[(first + l) * m.result_length + out_off] = T(1);
+						++out_off;
+						continue;
+					}
+					if (use_precomp) {
+						switch (deg) {
+						case 1:  horner_fwd_precomp_<T, 1>(dx_buf.data(), indices, deg, m.segments, m.aug_dim, ovf, coefs); break;
+						case 2:  horner_fwd_precomp_<T, 2>(dx_buf.data(), indices, deg, m.segments, m.aug_dim, ovf, coefs); break;
+						case 3:  horner_fwd_precomp_<T, 3>(dx_buf.data(), indices, deg, m.segments, m.aug_dim, ovf, coefs); break;
+						case 4:  horner_fwd_precomp_<T, 4>(dx_buf.data(), indices, deg, m.segments, m.aug_dim, ovf, coefs); break;
+						default: horner_fwd_precomp_<T, 0>(dx_buf.data(), indices, deg, m.segments, m.aug_dim, ovf, coefs); break;
 						}
-						T clock = T(0) * dummy_path_obj.time_step();
-						for (uint64_t time = 1; time < dummy_path_obj.length(); ++time) {
-							const T next_clock = clock + dummy_path_obj.time_step();
-							for (uint64_t i = 0; i < degree; ++i) {
-								const uint64_t c = indices[i];
-								if (time_aug && c == dummy_path_obj.dimension() - 1) {
-									std::fill_n(increments + i * lanes, count, next_clock - clock);
-									continue;
-								}
-								const bool lead = lead_lag && c >= dimension;
-								const uint64_t col = lead ? c - dimension : c;
-								const uint64_t prev = lead_lag ? (time - 1 + lead) / 2 : time - 1;
-								const uint64_t next = lead_lag ? (time + lead) / 2 : time;
-								const T* previous_channel = group_path + prev * dimension + col;
-								const T* next_channel = group_path + next * dimension + col;
-								for (uint64_t lane = 0; lane < count; ++lane)
-									increments[i * lanes + lane] = next_channel[lane * flat_path_length] - previous_channel[lane * flat_path_length];
-							}
-							clock = next_clock;
-							if (time == 1) {
-								auto product = hn::Set(d, T(1));
-								for (uint64_t i = 0; i < degree; ++i) {
-									product = hn::Mul(product, hn::LoadU(d, increments + i * lanes));
-									hn::StoreU(hn::Mul(product, hn::Set(d, one_over_fact[i + 1])),
-										d, coefs + (i + 1) * lanes);
-								}
-							} else {
-								for (uint64_t i = degree; i > 0; --i) {
-									auto acc = hn::Set(d, one_over_fact[i]);
-									for (uint64_t j = 0; j + 1 < i; ++j)
-										acc = hn::Add(hn::Mul(acc, hn::LoadU(d, increments + j * lanes)),
-											hn::Mul(hn::LoadU(d, coefs + (j + 1) * lanes), hn::Set(d, one_over_fact[i - j - 1])));
-									T* result = coefs + i * lanes;
-									hn::StoreU(hn::Add(hn::LoadU(d, result),
-										hn::Mul(acc, hn::LoadU(d, increments + (i - 1) * lanes))), d, result);
-								}
-							}
+					} else {
+						horner_fwd_stream_simd_<T, false>(gp, flat_path_len, count, indices, nullptr, deg,
+							m.segments, dimension, m.aug_dim, plain, time_aug, lead_lag, dt, ovf, coefs, incr);
+					}
+					const uint64_t out_sz = prefixes ? deg : 1;
+					for (uint64_t l = 0; l < count; ++l)
+						for (uint64_t i = 0; i < out_sz; ++i)
+							out[(first + l) * m.result_length + out_off + i] = coefs[(prefixes ? i + 1 : deg) * lanes + l];
+					out_off += out_sz;
+					indices += deg;
+				}
+			}
+		};
+		if (groups == 1 || n_jobs == 1) work_range(0, groups);
+		else spawn_batch_threads(groups, n_jobs, work_range);
+		return;
+	}
+
+	HornerWordOrder layout(degrees, num_multi_idx, prefixes, lanes > 1);
+	auto work_batch = [&](uint64_t begin, uint64_t end) HWY_ATTR {
+		SmallBuf_<T, (2 * k_horner_stack_deg + 1) * lanes> ws((2 * m.max_degree + 1) * lanes);
+		T* coefs = ws.data(), *incr = coefs + (m.max_degree + 1) * lanes;
+		for (uint64_t b = begin; b < end; ++b) {
+			const T* xp = path + b * flat_path_len;
+			T* op = out + b * m.result_length;
+			for (uint64_t pos = 0; pos < num_multi_idx;) {
+				const uint64_t w0 = layout.ord.data()[pos], deg = degrees[w0];
+				if (!deg) { op[layout.out_off.data()[w0]] = T(1); ++pos; continue; }
+				uint64_t g_end = pos + 1;
+				while (g_end < num_multi_idx && degrees[layout.ord.data()[g_end]] == deg && g_end - pos < lanes) ++g_end;
+				const uint64_t cnt = g_end - pos;
+				const uint64_t* wptr[lanes];
+				for (uint64_t l = 0; l < cnt; ++l) wptr[l] = multi_idx + layout.idx_off.data()[layout.ord.data()[pos + l]];
+				std::fill_n(incr, deg * lanes, T(0));
+				horner_fwd_stream_simd_<T, true>(xp, flat_path_len, cnt, nullptr, wptr, deg,
+					m.segments, dimension, m.aug_dim, plain, time_aug, lead_lag, dt, ovf, coefs, incr);
+				const uint64_t out_sz = prefixes ? deg : 1;
+				for (uint64_t l = 0; l < cnt; ++l) {
+					T* dst = op + layout.out_off.data()[layout.ord.data()[pos + l]];
+					for (uint64_t i = 0; i < out_sz; ++i) dst[i] = coefs[(prefixes ? i + 1 : deg) * lanes + l];
+				}
+				pos = g_end;
+			}
+		}
+	};
+	if (batch_size == 1 || n_jobs == 1) work_batch(0, batch_size);
+	else spawn_batch_threads(batch_size, n_jobs, work_batch);
+}
+
+template<std::floating_point T>
+void sig_coef_backprop_(
+	const T* path, T* out, const T* coefs, const T* derivs,
+	const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees,
+	uint64_t batch_size, uint64_t dimension, uint64_t length,
+	bool time_aug, bool lead_lag, T end_time, int n_jobs
+) {
+	const auto m = validate_horner_meta_<T>(multi_idx, num_multi_idx, degrees, dimension, length, time_aug, lead_lag, true, n_jobs, "sig_coef_backprop");
+	if (batch_size == 0) return;
+	const uint64_t flat_path_len = dimension * length;
+	if (length <= 1 || num_multi_idx == 0) {
+		std::fill_n(out, batch_size * flat_path_len, T(0));
+		return;
+	}
+
+	SmallBuf_<T, k_horner_stack_deg + 1> ovf_buf(m.max_degree + 1), sovf_buf(m.max_degree + 1);
+	fill_inv_fact_<T>(ovf_buf.data(), sovf_buf.data(), m.max_degree);
+	const T* ovf = ovf_buf.data(), *signed_ovf = sovf_buf.data();
+	const T dt = end_time / T(m.segments);
+	const bool plain = !time_aug && !lead_lag;
+	constexpr uint64_t lanes = vec_batch_lanes<T>;
+
+	if (lanes > 1 && batch_size >= lanes) {
+		const uint64_t groups = (batch_size + lanes - 1) / lanes;
+		const uint64_t dx_elems = m.segments * m.aug_dim * lanes;
+		const bool use_precomp = dx_elems <= k_horner_precomp_cap;
+		auto work_range = [&](uint64_t start, uint64_t end) HWY_ATTR {
+			SmallBuf_<T, (6 * k_horner_stack_deg + 1) * lanes> ws((6 * m.max_degree + 1) * lanes);
+			T* c_buf = ws.data(), *d_buf = c_buf + (m.max_degree + 1) * lanes;
+			T* incr = d_buf + m.max_degree * lanes, *states = incr + m.max_degree * lanes;
+			T* cur_upd = states + m.max_degree * lanes, *prev_upd = cur_upd + m.max_degree * lanes;
+			SmallBuf_<T, k_horner_precomp_stack> pre_buf(use_precomp ? 2 * dx_elems : 1);
+			T* dx_grp = pre_buf.data(), *grad_grp = dx_grp + dx_elems;
+
+			for (uint64_t group = start; group < end; ++group) {
+				const uint64_t first = group * lanes, count = std::min(lanes, batch_size - first);
+				const T* gp = path + first * flat_path_len;
+				T* gout = out + first * flat_path_len;
+				if (use_precomp) {
+					precompute_group_dx_<T>(gp, flat_path_len, count, length, m.segments, dimension, m.aug_dim, time_aug, lead_lag, dt, dx_grp);
+					std::fill_n(grad_grp, dx_elems, T(0));
+				} else {
+					std::fill_n(gout, count * flat_path_len, T(0));
+				}
+				const uint64_t* indices = multi_idx;
+				uint64_t coef_off = 0;
+				for (uint64_t w = 0; w < num_multi_idx; ++w) {
+					const uint64_t deg = degrees[w];
+					if (!deg) { ++coef_off; continue; }
+					std::fill_n(c_buf, (deg + 1) * lanes, T(0));
+					std::fill_n(d_buf, deg * lanes, T(0));
+					for (uint64_t l = 0; l < count; ++l) {
+						c_buf[l] = T(1);
+						const T* mc = coefs + (first + l) * m.result_length + coef_off;
+						const T* md = derivs + (first + l) * m.result_length + coef_off;
+						for (uint64_t i = 0; i < deg; ++i) { c_buf[(i + 1) * lanes + l] = mc[i]; d_buf[i * lanes + l] = md[i]; }
+					}
+					if (use_precomp) {
+						switch (deg) {
+						case 1:  horner_bwd_precomp_<T, 1>(dx_grp, grad_grp, indices, deg, m.segments, m.aug_dim, ovf, signed_ovf, c_buf, d_buf, states); break;
+						case 2:  horner_bwd_precomp_<T, 2>(dx_grp, grad_grp, indices, deg, m.segments, m.aug_dim, ovf, signed_ovf, c_buf, d_buf, states); break;
+						case 3:  horner_bwd_precomp_<T, 3>(dx_grp, grad_grp, indices, deg, m.segments, m.aug_dim, ovf, signed_ovf, c_buf, d_buf, states); break;
+						case 4:  horner_bwd_precomp_<T, 4>(dx_grp, grad_grp, indices, deg, m.segments, m.aug_dim, ovf, signed_ovf, c_buf, d_buf, states); break;
+						default: horner_bwd_precomp_<T, 0>(dx_grp, grad_grp, indices, deg, m.segments, m.aug_dim, ovf, signed_ovf, c_buf, d_buf, states); break;
 						}
-						const uint64_t output_size = prefixes ? degree : 1;
-						for (uint64_t lane = 0; lane < count; ++lane)
-							for (uint64_t i = 0; i < output_size; ++i)
-								out[(first + lane) * result_length + out_offset + i] =
-									coefs[(prefixes ? i + 1 : degree) * lanes + lane];
-						out_offset += output_size;
-						indices += degree;
+					} else {
+						std::fill_n(incr, deg * lanes, T(0));
+						std::fill_n(prev_upd, deg * lanes, T(0));
+						horner_bwd_stream_simd_<T, false>(gp, gout, flat_path_len, count, indices, nullptr, deg,
+							m.segments, dimension, m.aug_dim, plain, time_aug, lead_lag, dt, ovf, signed_ovf,
+							c_buf, d_buf, incr, states, cur_upd, prev_upd);
+					}
+					coef_off += deg;
+					indices += deg;
+				}
+				if (use_precomp)
+					scatter_group_grad_<T>(grad_grp, gout, flat_path_len, count, length, m.segments, dimension, m.aug_dim, lead_lag);
+			}
+		};
+		if (groups == 1 || n_jobs == 1) work_range(0, groups);
+		else spawn_batch_threads(groups, n_jobs, work_range);
+		return;
+	}
+
+	HornerWordOrder layout(degrees, num_multi_idx, true, lanes > 1);
+	auto work_batch = [&](uint64_t begin, uint64_t end) HWY_ATTR {
+		SmallBuf_<T, (6 * k_horner_stack_deg + 1) * lanes> ws((6 * m.max_degree + 1) * lanes);
+		T* c_buf = ws.data(), *d_buf = c_buf + (m.max_degree + 1) * lanes;
+		T* incr = d_buf + m.max_degree * lanes, *states = incr + m.max_degree * lanes;
+		T* cur_upd = states + m.max_degree * lanes, *prev_upd = cur_upd + m.max_degree * lanes;
+
+		for (uint64_t b = begin; b < end; ++b) {
+			const T* xp = path + b * flat_path_len;
+			T* op = out + b * flat_path_len;
+			std::fill_n(op, flat_path_len, T(0));
+			const T* bc = coefs + b * m.result_length, *bd = derivs + b * m.result_length;
+			for (uint64_t pos = 0; pos < num_multi_idx;) {
+				const uint64_t w0 = layout.ord.data()[pos], deg = degrees[w0];
+				if (!deg) { ++pos; continue; }
+				uint64_t g_end = pos + 1;
+				while (g_end < num_multi_idx && degrees[layout.ord.data()[g_end]] == deg && g_end - pos < lanes) ++g_end;
+				const uint64_t cnt = g_end - pos;
+				const uint64_t* wptr[lanes];
+				std::fill_n(c_buf, (deg + 1) * lanes, T(0));
+				std::fill_n(d_buf, deg * lanes, T(0));
+				std::fill_n(incr, deg * lanes, T(0));
+				std::fill_n(prev_upd, deg * lanes, T(0));
+				for (uint64_t l = 0; l < cnt; ++l) {
+					const uint64_t wl = layout.ord.data()[pos + l];
+					wptr[l] = multi_idx + layout.idx_off.data()[wl];
+					c_buf[l] = T(1);
+					for (uint64_t i = 0; i < deg; ++i) {
+						c_buf[(i + 1) * lanes + l] = bc[layout.out_off.data()[wl] + i];
+						d_buf[i * lanes + l] = bd[layout.out_off.data()[wl] + i];
 					}
 				}
-			};
-			spawn_batch_threads(groups, n_jobs, work_range);
-			return;
-		}
-	}
-
-	auto sig_func = [&](const T* path_ptr, T* out_ptr) {
-		sig_coef_<T>(path_ptr, out_ptr, multi_idx, num_multi_idx, degrees, dimension, length, time_aug, lead_lag, end_time, prefixes);
-	};
-
-	multi_threaded_batch(sig_func, batch_size, n_jobs,
-		make_batch(path, flat_path_length), make_batch(out, result_length));
-}
-
-//////////////////////////////////////////////////////////////////////////////////////////////
-// backpropagation
-//////////////////////////////////////////////////////////////////////////////////////////////
-
-FORCE_INLINE bool sig_coef_backprop_skip(uint64_t data_dimension, uint64_t pre_time_aug_dim, uint64_t idx, bool lead_lag, bool parity) {
-	// Determine whether the derivative with respect to incr[i] needs to be computed, or can be skipped
-
-	return (idx >= pre_time_aug_dim) || (lead_lag && (parity == (idx < data_dimension)));
-}
-
-template<std::floating_point T>
-FORCE_INLINE void uncombine_coefs_(
-	T* coefs,
-	const T* incr,
-	uint64_t degree,
-	const T* signed_one_over_fact
-) {
-	// Reconstruct coefs for previous time step using Chen's inverse relation:
-	// S(x_{1:n-1}) = S(x_{1:n}) * S(-x_{n-1:n})
-	//
-	// coefs[i] = coefs[i]
-	//    + sum_{j=0}^{i-1} coefs[j] * prod_{k=j}^{i-1} incr[k] * (-1)^{i-j} / (i-j)!
-	//
-	for (uint64_t i = degree; i > 0; --i) {
-		T acc = signed_one_over_fact[i];
-		for (uint64_t j = 0; j + 1 < i; ++j) {
-			acc = acc * incr[j] + coefs[j + 1] * signed_one_over_fact[i - j - 1];
-		}
-		coefs[i] += acc * incr[i - 1];
-	}
-}
-
-template<std::floating_point T>
-FORCE_INLINE void backprop_horner_(
-	const uint64_t* multi_idx,
-	uint64_t degree,
-	const T* coefs,
-	const T* incr,
-	T* states,
-	T* incr_derivs,
-	T* derivs,
-	const T* one_over_fact,
-	uint64_t data_dimension,
-	uint64_t pre_time_aug_dim,
-	bool lead_lag,
-	bool parity,
-	T* pos,
-	T* neg
-) {
-	std::fill(incr_derivs, incr_derivs + degree, static_cast<T>(0.));
-
-	for (uint64_t i = 1; i < degree + 1; ++i) {
-		states[0] = one_over_fact[i];
-		for (uint64_t j = 0; j + 1 < i; ++j) {
-			states[j + 1] = states[j] * incr[j]
-				+ coefs[j + 1] * one_over_fact[i - j - 1];
-		}
-
-		const T output_deriv = derivs[i - 1];
-		incr_derivs[i - 1] += output_deriv * states[i - 1];
-
-		T state_deriv = output_deriv * incr[i - 1];
-		for (uint64_t j = i - 1; j-- > 0;) {
-			incr_derivs[j] += state_deriv * states[j];
-			derivs[j] += state_deriv * one_over_fact[i - j - 1];
-			state_deriv *= incr[j];
-		}
-	}
-
-	for (uint64_t i = 0; i < degree; ++i) {
-		uint64_t idx = multi_idx[i];
-		if (sig_coef_backprop_skip(data_dimension, pre_time_aug_dim, idx, lead_lag, parity)) {
-			continue;
-		}
-		if (lead_lag && parity) {
-			idx -= data_dimension;
-		}
-		pos[idx] += incr_derivs[i];
-		neg[idx] -= incr_derivs[i];
-	}
-}
-
-template<std::floating_point T>
-FORCE_INLINE void single_sig_coef_backprop_(
-	const Path<T>& path,
-	T* out, // Should be zeroed
-	const uint64_t* multi_idx,
-	uint64_t degree,
-	T* coefs,
-	T* incr,
-	T* states,
-	T* incr_derivs,
-	T* derivs,
-	const T* one_over_fact,
-	const T* signed_one_over_fact
-) {
-	const bool lead_lag = path.lead_lag();
-	const uint64_t pre_time_aug_dim = path.dimension() - (path.time_aug() ? 1 : 0);
-	const uint64_t data_dimension = path.data_dimension();
-	const uint64_t data_length = path.data_length();
-
-	Point<T> next_pt(--path.end());
-	Point<T> prev_pt(----path.end());
-	const Point<T> first_pt(path.begin());
-
-	T* pos = out + data_dimension * (data_length - 1);
-	T* neg = pos - data_dimension;
-	bool parity = false;
-
-	while (next_pt != first_pt) {
-
-		// Populate incr
-		for (uint64_t i = 0; i < degree; ++i) {
-			const uint64_t idx = multi_idx[i];
-			incr[i] = next_pt[idx] - prev_pt[idx];
-		}
-
-		if (prev_pt == first_pt)
-			std::fill_n(coefs + 1, degree, T(0));
-		else
-			uncombine_coefs_(coefs, incr, degree, signed_one_over_fact);
-
-		backprop_horner_(multi_idx, degree, coefs, incr, states, incr_derivs, derivs, one_over_fact,
-			data_dimension, pre_time_aug_dim, lead_lag, parity, pos, neg);
-
-		--next_pt;
-		if (next_pt != first_pt) {
-			--prev_pt;
-			if (!lead_lag || parity) {
-				pos -= data_dimension;
-				neg -= data_dimension;
+				horner_bwd_stream_simd_<T, true>(xp, op, flat_path_len, cnt, nullptr, wptr, deg,
+					m.segments, dimension, m.aug_dim, plain, time_aug, lead_lag, dt, ovf, signed_ovf,
+					c_buf, d_buf, incr, states, cur_upd, prev_upd);
+				pos = g_end;
 			}
-			parity = !parity;
 		}
-	}
-}
-
-template<std::floating_point T, uint64_t degree>
-void single_sig_coef_backprop_template_(
-	const Path<T>& path,
-	T* out,
-	const uint64_t* multi_idx,
-	T* coefs,
-	T* incr,
-	T* states,
-	T* incr_derivs,
-	T* derivs,
-	const T* one_over_fact,
-	const T* signed_one_over_fact
-) {
-	single_sig_coef_backprop_(path, out, multi_idx, degree, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-}
-
-template<std::floating_point T>
-void call_single_sig_coef_backprop_(
-	const Path<T>& path,
-	T* out,
-	const uint64_t* multi_idx,
-	uint64_t degree,
-	T* coefs,
-	T* incr,
-	T* states,
-	T* incr_derivs,
-	T* derivs,
-	const T* one_over_fact,
-	const T* signed_one_over_fact
-) {
-	switch (degree) {
-	case 1:  return single_sig_coef_backprop_template_<T, 1>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 2:  return single_sig_coef_backprop_template_<T, 2>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 3:  return single_sig_coef_backprop_template_<T, 3>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 4:  return single_sig_coef_backprop_template_<T, 4>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 5:  return single_sig_coef_backprop_template_<T, 5>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 6:  return single_sig_coef_backprop_template_<T, 6>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 7:  return single_sig_coef_backprop_template_<T, 7>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 8:  return single_sig_coef_backprop_template_<T, 8>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 9:  return single_sig_coef_backprop_template_<T, 9>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 10: return single_sig_coef_backprop_template_<T, 10>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 11: return single_sig_coef_backprop_template_<T, 11>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 12: return single_sig_coef_backprop_template_<T, 12>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 13: return single_sig_coef_backprop_template_<T, 13>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 14: return single_sig_coef_backprop_template_<T, 14>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 15: return single_sig_coef_backprop_template_<T, 15>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 16: return single_sig_coef_backprop_template_<T, 16>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 17: return single_sig_coef_backprop_template_<T, 17>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 18: return single_sig_coef_backprop_template_<T, 18>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 19: return single_sig_coef_backprop_template_<T, 19>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	case 20: return single_sig_coef_backprop_template_<T, 20>(path, out, multi_idx, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	default:
-		return single_sig_coef_backprop_(path, out, multi_idx, degree, coefs, incr, states, incr_derivs, derivs, one_over_fact, signed_one_over_fact);
-	}
-
-
-}
-
-
-template<std::floating_point T>
-void sig_coef_backprop_(
-	const T* path,
-	T* out,
-	const T* coefs,
-	const T* derivs,
-	const uint64_t* multi_idx,
-	uint64_t num_multi_idx, // len(multi_idx)
-	const uint64_t* degrees, // [ len(multi_index[i]) for i in 0:num_multi_index ]
-	uint64_t dimension,
-	uint64_t length,
-	bool time_aug,
-	bool lead_lag,
-	T end_time
-) {
-
-	if (dimension == 0) { throw std::invalid_argument("sig_coef_backprop received path of dimension 0"); }
-
-	uint64_t max_degree = 0;
-	uint64_t idx_total = 0;
-#ifdef _MSC_VER
-#pragma loop(no_vector)
-#endif
-	for (uint64_t i = 0; i < num_multi_idx; ++i) {
-		max_degree = std::max(max_degree, degrees[i]);
-		idx_total += degrees[i];
-	}
-
-	const uint64_t aug_dim = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
-	for (uint64_t k = 0; k < idx_total; ++k)
-		if (multi_idx[k] >= aug_dim)
-			throw std::invalid_argument("sig_coef_backprop: multi_idx element out of range");
-
-	const uint64_t path_length = dimension * length;
-	std::fill(out, out + path_length, static_cast<T>(0.));
-
-	if (length <= 1) {
-		return;
-	}
-
-	Path<T> path_obj(path, dimension, length, time_aug, lead_lag, end_time);
-
-	auto workspace = std::make_unique<T[]>(7 * max_degree + 3);
-	T* one_over_fact = workspace.get();
-	T* signed_one_over_fact = one_over_fact + max_degree + 1;
-	T* coefs_copy = signed_one_over_fact + max_degree + 1;
-	T* incr = coefs_copy + max_degree + 1;
-	T* states = incr + max_degree;
-	T* incr_derivs = states + max_degree;
-	T* derivs_copy = incr_derivs + max_degree;
-
-	one_over_fact[0] = static_cast<T>(1.);
-	signed_one_over_fact[0] = static_cast<T>(1.);
-	T sgn = static_cast<T>(-1.);
-	for (uint64_t i = 1; i < max_degree + 1; ++i, sgn = -sgn) {
-		one_over_fact[i] = one_over_fact[i - 1] / i;
-		signed_one_over_fact[i] = sgn * one_over_fact[i];
-	}
-
-	const uint64_t* multi_idx_ptr = multi_idx;
-
-	for (uint64_t i = 0; i < num_multi_idx; ++i) {
-		uint64_t degree = degrees[i];
-
-		if (!degree) {
-			coefs += 1;
-			derivs += 1;
-			continue;
-		}
-
-		coefs_copy[0] = static_cast<T>(1.);
-		std::copy(coefs, coefs + degree, coefs_copy + 1);
-		std::copy(derivs, derivs + degree, derivs_copy);
-
-		call_single_sig_coef_backprop_<T>(path_obj, out, multi_idx_ptr, degree, coefs_copy, incr, states, incr_derivs, derivs_copy, one_over_fact, signed_one_over_fact);
-		coefs += degree;
-		derivs += degree;
-		multi_idx_ptr += degree;
-	}
-
-}
-
-template<std::floating_point T>
-void sig_coef_backprop_(
-	const T* path,
-	T* out,
-	const T* coefs,
-	const T* derivs,
-	const uint64_t* multi_idx,
-	uint64_t num_multi_idx, // len(multi_idx)
-	const uint64_t* degrees, // [ len(multi_index[i]) for i in 0:num_multi_index ]
-	uint64_t batch_size,
-	uint64_t dimension,
-	uint64_t length,
-	bool time_aug,
-	bool lead_lag,
-	T end_time,
-	int n_jobs
-)
-{
-	//Deal with trivial cases
-	if (dimension == 0) { throw std::invalid_argument("sig_coef_backprop received path of dimension 0"); }
-
-	Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
-
-	//General case and degree = 1 case
-	const uint64_t flat_path_length = dimension * length;
-	uint64_t coefs_len = 0;
-	for (uint64_t i = 0; i < num_multi_idx; ++i) {
-		coefs_len += degrees[i] ? degrees[i] : 1;
-	}
-
-	auto sig_func = [&](const T* path_ptr, const T* coefs_ptr, const T* derivs_ptr, T* out_ptr) {
-		sig_coef_backprop_<T>(path_ptr, out_ptr, coefs_ptr, derivs_ptr, multi_idx, num_multi_idx, degrees, dimension, length, time_aug, lead_lag, end_time);
 	};
-
-	multi_threaded_batch(sig_func, batch_size, n_jobs,
-		make_batch(path, flat_path_length), make_batch(coefs, coefs_len), make_batch(derivs, coefs_len), make_batch(out, flat_path_length));
+	if (batch_size == 1 || n_jobs == 1) work_batch(0, batch_size);
+	else spawn_batch_threads(batch_size, n_jobs, work_batch);
 }
 
-template void sig_coef_<float>(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, float end_time, bool prefixes, int n_jobs);
-
-template void sig_coef_<double>(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, double end_time, bool prefixes, int n_jobs);
-
-template void sig_coef_backprop_<float>(const float* path, float* out, const float* coefs, const float* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, float end_time, int n_jobs);
-
-template void sig_coef_backprop_<double>(const double* path, double* out, const double* coefs, const double* derivs, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug, bool lead_lag, double end_time, int n_jobs);
+template void sig_coef_<float>(const float*, float*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, int);
+template void sig_coef_<double>(const double*, double*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, int);
+template void sig_coef_backprop_<float>(const float*, float*, const float*, const float*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, float, int);
+template void sig_coef_backprop_<double>(const double*, double*, const double*, const double*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, double, int);
 
 }
 }

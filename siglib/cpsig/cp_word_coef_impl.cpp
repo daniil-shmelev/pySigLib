@@ -59,10 +59,13 @@ void word_cpu_entry(const T* path, T* out, const T* coefs, const T* deriv, const
     const uint64_t workers = std::min<uint64_t>({batch, uint64_t(jobs), budget / pc::mul(scratch_size, sizeof(T))});
     if (!workers) throw std::runtime_error("Coefficient workspace limit is too small");
     if (length > 1 && prefix_suffix_cpu<T, Backward>(path, out, coefs, deriv, words, batch, dimension,
-        length, prefixes, time_aug, lead_lag, end_time, jobs)) return;
+        length, prefixes, time_aug, lead_lag, end_time, jobs, budget)) return;
     const uint64_t stride = length * dimension;
     auto work = [&](uint64_t begin, uint64_t end) HWY_ATTR {
-        std::vector<T> scratch(scratch_size);
+        T stack_scratch[256];
+        std::vector<T> heap_scratch;
+        T* scratch = stack_scratch;
+        if (scratch_size > 256) { heap_scratch.resize(scratch_size); scratch = heap_scratch.data(); }
         for (uint64_t b = begin; b < end; ++b) {
             if constexpr (Backward) std::fill_n(out + b * stride, stride, T(0));
             for (uint64_t w = 0; w < num_words; ++w) {
@@ -81,7 +84,7 @@ void word_cpu_entry(const T* path, T* out, const T* coefs, const T* deriv, const
                 }
                 pc::horner_word<Backward>(path + b * stride, out + (Backward ? b * stride : pos),
                     coefs ? coefs + pos : nullptr, weights, word, degrees[w], dimension, length, time_aug, lead_lag, end_time, prefixes, !coefs,
-                    scratch.data(), [](T* dst, T v) { *dst += v; });
+                    scratch, [](T* dst, T v) { *dst += v; });
             }
         }
     };
