@@ -13,8 +13,9 @@
 # limitations under the License.
 # =========================================================================
 
-from typing import Union
 from ctypes import c_uint64, POINTER
+from itertools import chain
+from typing import Union
 
 import numpy as np
 import torch
@@ -23,14 +24,42 @@ from .param_checks import check_word_or_word_list, check_type, check_non_neg, ch
 from .error_codes import err_msg
 from .sig_length import aug_dim
 from .dtypes import CPSIG_SIG_COEF, CUSIG_SIG_COEF
-from .words import word_to_idx
 from .data_handlers import SigInputHandler, PathInputHandler, SigOutputHandler
 
 
 def _check_coef_method(method):
-    if method not in ("horner", "ps"):
-        raise ValueError("method must be 'horner' or 'ps'")
-    return {"horner": 0, "ps": 1}[method]
+    if method == "ps":
+        return 1
+    if method == "horner":
+        return 0
+    raise ValueError("method must be 'horner' or 'ps'")
+
+
+def _pack_words(words):
+    num_words = len(words)
+    degrees_arr = np.fromiter((len(w) for w in words), dtype=np.uint64, count=num_words)
+    total_idx = int(degrees_arr.sum())
+    prefix_len = total_idx + int(np.count_nonzero(degrees_arr == 0))
+    multi_indices_arr = np.fromiter(chain.from_iterable(words), dtype=np.uint64, count=total_idx)
+    return (
+        degrees_arr,
+        multi_indices_arr,
+        degrees_arr.ctypes.data_as(POINTER(c_uint64)),
+        multi_indices_arr.ctypes.data_as(POINTER(c_uint64)),
+        prefix_len,
+    )
+
+
+def _call_cuda_sig_coef(fn, device, args):
+    with torch.cuda.device(device):
+        cur_stream = torch.cuda.current_stream(device)
+        default_stream = torch.cuda.default_stream(device)
+        if cur_stream != default_stream:
+            cur_stream.synchronize()
+            err_code = fn(*args)
+            cur_stream.wait_stream(default_stream)
+            return err_code
+        return fn(*args)
 
 
 def extract_sig_coef(
@@ -99,6 +128,7 @@ def extract_sig_coef(
     check_non_neg(dimension, "dimension")
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
+    check_type(scalar_term, "scalar_term", bool)
 
     aug_dimension = aug_dim(dimension, time_aug, lead_lag)
 
@@ -107,8 +137,15 @@ def extract_sig_coef(
     sig_len = sig.shape[-1]
     SigInputHandler(sig, sig_len, "sig")  # validates shape/dtype; return unused
 
-    degree = max((len(w) for w in words), default=0)
-    idx = [word_to_idx(w, aug_dimension, degree, scalar_term=scalar_term) for w in words]
+    offset = 0 if scalar_term else -1
+    idx = []
+    for w in words:
+        if not w and not scalar_term:
+            raise ValueError("The empty word has no index with scalar_term=False")
+        pos = 0
+        for letter in w:
+            pos = pos * aug_dimension + letter + 1
+        idx.append(pos + offset)
 
     return sig[..., idx]
 
@@ -227,18 +264,8 @@ def sig_coef(
         raise ValueError("words must be a non-empty list of multi-indices.")
 
     num_multi_indices = len(words)
-    degrees = [len(idx) for idx in words]
-    if prefixes:
-        result_length = 0
-        for idx in words:
-            result_length += len(idx) if idx else 1
-    else:
-        result_length = num_multi_indices
-
-    flat_indices = [i for idx in words for i in idx]
-
-    multi_indices_ptr = np.asarray(flat_indices, dtype=np.uint64).ctypes.data_as(POINTER(c_uint64))
-    degrees_ptr = np.asarray(degrees, dtype=np.uint64).ctypes.data_as(POINTER(c_uint64))
+    degrees_arr, multi_indices_arr, degrees_ptr, multi_indices_ptr, prefix_len = _pack_words(words)
+    result_length = prefix_len if prefixes else num_multi_indices
 
     result = SigOutputHandler(data, result_length)
 
@@ -257,9 +284,8 @@ def sig_coef(
                 multi_indices_ptr, num_multi_indices, degrees_ptr,
                 data.batch_size, data.data_dimension, data.data_length, prefixes,
                 data.time_aug, data.lead_lag, data.end_time, method_code)
-        with torch.cuda.device(data.path.device):
-            torch.cuda.current_stream(data.path.device).synchronize()
-            err_code = CUSIG_SIG_COEF[data.dtype](*args)
+        err_code = _call_cuda_sig_coef(CUSIG_SIG_COEF[data.dtype], data.path.device, args)
+    del degrees_arr, multi_indices_arr
     if err_code:
         raise Exception(
             "Error in pysiglib.sig_coef: "

@@ -81,14 +81,21 @@ inline uint64_t workspace_limit() {
 }
 
 struct Words {
-    std::vector<uint64_t> packed;
+    static constexpr uint64_t stack_capacity = 256;
+    uint64_t stack_buf[stack_capacity];
+    std::vector<uint64_t> heap_buf;
+    uint64_t* packed = stack_buf;
     uint64_t count, width = 0, max_degree = 0, index_count = 0;
     Words(const uint64_t* indices, const uint64_t* degrees, uint64_t size, uint64_t dimension, bool prefixes)
         : count(size) {
         if (!dimension || !size || !degrees) throw std::invalid_argument("Invalid coefficient dimensions");
         for (uint64_t w = 0; w < size; ++w) index_count = add(index_count, degrees[w]);
         if (index_count && !indices) throw std::invalid_argument("Missing coefficient word indices");
-        packed.resize(add(mul(size, 3), index_count));
+        const uint64_t total = add(mul(size, 3), index_count);
+        if (total > stack_capacity) {
+            heap_buf.resize(total);
+            packed = heap_buf.data();
+        }
         uint64_t offset = 0;
         for (uint64_t w = 0; w < size; ++w) {
             packed[w] = degrees[w];
@@ -103,7 +110,7 @@ struct Words {
             packed[3 * size + i] = indices[i];
         }
     }
-    const uint64_t* word(uint64_t w) const { return packed.data() + 3 * count + packed[count + w]; }
+    const uint64_t* word(uint64_t w) const { return packed + 3 * count + packed[count + w]; }
 };
 
 template<class T>
