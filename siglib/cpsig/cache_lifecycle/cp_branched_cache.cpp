@@ -14,22 +14,19 @@
  * ========================================================================= */
 
 #include "cppch.h"
-#include "cpsig.h"
 #include "cp_branched_cache.h"
 #include "disk_cache.h"
-#include "macros.h"
+#include "errors.h"
+#include "locked_cache_registry.h"
 #include "preparation/branched_sig/branched_sig_cache_io.h"
 
 namespace {
 // One cache per dimension, degree, and planar basis kind.
-struct BranchedSigCacheRegistry {
-	std::unordered_map<
-		std::pair<uint64_t, uint64_t>,
-		BranchedSigCache,
-		PairHash
-	> map;
-	std::shared_mutex mu;
-};
+using BranchedSigCacheRegistry = LockedCacheRegistry<
+	std::pair<uint64_t, uint64_t>,
+	BranchedSigCache,
+	PairHash>;
+
 BranchedSigCacheRegistry& branched_sig_cache_registry() {
 	static BranchedSigCacheRegistry r;
 	return r;
@@ -43,52 +40,42 @@ BranchedSigCacheRegistry& branched_sig_cache_registry() {
 void prepare_branched_sig_cache(uint64_t dimension, uint64_t max_nodes, bool use_disk, bool planar) {
 	const auto key = make_branched_sig_cache_key(dimension, max_nodes, planar);
 	auto& reg = branched_sig_cache_registry();
-
-	{
-		std::shared_lock rlock(reg.mu);
-		if (reg.map.find(key) != reg.map.end())
-			return;
-	}
+	if (reg.find(key))
+		return;
 
 	// Disk data uses the same flattened BranchedSigCache representation.
 	if (use_disk) {
-		BranchedSigCache cache;
-		bool cache_file_exists = read_branched_sig_cache(get_cache_dir() / cache_folder_name, dimension, max_nodes, planar, cache);
+		auto cache = std::make_shared<BranchedSigCache>();
+		bool cache_file_exists = read_branched_sig_cache(get_cache_dir() / cache_folder_name, dimension, max_nodes, planar, *cache);
 		if (cache_file_exists) {
-			cache.planar = planar;
-			std::unique_lock wlock(reg.mu);
-			reg.map.try_emplace(key, std::move(cache));
+			cache->planar = planar;
+			reg.insert_if_absent(key, std::move(cache));
 			return;
 		}
 	}
 
 	// Compute from scratch using the shared constructor.
-	BranchedSigCache cache(dimension, max_nodes, planar);
+	auto cache = std::make_shared<BranchedSigCache>(dimension, max_nodes, planar);
 
 	if (use_disk) {
-		write_branched_sig_cache(get_cache_dir() / cache_folder_name, cache);
+		write_branched_sig_cache(get_cache_dir() / cache_folder_name, *cache);
 	}
 
-	// try_emplace: if a concurrent caller raced us to the write lock and
+	// insert_if_absent: if a concurrent caller raced us to the write lock and
 	// populated the slot first, keep theirs and drop our rebuild.
-	std::unique_lock wlock(reg.mu);
-	reg.map.try_emplace(key, std::move(cache));
+	reg.insert_if_absent(key, std::move(cache));
 }
 
-const BranchedSigCache& get_branched_sig_cache(uint64_t dimension, uint64_t max_nodes, bool planar) {
+std::shared_ptr<const BranchedSigCache> get_branched_sig_cache(uint64_t dimension, uint64_t max_nodes, bool planar) {
 	const auto key = make_branched_sig_cache_key(dimension, max_nodes, planar);
-	auto& reg = branched_sig_cache_registry();
-	std::shared_lock rlock(reg.mu);
-	auto it = reg.map.find(key);
-	if (it == reg.map.end()) {
+	auto cache = branched_sig_cache_registry().find(key);
+	if (!cache) {
 		throw cache_not_found_error(
 			"Branched signature cache not found - call prepare_branched_sig first");
 	}
-	return it->second;
+	return cache;
 }
 
 void clear_branched_sig_cache() {
-	auto& reg = branched_sig_cache_registry();
-	std::unique_lock wlock(reg.mu);
-	reg.map.clear();
+	branched_sig_cache_registry().clear();
 }

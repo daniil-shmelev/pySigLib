@@ -322,12 +322,19 @@ inline void prepare_cuda_log_sig_method3_(
 	auto uploaded = std::make_unique<CUDABchCache>(
 		upload_bch_cache_to_device_(host_cache.bch()));
 	std::lock_guard<std::mutex> lock(get_cuda_log_sig_cache_mu_());
-	auto [found, inserted] = get_cuda_log_sig_cache_map_().try_emplace(key);
-	if (found->second.method < LogSigMethod::LyndonBasis)
-		upload_log_sig_basis_(
-			found->second, host_cache.basis(LogSigMethod::LyndonBasis), dimension, degree);
-	if (!found->second.bch)
-		found->second.bch = std::move(uploaded);
+	auto& cache_map = get_cuda_log_sig_cache_map_();
+	auto [found, inserted] = cache_map.try_emplace(key);
+	try {
+		if (found->second.method < LogSigMethod::LyndonBasis)
+			upload_log_sig_basis_(
+				found->second, host_cache.basis(LogSigMethod::LyndonBasis), dimension, degree);
+		if (!found->second.bch)
+			found->second.bch = std::move(uploaded);
+	} catch (...) {
+		if (inserted)
+			cache_map.erase(found);
+		throw;
+	}
 }
 
 inline const CUDABchCache& get_cuda_bch_cache_(

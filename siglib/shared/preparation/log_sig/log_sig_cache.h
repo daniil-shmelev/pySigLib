@@ -62,7 +62,6 @@ public:
 	bool has_bch() const noexcept;
 	const BchCache& bch() const;
 	BchCache& bch();
-	void set_bch(std::unique_ptr<BchCache> cache);
 
 	void upgrade(
 		LogSigMethod method,

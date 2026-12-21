@@ -195,10 +195,6 @@ BchCache& LogSigCache::bch() {
 	return *bch_;
 }
 
-void LogSigCache::set_bch(std::unique_ptr<BchCache> cache) {
-	bch_ = std::move(cache);
-}
-
 void LogSigCache::upgrade(
 	LogSigMethod method,
 	const std::filesystem::path& cache_directory,

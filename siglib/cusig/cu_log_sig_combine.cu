@@ -20,16 +20,20 @@
 #include "cu_utils.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 
-// Type-erased via void* because the hosting functions are templated over
-// float/double - both share one buffer, sized to the larger allocation.
+// Per-device type-erased workspace shared across float/double calls.
+struct LogSigCombineBackpropWorkspace {
+	CudaBuf<std::byte> buf;
+	size_t bytes = 0;
+};
 static std::mutex s_backprop_workspace_mu;
-static void*      s_bp_ws_buf          = nullptr;
-static size_t     s_bp_ws_bytes        = 0;
+static std::unordered_map<int, LogSigCombineBackpropWorkspace> s_bp_workspaces;
 
 template<typename Function>
 void dispatch_commutator_view_(
@@ -179,7 +183,9 @@ struct BchCombine_ {
 };
 void release_log_sig_combine_state() {
 	std::lock_guard<std::mutex> lock(s_backprop_workspace_mu);
-	if (s_bp_ws_buf) { cudaFree(s_bp_ws_buf); s_bp_ws_buf = nullptr; s_bp_ws_bytes = 0; }
+	cuda_sync_and_clear_device_map(
+		s_bp_workspaces,
+		[](int device) { return device; });
 }
 
 // =========================================================================
@@ -237,6 +243,8 @@ void log_sig_combine_cuda_(
 	if (degree == 0) throw std::invalid_argument("log_sig_combine_cuda received degree 0");
 
 	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
+	if (batch_size == 0)
+		return;
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 
@@ -251,18 +259,19 @@ void log_sig_combine_cuda_(
 
 	// Determine chunk size based on available GPU memory
 	uint64_t memo_per_batch = m2 * m;
-	size_t free_mem, total_mem;
-	cudaMemGetInfo(&free_mem, &total_mem);
+	const size_t memo_row_bytes = checked_cuda_size_mul(
+		memo_per_batch, sizeof(T), "log_sig_combine_cuda");
+	size_t free_mem = 0, total_mem = 0;
+	CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
 
 	// Use at most half of free memory for memo
-	uint64_t max_batch = free_mem / (memo_per_batch * sizeof(T) * 2);
+	uint64_t max_batch = (free_mem / 2) / memo_row_bytes;
 	if (max_batch < 1) max_batch = 1;
 	uint64_t chunk_size = std::min(
 		std::min(batch_size, max_batch), CUDA_GRID_X_LIMIT);
 
-	T* d_memo = nullptr;
-	cudaMalloc(&d_memo, chunk_size * memo_per_batch * sizeof(T));
-	check_cuda_error();
+	CudaBuf<T> d_memo(checked_cuda_size_mul(
+		chunk_size, memo_row_bytes, "log_sig_combine_cuda"));
 
 	unsigned int threads = static_cast<unsigned int>(std::min(static_cast<uint64_t>(256), m));
 	threads = ((threads + 31) / 32) * 32;
@@ -282,7 +291,7 @@ void log_sig_combine_cuda_(
 					static_cast<unsigned int>(current_batch), threads,
 					use_shared_operands ? shared_size : 0>>>(
 					log_sig1 + offset * m, log_sig2 + offset * m,
-					out + offset * m, d_memo,
+					out + offset * m, d_memo.get(),
 					cache.d_bch_operations,
 					cache.d_bch_ranges,
 					static_cast<uint32_t>(cache.m2 - 2),
@@ -295,9 +304,6 @@ void log_sig_combine_cuda_(
 			check_cuda_kernel_launch();
 		}
 	});
-
-	cudaFree(d_memo);
-	check_cuda_error();
 }
 
 // =========================================================================
@@ -461,35 +467,51 @@ void log_sig_combine_backprop_cuda_(
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 
+	if (batch_size == 0)
+		return;
+
 	if (degree < 2) {
 		// d_ls1 = d_out, d_ls2 = d_out
-		uint64_t total = batch_size * m;
-		cudaMemcpy(d_ls1, d_out, total * sizeof(T), cudaMemcpyDeviceToDevice);
-		cudaMemcpy(d_ls2, d_out, total * sizeof(T), cudaMemcpyDeviceToDevice);
-		check_cuda_error();
+		const size_t copy_bytes = checked_cuda_size_mul(
+			checked_cuda_size_mul(batch_size, m, "log_sig_combine_backprop_cuda"),
+			sizeof(T),
+			"log_sig_combine_backprop_cuda");
+		CUDA_CHECK(cudaMemcpy(d_ls1, d_out, copy_bytes, cudaMemcpyDeviceToDevice));
+		CUDA_CHECK(cudaMemcpy(d_ls2, d_out, copy_bytes, cudaMemcpyDeviceToDevice));
 		return;
 	}
 
 	// Workspace: 2 * m2 * m per batch element (memo + d_memo)
-	uint64_t ws_per_batch = 2 * m2 * m;
+	const uint64_t ws_per_batch = 2 * m2 * m;
+	const size_t row_bytes = checked_cuda_size_mul(
+		ws_per_batch, sizeof(T), "log_sig_combine_backprop_cuda");
+	const size_t needed_bytes = checked_cuda_size_mul(
+		batch_size, row_bytes, "log_sig_combine_backprop_cuda");
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(s_backprop_workspace_mu);
+	auto& ws = s_bp_workspaces[device];
 
-	size_t needed_bytes = batch_size * ws_per_batch * sizeof(T);
-	if (needed_bytes > s_bp_ws_bytes) {
-		if (s_bp_ws_buf) { cudaFree(s_bp_ws_buf); s_bp_ws_buf = nullptr; s_bp_ws_bytes = 0; }
-		size_t free_mem, total_mem;
-		cudaMemGetInfo(&free_mem, &total_mem);
-		uint64_t max_batch = free_mem / (ws_per_batch * sizeof(T) * 2);
+	if (needed_bytes > ws.bytes) {
+		size_t free_mem = 0, total_mem = 0;
+		CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+		const size_t avail_mem = free_mem + ws.bytes;
+		uint64_t max_batch = (avail_mem / 2) / row_bytes;
 		if (max_batch < 1) max_batch = 1;
-		uint64_t alloc_batch = std::min(batch_size, max_batch);
-		size_t alloc_bytes = alloc_batch * ws_per_batch * sizeof(T);
-		CUDA_CHECK(cudaMalloc(&s_bp_ws_buf, alloc_bytes));
-		s_bp_ws_bytes = alloc_bytes;
+		const uint64_t alloc_batch = std::min(batch_size, max_batch);
+		const size_t alloc_bytes = checked_cuda_size_mul(
+			alloc_batch, row_bytes, "log_sig_combine_backprop_cuda");
+		if (alloc_bytes > ws.bytes) {
+			ws.buf.reset();
+			ws.bytes = 0;
+			ws.buf = CudaBuf<std::byte>(alloc_bytes);
+			ws.bytes = alloc_bytes;
+		}
 	}
 
-	T* s_workspace = reinterpret_cast<T*>(s_bp_ws_buf);
-	size_t s_workspace_elems = s_bp_ws_bytes / sizeof(T);
+	T* s_workspace = reinterpret_cast<T*>(ws.buf.get());
+	size_t s_workspace_elems = ws.bytes / sizeof(T);
 
 	uint64_t chunk_size = s_workspace_elems / ws_per_batch;
 	if (chunk_size > batch_size) chunk_size = batch_size;
@@ -1193,6 +1215,94 @@ void log_sig_from_path_backprop_cuda_(
 }
 
 // =========================================================================
+// log_sig_join CUDA: construct linear log-sig on GPU, call log_sig_combine
+// =========================================================================
+
+template<typename T>
+void log_sig_join_cuda_(
+	const T* log_sig,
+	const T* displacement,
+	T* out,
+	uint64_t batch_size,
+	uint64_t dimension,
+	uint64_t degree
+) {
+	if (dimension == 0)
+		throw std::invalid_argument("log_sig_join_cuda received dimension 0");
+	if (degree == 0)
+		throw std::invalid_argument("log_sig_join_cuda received degree 0");
+
+	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
+	if (batch_size == 0)
+		return;
+
+	const uint64_t m = cache.m;
+	if (dimension > m)
+		throw std::runtime_error("log_sig_join_cuda: dimension exceeds log-signature length");
+
+	const size_t row_bytes = checked_cuda_size_mul(m, sizeof(T), "log_sig_join_cuda");
+	const size_t disp_row_bytes = checked_cuda_size_mul(dimension, sizeof(T), "log_sig_join_cuda");
+	const size_t linear_bytes = checked_cuda_size_mul(batch_size, row_bytes, "log_sig_join_cuda");
+
+	CudaBuf<T> d_linear(linear_bytes);
+	CUDA_CHECK(cudaMemset(d_linear.get(), 0, linear_bytes));
+	CUDA_CHECK(cudaMemcpy2D(
+		d_linear.get(), row_bytes,
+		displacement, disp_row_bytes,
+		disp_row_bytes, batch_size,
+		cudaMemcpyDeviceToDevice));
+	log_sig_combine_cuda_<T>(log_sig, d_linear.get(), out, batch_size, dimension, degree);
+}
+
+template<typename T>
+void log_sig_join_backprop_cuda_(
+	const T* d_out,
+	T* d_logsig,
+	T* d_displacement,
+	const T* log_sig,
+	const T* displacement,
+	uint64_t batch_size,
+	uint64_t dimension,
+	uint64_t degree
+) {
+	if (dimension == 0)
+		throw std::invalid_argument("log_sig_join_backprop_cuda received dimension 0");
+	if (degree == 0)
+		throw std::invalid_argument("log_sig_join_backprop_cuda received degree 0");
+
+	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
+	if (batch_size == 0)
+		return;
+
+	const uint64_t m = cache.m;
+	if (dimension > m)
+		throw std::runtime_error("log_sig_join_backprop_cuda: dimension exceeds log-signature length");
+
+	const size_t row_bytes = checked_cuda_size_mul(m, sizeof(T), "log_sig_join_backprop_cuda");
+	const size_t disp_row_bytes = checked_cuda_size_mul(dimension, sizeof(T), "log_sig_join_backprop_cuda");
+	const size_t linear_bytes = checked_cuda_size_mul(batch_size, row_bytes, "log_sig_join_backprop_cuda");
+
+	CudaBuf<T> d_linear(linear_bytes);
+	CUDA_CHECK(cudaMemset(d_linear.get(), 0, linear_bytes));
+	CUDA_CHECK(cudaMemcpy2D(
+		d_linear.get(), row_bytes,
+		displacement, disp_row_bytes,
+		disp_row_bytes, batch_size,
+		cudaMemcpyDeviceToDevice));
+
+	CudaBuf<T> d_ls2(linear_bytes);
+	log_sig_combine_backprop_cuda_<T>(
+		d_out, d_logsig, d_ls2.get(), log_sig, d_linear.get(),
+		batch_size, dimension, degree);
+
+	CUDA_CHECK(cudaMemcpy2D(
+		d_displacement, disp_row_bytes,
+		d_ls2.get(), row_bytes,
+		disp_row_bytes, batch_size,
+		cudaMemcpyDeviceToDevice));
+}
+
+// =========================================================================
 // Exported C functions
 // =========================================================================
 
@@ -1258,72 +1368,30 @@ CUSIG_API int log_sig_combine_backprop_cuda_d(
 	CUDA_SAFE_CALL(log_sig_combine_backprop_cuda_<double>(d_out, d_ls1, d_ls2, ls1, ls2, batch_size, dimension, degree));
 }
 
-// =========================================================================
-// log_sig_join CUDA: construct linear log-sig on GPU, call log_sig_combine
-// =========================================================================
-
 CUSIG_API int log_sig_join_cuda_f(
 	const float* log_sig, const float* displacement, float* out,
 	uint64_t batch_size, uint64_t dimension, uint64_t degree
 ) noexcept {
-	try {
-		const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree); uint64_t m = cache.m;
-		// Allocate and build linear log-sig on GPU: zeros with displacement at level 1
-		float* d_linear = nullptr;
-		cudaMalloc(&d_linear, batch_size * m * sizeof(float));
-		cudaMemset(d_linear, 0, batch_size * m * sizeof(float));
-		// Copy displacement into first dim elements of each batch row
-		for (uint64_t b = 0; b < batch_size; ++b)
-			cudaMemcpy(d_linear + b * m, displacement + b * dimension, dimension * sizeof(float), cudaMemcpyDeviceToDevice);
-		log_sig_combine_cuda_<float>(log_sig, d_linear, out, batch_size, dimension, degree);
-		cudaFree(d_linear);
-		return 0;
-	} catch (const std::exception&) { return -1; }
+	CUDA_SAFE_CALL(log_sig_join_cuda_<float>(
+		log_sig, displacement, out, batch_size, dimension, degree));
 }
 
 CUSIG_API int log_sig_join_cuda_d(
 	const double* log_sig, const double* displacement, double* out,
 	uint64_t batch_size, uint64_t dimension, uint64_t degree
 ) noexcept {
-	try {
-		const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree); uint64_t m = cache.m;
-		double* d_linear = nullptr;
-		cudaMalloc(&d_linear, batch_size * m * sizeof(double));
-		cudaMemset(d_linear, 0, batch_size * m * sizeof(double));
-		for (uint64_t b = 0; b < batch_size; ++b)
-			cudaMemcpy(d_linear + b * m, displacement + b * dimension, dimension * sizeof(double), cudaMemcpyDeviceToDevice);
-		log_sig_combine_cuda_<double>(log_sig, d_linear, out, batch_size, dimension, degree);
-		cudaFree(d_linear);
-		return 0;
-	} catch (const std::exception&) { return -1; }
+	CUDA_SAFE_CALL(log_sig_join_cuda_<double>(
+		log_sig, displacement, out, batch_size, dimension, degree));
 }
 
-
-// log_sig_join backprop CUDA
 CUSIG_API int log_sig_join_backprop_cuda_f(
 	const float* d_out, float* d_logsig, float* d_displacement,
 	const float* log_sig, const float* displacement,
 	uint64_t batch_size, uint64_t dimension, uint64_t degree
 ) noexcept {
-	try {
-		const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree); uint64_t m = cache.m;
-		// Construct linear log-sig
-		float* d_linear = nullptr;
-		cudaMalloc(&d_linear, batch_size * m * sizeof(float));
-		cudaMemset(d_linear, 0, batch_size * m * sizeof(float));
-		for (uint64_t b = 0; b < batch_size; ++b)
-			cudaMemcpy(d_linear + b * m, displacement + b * dimension, dimension * sizeof(float), cudaMemcpyDeviceToDevice);
-		// Backprop through log_sig_combine
-		float* d_ls2 = nullptr;
-		cudaMalloc(&d_ls2, batch_size * m * sizeof(float));
-		log_sig_combine_backprop_cuda_<float>(d_out, d_logsig, d_ls2, log_sig, d_linear, batch_size, dimension, degree);
-		// Extract first dim elements of d_ls2 into d_displacement
-		for (uint64_t b = 0; b < batch_size; ++b)
-			cudaMemcpy(d_displacement + b * dimension, d_ls2 + b * m, dimension * sizeof(float), cudaMemcpyDeviceToDevice);
-		cudaFree(d_linear);
-		cudaFree(d_ls2);
-		return 0;
-	} catch (const std::exception&) { return -1; }
+	CUDA_SAFE_CALL(log_sig_join_backprop_cuda_<float>(
+		d_out, d_logsig, d_displacement, log_sig, displacement,
+		batch_size, dimension, degree));
 }
 
 CUSIG_API int log_sig_join_backprop_cuda_d(
@@ -1331,22 +1399,9 @@ CUSIG_API int log_sig_join_backprop_cuda_d(
 	const double* log_sig, const double* displacement,
 	uint64_t batch_size, uint64_t dimension, uint64_t degree
 ) noexcept {
-	try {
-		const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree); uint64_t m = cache.m;
-		double* d_linear = nullptr;
-		cudaMalloc(&d_linear, batch_size * m * sizeof(double));
-		cudaMemset(d_linear, 0, batch_size * m * sizeof(double));
-		for (uint64_t b = 0; b < batch_size; ++b)
-			cudaMemcpy(d_linear + b * m, displacement + b * dimension, dimension * sizeof(double), cudaMemcpyDeviceToDevice);
-		double* d_ls2 = nullptr;
-		cudaMalloc(&d_ls2, batch_size * m * sizeof(double));
-		log_sig_combine_backprop_cuda_<double>(d_out, d_logsig, d_ls2, log_sig, d_linear, batch_size, dimension, degree);
-		for (uint64_t b = 0; b < batch_size; ++b)
-			cudaMemcpy(d_displacement + b * dimension, d_ls2 + b * m, dimension * sizeof(double), cudaMemcpyDeviceToDevice);
-		cudaFree(d_linear);
-		cudaFree(d_ls2);
-		return 0;
-	} catch (const std::exception&) { return -1; }
+	CUDA_SAFE_CALL(log_sig_join_backprop_cuda_<double>(
+		d_out, d_logsig, d_displacement, log_sig, displacement,
+		batch_size, dimension, degree));
 }
 
 

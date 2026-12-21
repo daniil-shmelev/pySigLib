@@ -28,6 +28,7 @@
 
 #include "cp_path.h"
 #include "cp_bch.h"
+#include "cache_lifecycle/log_sig_cache.h"
 #include "log_sig_method.h"
 
 HWY_BEFORE_NAMESPACE();
@@ -235,7 +236,8 @@ void log_sig_combine_(
 	if (degree == 0) throw std::invalid_argument("log_sig_combine received degree 0");
 
 	// Resolve cache once before any parallel region (avoids data race on cache init)
-	const BchCache& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
 
 	if (degree < 2) {
@@ -254,7 +256,8 @@ template<std::floating_point T>
 void log_sig_reduce_(const T* inputs, T* out, uint64_t batch, uint64_t length,
 	uint64_t dimension, uint64_t degree, int n_jobs) {
 	if (!dimension || !degree) throw std::invalid_argument("invalid BCH shape");
-	const auto& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const auto& cache = *cache_ptr;
 	const uint64_t m = cache.m;
 	auto work = [&](uint64_t begin, uint64_t end) {
 		thread_local std::vector<T> scratch;
@@ -284,7 +287,8 @@ void log_sig_join_(
 	if (dimension == 0) throw std::invalid_argument("log_sig_join received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_join received degree 0");
 
-	const BchCache& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
 
 	if (degree < 2) {
@@ -313,7 +317,8 @@ void log_sig_join_backprop_(
 	if (dimension == 0) throw std::invalid_argument("log_sig_join_backprop received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_join_backprop received degree 0");
 
-	const BchCache& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
 
 	if (degree < 2) {
@@ -342,7 +347,8 @@ void batch_log_sig_from_path_(
 	if (degree == 0) throw std::invalid_argument("log_sig_from_path received degree 0");
 	if (length < 2) throw std::invalid_argument("log_sig_from_path received length < 2");
 
-	const BchCache& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
 
 	if (degree < 2) {
@@ -395,7 +401,8 @@ void batch_log_sig_from_path_backprop_(
 	if (degree == 0) throw std::invalid_argument("log_sig_from_path_backprop received degree 0");
 	if (length < 2) throw std::invalid_argument("log_sig_from_path_backprop received length < 2");
 
-	const BchCache& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
 
 	if (degree < 2) {
@@ -437,7 +444,8 @@ void log_sig_combine_backprop_(
 	if (dimension == 0) throw std::invalid_argument("log_sig_combine_backprop received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_combine_backprop received degree 0");
 
-	const BchCache& cache = get_bch_cache(dimension, degree);
+	const auto cache_ptr = get_bch_cache(dimension, degree);
+	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
 
 	if (degree < 2) {

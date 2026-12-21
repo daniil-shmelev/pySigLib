@@ -14,10 +14,12 @@
  * ========================================================================= */
 
 #include "cusig.h"
+#include "cu_disk_cache.h"
 #include "../../shared/last_error.h"
 #include "../cu_path_reduction.h"
 #include <cuda_runtime.h>
 
+void release_log_sig_cache_state();
 void release_log_sig_state();
 void release_exp_sig_state();
 void release_sig_combine_state();
@@ -33,19 +35,22 @@ extern "C" {
 	}
 
 	CUSIG_API void cusig_shutdown() noexcept {
-		// Sync before freeing: in-flight kernels may still hold pointers into
-		// the buffers we're about to cudaFree.
+		// Sync the active device first; each per-device release helper below
+		// also synchronizes every device that holds cached allocations before
+		// freeing them, without creating contexts on untouched GPUs.
 		try { (void)cudaDeviceSynchronize(); } catch (...) {}
 
-		try { release_log_sig_state();          } catch (...) {}
-		try { release_log_sig_combine_state();  } catch (...) {}
-		try { release_cuda_path_workspaces();   } catch (...) {}
+		try { release_log_sig_state();                  } catch (...) {}
+		try { release_log_sig_combine_state();          } catch (...) {}
+		try { release_cuda_path_workspaces();           } catch (...) {}
+		try { release_exp_sig_state();                  } catch (...) {}
+		try { release_sig_combine_state();              } catch (...) {}
 		try { release_branched_sig_kernel_poly_state(); } catch (...) {}
-		try { release_sig_kernel_poly_state();   } catch (...) {}
-		try { release_exp_sig_state();          } catch (...) {}
-		try { release_sig_combine_state();      } catch (...) {}
-		try { release_branched_sig_gpu_state(); } catch (...) {}
-		try { release_branched_log_sig_gpu_state(); } catch (...) {}
+		try { release_sig_kernel_poly_state();          } catch (...) {}
+		try { release_log_sig_cache_state();            } catch (...) {}
+		try { release_branched_sig_gpu_state();         } catch (...) {}
+		try { release_branched_log_sig_gpu_state();     } catch (...) {}
+		try { clear_cuda_cache_dir_();                  } catch (...) {}
 	}
 
 }

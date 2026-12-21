@@ -234,7 +234,8 @@ template<std::floating_point T>
 std::unique_ptr<T[]> build_bracket_expansions_(
 	uint64_t dimension, uint64_t degree
 ) {
-	const BasisCache& cache = get_basis_cache(dimension, degree, LogSigMethod::LyndonBasis);
+	const auto cache_ptr = get_basis_cache(dimension, degree, LogSigMethod::LyndonBasis);
+	const BasisCache& cache = *cache_ptr;
 	const uint64_t sig_len = ::sig_length(dimension, degree);
 	const uint64_t m = cache.lyndon_idx.size();
 
@@ -295,7 +296,8 @@ void expand_lyndon_to_tensor_(
 	LogSigMethod method,
 	const T* expansions
 ) {
-	const BasisCache& cache = get_basis_cache(dimension, degree, LogSigMethod::LyndonBasis);
+	const auto cache_ptr = get_basis_cache(dimension, degree, LogSigMethod::LyndonBasis);
+	const BasisCache& cache = *cache_ptr;
 	const uint64_t sig_len = ::sig_length(dimension, degree);
 	const uint64_t m = cache.lyndon_idx.size();
 
@@ -361,7 +363,8 @@ void get_logsig_to_sig_backprop_(
 	case LogSigMethod::LyndonWords:
 	case LogSigMethod::LyndonBasis: {
 		const uint64_t sig_len = ::sig_length(dimension, degree);
-		const BasisCache& cache = get_basis_cache(dimension, degree, LogSigMethod::LyndonBasis);
+		const auto cache_ptr = get_basis_cache(dimension, degree, LogSigMethod::LyndonBasis);
+	const BasisCache& cache = *cache_ptr;
 		const uint64_t m = cache.lyndon_idx.size();
 
 		auto expanded = std::make_unique<T[]>(sig_len);

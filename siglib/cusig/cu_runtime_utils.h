@@ -23,6 +23,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 inline size_t checked_cuda_size_add(
 	size_t left, size_t right, const char* op_name
@@ -53,6 +54,58 @@ inline void check_cuda_error() {
 inline void check_cuda_kernel_launch() {
 	cudaDeviceSynchronize();
 	check_cuda_error();
+}
+
+struct ScopedCudaDevice {
+	int previous = -1;
+	bool switched = false;
+	bool valid = false;
+
+	explicit ScopedCudaDevice(int device) noexcept {
+		if (cudaGetDevice(&previous) != cudaSuccess)
+			return;
+		if (previous == device) {
+			valid = true;
+			return;
+		}
+		if (cudaSetDevice(device) == cudaSuccess) {
+			switched = true;
+			valid = true;
+		}
+	}
+
+	~ScopedCudaDevice() {
+		if (switched && previous >= 0)
+			(void)cudaSetDevice(previous);
+	}
+
+	ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+	ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
+template<typename Map, typename DeviceFn>
+inline void cuda_sync_and_clear_device_map(Map& map, DeviceFn&& get_device) {
+	if (map.empty())
+		return;
+	std::vector<int> devices;
+	devices.reserve(map.size());
+	for (const auto& entry : map)
+		devices.push_back(get_device(entry.first));
+	std::sort(devices.begin(), devices.end());
+	devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+
+	for (int dev : devices) {
+		ScopedCudaDevice guard(dev);
+		if (guard.valid)
+			(void)cudaDeviceSynchronize();
+		for (auto it = map.begin(); it != map.end(); ) {
+			if (get_device(it->first) == dev)
+				it = map.erase(it);
+			else
+				++it;
+		}
+	}
+	map.clear();
 }
 
 constexpr unsigned int CUDA_BATCH_GRID_LIMIT = 65535;

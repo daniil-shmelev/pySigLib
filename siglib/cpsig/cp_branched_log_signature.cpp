@@ -17,7 +17,6 @@
 #include "cpsig.h"
 #include "macros.h"
 #include "cp_dispatch.h"
-#include "cache_lifecycle/cp_bch_cache.h"
 #include "cache_lifecycle/cp_poly_cache.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "cache_lifecycle/cp_branched_log_cache.h"
@@ -33,8 +32,8 @@ static void prepare_branched_log_sig_(
 	if (method != BranchedLogSigMethod::Expanded && !planar)
 		throw std::invalid_argument("compressed branched log signatures are not available for planar=False");
 	prepare_branched_sig_cache(dimension, max_nodes, use_disk, planar);
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, planar);
-	prepare_branched_log_sig_cache(cache, method, use_disk);
+	const auto cache = get_branched_sig_cache(dimension, max_nodes, planar);
+	prepare_branched_log_sig_cache(*cache, method, use_disk);
 }
 
 

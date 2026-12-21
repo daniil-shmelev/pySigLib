@@ -18,11 +18,13 @@
 #include "cu_sig_combine.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 // =========================================================================
 // CUDA sig_combine kernel
@@ -478,17 +480,30 @@ __global__ void sig_join_kernel(
 	}
 }
 
-static void* g_sig_join_lsig_buf = nullptr;
-static size_t g_sig_join_lsig_bytes = 0;
+struct SigJoinWorkspace {
+	CudaBuf<std::byte> buf;
+	size_t bytes = 0;
+
+	void ensure(size_t need) {
+		if (need > bytes) {
+			buf.reset();
+			bytes = 0;
+			if (need > 0) {
+				buf = CudaBuf<std::byte>(need);
+				bytes = need;
+			}
+		}
+	}
+};
+
+static std::unordered_map<int, SigJoinWorkspace> g_sig_join_workspaces;
 static std::mutex g_sig_join_lsig_mu;
 
 void release_sig_combine_state() {
 	std::lock_guard<std::mutex> lock(g_sig_join_lsig_mu);
-	if (g_sig_join_lsig_buf) {
-		cudaFree(g_sig_join_lsig_buf);
-		g_sig_join_lsig_buf = nullptr;
-		g_sig_join_lsig_bytes = 0;
-	}
+	cuda_sync_and_clear_device_map(
+		g_sig_join_workspaces,
+		[](int device) { return device; });
 }
 
 template<typename T>
@@ -499,6 +514,7 @@ void sig_join_cuda_(
 	bool scalar_term = true
 ) {
 	if (dimension == 0) throw std::invalid_argument("sig_join_cuda received dimension 0");
+	if (batch_size == 0) return;
 	const uint64_t full_len = host_sig_length(dimension, degree);
 	const uint64_t sig_stride = scalar_term ? full_len : full_len - 1;
 
@@ -509,17 +525,15 @@ void sig_join_cuda_(
 	CudaBuf<uint64_t> d_li(li_bytes);
 	CUDA_CHECK(cudaMemcpy(d_li.get(), li.get(), li_bytes, cudaMemcpyHostToDevice));
 
-	size_t need = sizeof(T) * batch_size * sig_stride;
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
+	const size_t need = checked_cuda_size_mul(
+		sizeof(T),
+		checked_cuda_size_mul(batch_size, sig_stride, "sig_join_cuda"),
+		"sig_join_cuda");
 	std::lock_guard<std::mutex> lock(g_sig_join_lsig_mu);
-	if (need > g_sig_join_lsig_bytes) {
-		if (g_sig_join_lsig_buf) {
-			cudaFree(g_sig_join_lsig_buf);
-			g_sig_join_lsig_buf = nullptr;
-			g_sig_join_lsig_bytes = 0;
-		}
-		CUDA_CHECK(cudaMalloc(&g_sig_join_lsig_buf, need));
-		g_sig_join_lsig_bytes = need;
-	}
+	auto& ws = g_sig_join_workspaces[device];
+	ws.ensure(need);
 
 	uint64_t max_level_size = li[degree + 1] - li[degree];
 	unsigned int threads = host_choose_threads_per_block(max_level_size);
@@ -531,7 +545,7 @@ void sig_join_cuda_(
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
 		sig_join_kernel<T><<<batch_chunk.grid, threads, smem>>>(
-			sig, displacement, out, static_cast<T*>(g_sig_join_lsig_buf),
+			sig, displacement, out, reinterpret_cast<T*>(ws.buf.get()),
 			d_li.get(), dimension, degree, sig_stride, prepend, scalar_term,
 			batch_chunk.offset, batch_chunk.size
 		);

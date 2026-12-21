@@ -17,11 +17,13 @@
 
 #include "preparation/branched_sig/branched_log_sig_cache.h"
 
+#include <memory>
+
 void prepare_branched_log_sig_cache(
 	const BranchedSigCache& cache,
 	BranchedLogSigMethod method,
 	bool use_disk);
-const BranchedLogSigCache& get_branched_log_sig_cache_(
+std::shared_ptr<const BranchedLogSigCache> get_branched_log_sig_cache_(
 	const BranchedSigCache& cache,
 	BranchedLogSigMethod method);
 void clear_branched_log_sig_cache();

@@ -47,21 +47,30 @@ static const T* get_branched_poly_tables_(uint64_t order) {
 template<typename T>
 static void release_branched_poly_tables_() {
 	auto& cache = branched_poly_table_cache_<T>();
-	for (const auto& entry : cache) {
-		(void)cudaSetDevice(entry.device);
-		(void)cudaFree(entry.data);
+	if (cache.empty())
+		return;
+	std::vector<int> devices;
+	devices.reserve(cache.size());
+	for (const auto& entry : cache)
+		devices.push_back(entry.device);
+	std::sort(devices.begin(), devices.end());
+	devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+	for (int dev : devices) {
+		ScopedCudaDevice guard(dev);
+		if (guard.valid)
+			(void)cudaDeviceSynchronize();
+		for (const auto& entry : cache) {
+			if (entry.device == dev)
+				(void)cudaFree(entry.data);
+		}
 	}
 	cache.clear();
 }
 
 void release_branched_sig_kernel_poly_state() {
 	std::lock_guard<std::mutex> lock(branched_poly_table_cache_mutex_);
-	int original_device = 0;
-	const bool restore_device = cudaGetDevice(&original_device) == cudaSuccess;
 	release_branched_poly_tables_<float>();
 	release_branched_poly_tables_<double>();
-	if (restore_device)
-		(void)cudaSetDevice(original_device);
 }
 
 

@@ -29,7 +29,6 @@
 #include "../shared/preparation/log_sig/bch_cache.h"
 #include "macros.h"
 #include "cp_simd-inl.h"
-#include "cache_lifecycle/cp_bch_cache.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace cpsig {

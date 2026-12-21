@@ -17,17 +17,15 @@
 #include "errors.h"
 #include "cp_branched_log_cache.h"
 
-#include "cp_bch_cache.h"
 #include "disk_cache.h"
+#include "locked_cache_registry.h"
+#include "preparation/log_sig/lyndon_words.h"
 
 namespace {
-struct BranchedLogSigCacheRegistry_ {
-	std::unordered_map<
-		std::pair<uint64_t, uint64_t>,
-		BranchedLogSigCache,
-		PairHash> map;
-	std::shared_mutex mu;
-};
+using BranchedLogSigCacheRegistry_ = LockedCacheRegistry<
+	std::pair<uint64_t, uint64_t>,
+	BranchedLogSigCache,
+	PairHash>;
 
 BranchedLogSigCacheRegistry_& branched_log_sig_cache_registry_() {
 	static BranchedLogSigCacheRegistry_ registry;
@@ -42,39 +40,32 @@ void prepare_branched_log_sig_cache(
 ) {
 	const auto key = make_branched_sig_cache_key(cache.dimension, cache.max_nodes, cache.planar);
 	auto& registry = branched_log_sig_cache_registry_();
-	{
-		std::shared_lock lock(registry.mu);
-		const auto found = registry.map.find(key);
-		if (found != registry.map.end() && found->second.supports(method))
-			return;
-	}
+	if (registry.find_if(key, [method](const BranchedLogSigCache& entry) { return entry.supports(method); }))
+		return;
+
 	const std::filesystem::path cache_directory = use_disk ? get_cache_dir() / cache_folder_name : std::filesystem::path{};
-	std::unique_lock lock(registry.mu);
-	const auto found = registry.map.find(key);
-	if (found == registry.map.end()) {
-		registry.map.try_emplace(key, cache, method, cache_directory, use_disk);
-	}
-	else if (!found->second.supports(method))
-		found->second.upgrade(cache, method, cache_directory, use_disk);
+	auto built = std::make_shared<BranchedLogSigCache>(cache, method, cache_directory, use_disk);
+	registry.insert_or_replace_if(
+		key,
+		std::move(built),
+		[method](const BranchedLogSigCache& existing) { return !existing.supports(method); });
 }
 
-const BranchedLogSigCache& get_branched_log_sig_cache_(
+std::shared_ptr<const BranchedLogSigCache> get_branched_log_sig_cache_(
 	const BranchedSigCache& cache,
 	BranchedLogSigMethod method
 ) {
 	const auto key = make_branched_sig_cache_key(
 		cache.dimension, cache.max_nodes, cache.planar);
-	auto& registry = branched_log_sig_cache_registry_();
-	std::shared_lock lock(registry.mu);
-	const auto found = registry.map.find(key);
-	if (found == registry.map.end() || !found->second.supports(method))
+	auto entry = branched_log_sig_cache_registry_().find_if(
+		key,
+		[method](const BranchedLogSigCache& cached) { return cached.supports(method); });
+	if (!entry)
 		throw cache_not_found_error(
 			"Branched log signature cache not found - call prepare_branched_log_sig first");
-	return found->second;
+	return entry;
 }
 
 void clear_branched_log_sig_cache() {
-	auto& registry = branched_log_sig_cache_registry_();
-	std::unique_lock lock(registry.mu);
-	registry.map.clear();
+	branched_log_sig_cache_registry_().clear();
 }

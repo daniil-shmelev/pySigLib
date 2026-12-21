@@ -213,7 +213,9 @@ const CuMkwBasisGpuCache& get_cuda_mkw_basis_gpu_cache_(
 
 void release_branched_log_sig_gpu_state() {
 	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	get_cuda_branched_log_sig_cache_map_().clear();
+	cuda_sync_and_clear_device_map(
+		get_cuda_branched_log_sig_cache_map_(),
+		[](const CuBranchedLogCacheKey& key) { return key.device; });
 }
 
 void clear_cuda_branched_log_sig_gpu_cache_() {

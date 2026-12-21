@@ -27,16 +27,15 @@ void prepare_basis_cache(
 	uint64_t degree,
 	LogSigMethod method,
 	bool use_disk = false);
-const BasisCache& get_basis_cache(
+std::shared_ptr<const BasisCache> get_basis_cache(
 	uint64_t dimension,
 	uint64_t degree,
 	LogSigMethod method);
-const LogSigCache& get_log_sig_cache(
+std::shared_ptr<const LogSigCache> get_log_sig_cache(
 	uint64_t dimension,
 	uint64_t degree,
 	LogSigMethod method);
-LogSigCache& get_log_sig_cache_mutable(
+std::shared_ptr<const BchCache> get_bch_cache(
 	uint64_t dimension,
-	uint64_t degree,
-	LogSigMethod method);
+	uint64_t degree);
 void clear_cache_(bool use_disk);
