@@ -16,13 +16,21 @@
 #pragma once
 
 #include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 
 #ifdef __CUDACC__
 #define WORD_HD __host__ __device__
@@ -52,14 +60,11 @@ inline uint64_t mul(uint64_t a, uint64_t b) {
     return a * b;
 }
 inline uint64_t environment_option(const char* name, uint64_t fallback) {
-#ifdef _MSC_VER
+#ifdef _WIN32
     char buffer[32];
-    size_t required = 0;
-    const errno_t err = getenv_s(&required, buffer, sizeof(buffer), name);
-    if (err == ERANGE || required > sizeof(buffer))
-        throw std::invalid_argument("Coefficient environment option is too long");
-    if (err != 0 || required == 0)
-        return fallback;
+    const auto size = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
+    if (!size) return fallback;
+    if (size >= sizeof(buffer)) throw std::invalid_argument("Coefficient environment option is too long");
     const char* value = buffer;
 #else
     const char* value = std::getenv(name);

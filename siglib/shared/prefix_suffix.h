@@ -16,7 +16,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +23,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 
 namespace prefix_suffix {
 
@@ -40,14 +48,11 @@ inline uint64_t add(uint64_t x, uint64_t y) {
 }
 
 inline uint64_t option(const char* name, uint64_t fallback, bool allow_zero = false) {
-#ifdef _MSC_VER
+#ifdef _WIN32
     char buffer[32];
-    size_t required = 0;
-    const errno_t err = getenv_s(&required, buffer, sizeof(buffer), name);
-    if (err == ERANGE || required > sizeof(buffer))
-        throw std::invalid_argument(std::string(name) + " is too long");
-    if (err != 0 || required == 0)
-        return fallback;
+    const auto size = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
+    if (!size) return fallback;
+    if (size >= sizeof(buffer)) throw std::invalid_argument(std::string(name) + " is too long");
     const char* text = buffer;
 #else
     const char* text = std::getenv(name);
