@@ -4,17 +4,9 @@
 /pysiglib/__pycache__
 /pysiglib/torch_api/__pycache__
 /pysiglib/.idea
-/examples/__pycache__
-/examples/times_avx_2.pickle
-/examples/signature_times_linear_avx_2.pdf
-/examples/signature_times_linear_avx_2.png
-/examples/signature_times_log_avx_2.pdf
-/examples/signature_times_log_avx_2.png
 /unit_tests/__pycache__
 /pysiglib.egg-info
 /build/lib/pysiglib
-/examples/fbm_test.py
-/examples/fbm_test2.py
 /dist
 /siglib/cuSigKernel.h
 /profile.ncu-rep

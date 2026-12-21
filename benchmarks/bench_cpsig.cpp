@@ -437,7 +437,7 @@ static void BM_sig_to_log_sig_backprop(benchmark::State& state) {
     check(::prepare_log_sig(4, 5, 0, false), "prepare_log_sig");
     for (auto _ : state) {
         ::sig_to_log_sig_backprop_d(sig.data(), out.data(), ls_derivs.data(),
-                                    8, 4, 5, false, false, 0, 1);
+                                    8, 4, 5, false, false, 0, true, 1);
         benchmark::DoNotOptimize(out.data());
     }
 }
