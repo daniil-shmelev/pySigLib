@@ -328,7 +328,7 @@ class SigStream:
         """
         si = start - self._start
         ei = end - self._start
-        if si < 0 or ei >= len(self._sigs):
+        if si < 0 or ei < 0 or si >= len(self._sigs) or ei >= len(self._sigs):
             raise IndexError(f"Indices [{start}, {end}] out of range [{self._start}, {self._start + len(self._sigs) - 1}]")
         # Fast path: no pops + si==0 means combine is a no-op. Return a fresh
         # copy so the caller can't mutate internal state.
@@ -704,7 +704,7 @@ class LogSigStream:
         """
         si = start - self._start
         ei = end - self._start
-        if si < 0 or ei >= len(self._log_sigs):
+        if si < 0 or ei < 0 or si >= len(self._log_sigs) or ei >= len(self._log_sigs):
             raise IndexError(f"Indices [{start}, {end}] out of range [{self._start}, {self._start + len(self._log_sigs) - 1}]")
         # Fast path: no pops + si==0 means BCH is a no-op. Return a fresh copy.
         if si == 0 and self._start == 0:

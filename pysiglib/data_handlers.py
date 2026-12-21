@@ -40,32 +40,77 @@ def displacement_to_path(displacement, dimension):
 
 
 def _check_cuda_available(device):
-    if device != "cpu" and not BUILT_WITH_CUDA:
+    if device == "cpu":
+        return
+    if device != "cuda":
+        raise ValueError(
+            f"Unsupported torch device '{device}'. pySigLib only supports 'cpu' and 'cuda' tensors."
+        )
+    if not BUILT_WITH_CUDA:
         raise RuntimeError(
             "pySigLib was built without CUDA support but received a GPU tensor. "
-            "Either move your tensor to CPU with .cpu(), or reinstall pySigLib "
-            "with the full CUDA toolkit available (ensure CUDA_PATH is set and nvcc is on PATH)."
+            "Either move your tensor to CPU with .cpu(), or install CUDA support "
+            "with `pip install pysiglib[cuda]`."
         )
+
+
+def _same_device(lhs, rhs):
+    return (
+        lhs.device == rhs.device
+        and getattr(lhs, "torch_device", None) == getattr(rhs, "torch_device", None)
+    )
+
+
+def check_handlers_compatible(lhs, rhs, names_desc, *, check_batch=True):
+    if lhs.type_ != rhs.type_:
+        raise ValueError(
+            f"{names_desc} must have the same array type (all numpy arrays or all torch tensors)"
+        )
+    if lhs.dtype != rhs.dtype:
+        raise ValueError(f"{names_desc} must have the same dtype")
+    if check_batch and lhs.batch_shape != rhs.batch_shape:
+        raise ValueError(f"{names_desc} have different batch shapes")
+    if not _same_device(lhs, rhs):
+        raise ValueError(f"{names_desc} must be on the same device")
+
+
+def call_cuda(fn, device, *args):
+    """Invoke a CUSIG C entry point on ``device`` with stream synchronization."""
+    with torch.cuda.device(device):
+        cur_stream = torch.cuda.current_stream(device)
+        default_stream = torch.cuda.default_stream(device)
+        if cur_stream != default_stream:
+            cur_stream.synchronize()
+            err_code = fn(*args)
+            cur_stream.wait_stream(default_stream)
+            return err_code
+        return fn(*args)
+
 
 def make_output(obj, data, shape):
     full_shape = (*obj.batch_shape, *shape)
     if obj.type_ == "numpy":
         dtype_ = np.float32 if data.dtype == "float32" else np.float64
         obj.device = "cpu"
+        obj.torch_device = None
         obj.data = np.empty(shape=full_shape, dtype=dtype_)
         obj.data_ptr = obj.data.ctypes.data_as(POINTER(DTYPES[obj.dtype]))
     else:
         dtype_ = torch.float32 if data.dtype == "float32" else torch.float64
-        obj.device = data.device if hasattr(data, "device") else "cpu"
-        device = data.path.device if isinstance(data, PathInputHandler) else obj.device
+        torch_dev = getattr(data, "torch_device", None)
+        if torch_dev is None and isinstance(data, PathInputHandler):
+            torch_dev = data.path.device
+        device = torch_dev if torch_dev is not None else getattr(data, "device", "cpu")
         obj.data = torch.empty(size=full_shape, dtype=dtype_, device=device)
+        obj.torch_device = obj.data.device
+        obj.device = obj.torch_device.type
         obj.data_ptr = cast(obj.data.data_ptr(), POINTER(DTYPES[obj.dtype]))
 
 class SigInputHandler:
     """
     Handle input which is (shaped like) a signature or a batch of signatures
     """
-    def __init__(self, sig_, sig_len, param_name):
+    def __init__(self, sig_, sig_len, param_name, allow_scalar_strip=False):
         check_type_multiple(sig_, param_name, (np.ndarray, torch.Tensor))
         self.sig = ensure_own_contiguous_storage(sig_)
         check_dtype(self.sig, param_name)
@@ -77,7 +122,7 @@ class SigInputHandler:
         self.batch_size = prod(self.batch_shape) if self.batch_shape else 1
         length = self.sig.shape[-1]
 
-        if length == sig_len + 1:
+        if allow_scalar_strip and length == sig_len + 1:
             self.sig = ensure_own_contiguous_storage(self.sig[..., 1:])
             length = sig_len
 
@@ -88,11 +133,13 @@ class SigInputHandler:
             self.type_ = "numpy"
             self.dtype = str(self.sig.dtype)
             self.device = "cpu"
+            self.torch_device = None
             self.data_ptr = self.sig.ctypes.data_as(POINTER(DTYPES[self.dtype]))
         else:
             self.type_ = "torch"
             self.dtype = str(self.sig.dtype)[6:]
-            self.device = self.sig.device.type
+            self.torch_device = self.sig.device
+            self.device = self.torch_device.type
             _check_cuda_available(self.device)
             self.data_ptr = cast(self.sig.data_ptr(), POINTER(DTYPES[self.dtype]))
 
@@ -100,8 +147,11 @@ class MultipleSigInputHandler:
     """
     Handle multiple inputs which are (shaped like) signatures or batches of signatures
     """
-    def __init__(self, sig_list, sig_len, sig_name_list):
-        self.data = [SigInputHandler(sig_, sig_len, sig_name) for sig_, sig_name in zip(sig_list, sig_name_list)]
+    def __init__(self, sig_list, sig_len, sig_name_list, allow_scalar_strip=False):
+        self.data = [
+            SigInputHandler(sig_, sig_len, sig_name, allow_scalar_strip=allow_scalar_strip)
+            for sig_, sig_name in zip(sig_list, sig_name_list)
+        ]
         self.sig = [d.sig for d in self.data]
 
         if not all(d.type_ == self.data[0].type_ for d in self.data):
@@ -113,7 +163,7 @@ class MultipleSigInputHandler:
         if not all(d.batch_shape == self.data[0].batch_shape for d in self.data):
             raise ValueError(names_str(sig_name_list) + " have different batch shapes")
 
-        if not all(d.device == self.data[0].device for d in self.data):
+        if not all(_same_device(d, self.data[0]) for d in self.data):
             raise ValueError(names_str(sig_name_list) + " must be on the same device")
 
         self.dtype = self.data[0].dtype
@@ -123,10 +173,8 @@ class MultipleSigInputHandler:
         self.sig_ptr = [d.data_ptr for d in self.data]
 
         # Propagate device info so SigOutputHandler can allocate on the correct device
-        if self.type_ == "torch":
-            self.device = self.data[0].sig.device.type
-        else:
-            self.device = "cpu"
+        self.device = self.data[0].device
+        self.torch_device = self.data[0].torch_device
 
 class SigOutputHandler:
     """
@@ -176,7 +224,8 @@ class PathInputHandler:
             self.data_ptr = cast(self.path.data_ptr(), POINTER(DTYPES[self.dtype]))
 
         self.length, self.dimension = self.transformed_dims()
-        self.device = self.path.device.type if self.type_ == "torch" else "cpu"
+        self.torch_device = self.path.device if self.type_ == "torch" else None
+        self.device = self.torch_device.type if self.type_ == "torch" else "cpu"
         _check_cuda_available(self.device)
 
     def transformed_dims(self):
@@ -199,6 +248,8 @@ class CorrectionInputHandler:
         self.data_ptr = None
         self.batch_stride = 0
         self.segment_stride = 0
+        self.device = path_data.device
+        self.torch_device = getattr(path_data, "torch_device", None)
 
         if correction is None:
             return
@@ -213,16 +264,18 @@ class CorrectionInputHandler:
         if isinstance(self.correction, np.ndarray):
             self.dtype = str(self.correction.dtype)
             self.device = "cpu"
+            self.torch_device = None
             self.data_ptr = self.correction.ctypes.data_as(POINTER(DTYPES[self.dtype]))
         else:
             self.dtype = str(self.correction.dtype)[6:]
-            self.device = self.correction.device.type
+            self.torch_device = self.correction.device
+            self.device = self.torch_device.type
             _check_cuda_available(self.device)
             self.data_ptr = cast(self.correction.data_ptr(), POINTER(DTYPES[self.dtype]))
 
         if self.dtype != path_data.dtype:
             raise ValueError("correction and path must have the same dtype")
-        if self.device != path_data.device:
+        if not _same_device(self, path_data):
             raise ValueError("correction and path must be on the same device")
 
         if (self.correction.size if isinstance(self.correction, np.ndarray) else self.correction.numel()) == 0:
@@ -300,12 +353,13 @@ class MultiplePathInputHandler:
         if not all(d.data_dimension == self.data[0].data_dimension for d in self.data):
             raise ValueError(names_str(path_names) + " have different dimensions")
 
-        if not all(d.device == self.data[0].device for d in self.data):
+        if not all(_same_device(d, self.data[0]) for d in self.data):
             raise ValueError(names_str(path_names) + " must be on the same device")
 
         self.dtype = self.data[0].dtype
         self.type_ = self.data[0].type_
-        self.device = self.path[0].device.type if self.type_ == "torch" else "cpu"
+        self.device = self.data[0].device
+        self.torch_device = self.data[0].torch_device
         self.data_dimension = self.data[0].data_dimension
         self.dimension = self.data[0].dimension
 
@@ -335,7 +389,9 @@ class ScalarInputHandler:
             self.dtype = str(self.data.dtype)[6:]
             self.data_ptr = cast(self.data.data_ptr(), POINTER(DTYPES[self.dtype]))
 
-        self.device = self.data.device.type if self.type_ == "torch" else "cpu"
+        self.torch_device = self.data.device if self.type_ == "torch" else None
+        self.device = self.torch_device.type if self.type_ == "torch" else "cpu"
+        _check_cuda_available(self.device)
 
 class ScalarOutputHandler:
     """

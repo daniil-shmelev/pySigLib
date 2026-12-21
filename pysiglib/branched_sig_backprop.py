@@ -24,7 +24,10 @@ from .dtypes import (CPSIG_BRANCHED_SIG_BACKPROP,
                      CPSIG_BRANCHED_SIG_COMBINE_BACKPROP,
                      CUSIG_BRANCHED_SIG_BACKPROP,
                      CUSIG_BRANCHED_SIG_COMBINE_BACKPROP)
-from .data_handlers import PathInputHandler, PathOutputHandler, MultipleSigInputHandler, SigOutputHandler, CorrectionInputHandler
+from .data_handlers import (
+    PathInputHandler, PathOutputHandler, MultipleSigInputHandler,
+    SigOutputHandler, CorrectionInputHandler, check_handlers_compatible, call_cuda,
+)
 from .branched_sig import branched_sig_length, _infer_branched_scalar_term
 
 
@@ -121,7 +124,9 @@ def branched_sig_backprop(
 
     scalar_term = _infer_branched_scalar_term(bsig, aug_dimension, degree, planar=planar)
     bsig_len = branched_sig_length(aug_dimension, degree, planar=planar, scalar_term=scalar_term)
-    sig_data = MultipleSigInputHandler([bsig, bsig_derivs], bsig_len, ["bsig", "bsig_derivs"])
+    sig_data = MultipleSigInputHandler(
+        [bsig, bsig_derivs], bsig_len, ["bsig", "bsig_derivs"], allow_scalar_strip=True)
+    check_handlers_compatible(path_data, sig_data, "path and bsig")
     result = PathOutputHandler(path_data.data_length, path_data.data_dimension, path_data)
 
     if path_data.batch_size == 0:
@@ -136,7 +141,8 @@ def branched_sig_backprop(
             correction_data.data_ptr, correction_data.length,
             correction_data.batch_stride, correction_data.segment_stride)
     else:
-        err_code = CUSIG_BRANCHED_SIG_BACKPROP[path_data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_BACKPROP[path_data.dtype], path_data.torch_device,
             path_data.data_ptr, result.data_ptr,
             sig_data.sig_ptr[1], sig_data.sig_ptr[0],
             path_data.batch_size, dimension, path_data.data_length, degree,
@@ -192,7 +198,8 @@ def branched_sig_combine_backprop(
 
     scalar_term = _infer_branched_scalar_term(bsig1, dimension, degree, planar=planar)
     bsig_len = branched_sig_length(dimension, degree, planar=planar, scalar_term=scalar_term)
-    data = MultipleSigInputHandler([derivs, bsig1, bsig2], bsig_len, ["derivs", "bsig1", "bsig2"])
+    data = MultipleSigInputHandler(
+        [derivs, bsig1, bsig2], bsig_len, ["derivs", "bsig1", "bsig2"], allow_scalar_strip=True)
     result1 = SigOutputHandler(data, bsig_len)
     result2 = SigOutputHandler(data, bsig_len)
 
@@ -205,7 +212,8 @@ def branched_sig_combine_backprop(
             result1.data_ptr, result2.data_ptr,
             data.batch_size, dimension, degree, n_jobs, planar, scalar_term)
     else:
-        err_code = CUSIG_BRANCHED_SIG_COMBINE_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_COMBINE_BACKPROP[data.dtype], data.torch_device,
             data.sig_ptr[1], data.sig_ptr[2], data.sig_ptr[0],
             result1.data_ptr, result2.data_ptr,
             data.batch_size, dimension, degree, planar, scalar_term)

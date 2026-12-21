@@ -22,7 +22,9 @@ from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
 from .dtypes import CPSIG_LOG_SIG_JOIN_BACKPROP, CUSIG_LOG_SIG_JOIN_BACKPROP
 from .sig_length import log_sig_length
-from .data_handlers import SigInputHandler, SigOutputHandler
+from .data_handlers import (
+    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
+)
 
 
 def log_sig_join_backprop(
@@ -103,14 +105,8 @@ def log_sig_join_backprop(
     logsig_data = SigInputHandler(log_sig, ls_len, "log_sig")
     disp_data = SigInputHandler(displacement, dimension, "displacement")
 
-    if d_out_data.type_ != logsig_data.type_ or logsig_data.type_ != disp_data.type_:
-        raise ValueError("d_out, log_sig and displacement must all be numpy arrays or all torch tensors")
-    if d_out_data.dtype != logsig_data.dtype or logsig_data.dtype != disp_data.dtype:
-        raise ValueError("d_out, log_sig and displacement must have the same dtype")
-    if not (d_out_data.batch_shape == logsig_data.batch_shape == disp_data.batch_shape):
-        raise ValueError("d_out, log_sig and displacement must have the same batch shape")
-    if d_out_data.device != logsig_data.device or logsig_data.device != disp_data.device:
-        raise ValueError("d_out, log_sig and displacement must be on the same device")
+    check_handlers_compatible(d_out_data, logsig_data, "d_out and log_sig")
+    check_handlers_compatible(logsig_data, disp_data, "log_sig and displacement")
 
     d_logsig = SigOutputHandler(d_out_data, ls_len)
     d_disp = SigOutputHandler(d_out_data, dimension)
@@ -124,7 +120,8 @@ def log_sig_join_backprop(
             logsig_data.data_ptr, disp_data.data_ptr,
             d_out_data.batch_size, dimension, degree, n_jobs)
     else:
-        err_code = CUSIG_LOG_SIG_JOIN_BACKPROP[d_out_data.dtype](
+        err_code = call_cuda(
+            CUSIG_LOG_SIG_JOIN_BACKPROP[d_out_data.dtype], d_out_data.torch_device,
             d_out_data.data_ptr, d_logsig.data_ptr, d_disp.data_ptr,
             logsig_data.data_ptr, disp_data.data_ptr,
             d_out_data.batch_size, dimension, degree)

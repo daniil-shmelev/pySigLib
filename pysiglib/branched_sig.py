@@ -23,7 +23,7 @@ from .error_codes import err_msg
 from .sig_length import aug_dim
 from .dtypes import (CPSIG_BRANCHED_SIG, CPSIG_BRANCHED_SIG_COMBINE,
                      CUSIG_BRANCHED_SIG, CUSIG_BRANCHED_SIG_COMBINE)
-from .data_handlers import PathInputHandler, SigOutputHandler, MultipleSigInputHandler, CorrectionInputHandler
+from .data_handlers import PathInputHandler, SigOutputHandler, MultipleSigInputHandler, CorrectionInputHandler, call_cuda
 from .load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
 
 
@@ -280,7 +280,8 @@ def branched_sig(
             correction_data.data_ptr, correction_data.length,
             correction_data.batch_stride, correction_data.segment_stride)
     else:
-        err_code = CUSIG_BRANCHED_SIG[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG[data.dtype], data.torch_device,
             data.data_ptr, result.data_ptr, data.batch_size,
             dimension, data.data_length, degree,
             data.time_aug, data.lead_lag, data.end_time, planar, scalar_term,
@@ -340,7 +341,8 @@ def branched_sig_combine(
             data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
             data.batch_size, dimension, degree, n_jobs, planar, scalar_term)
     else:
-        err_code = CUSIG_BRANCHED_SIG_COMBINE[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_COMBINE[data.dtype], data.torch_device,
             data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
             data.batch_size, dimension, degree, planar, scalar_term)
     if err_code:

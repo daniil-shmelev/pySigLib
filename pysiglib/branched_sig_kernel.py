@@ -20,7 +20,7 @@ import warnings
 import numpy as np
 import torch
 
-from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
+from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
 from .dtypes import (
     CPSIG_BRANCHED_SIG_KERNEL,
     CPSIG_BRANCHED_SIG_KERNEL_POLY,
@@ -157,17 +157,20 @@ def branched_sig_kernel(
 
     if method == "polynomial":
         state_ptr = None if state is None or state.numel() == 0 else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))
-        functions = CPSIG_BRANCHED_SIG_KERNEL_POLY if data.device == "cpu" else CUSIG_BRANCHED_SIG_KERNEL_POLY
         args = (gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
                 *data.length, depth, order, return_grid)
-        err_code = functions[data.dtype](*args, n_jobs) if data.device == "cpu" else functions[data.dtype](*args)
+        if data.device == "cpu":
+            err_code = CPSIG_BRANCHED_SIG_KERNEL_POLY[data.dtype](*args, n_jobs)
+        else:
+            err_code = call_cuda(CUSIG_BRANCHED_SIG_KERNEL_POLY[data.dtype], data.torch_device, *args)
     elif data.device == "cpu":
         err_code = CPSIG_BRANCHED_SIG_KERNEL[data.dtype](
             gram_ptr, result.data_ptr, data.batch_size, data.dimension,
             data.length[0], data.length[1], depth,
             dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
     else:
-        err_code = CUSIG_BRANCHED_SIG_KERNEL[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_KERNEL[data.dtype], data.torch_device,
             gram_ptr, result.data_ptr, data.batch_size, data.dimension,
             data.length[0], data.length[1], depth,
             dyadic_order_1, dyadic_order_2, return_grid)
@@ -263,6 +266,9 @@ def branched_sig_kernel_gram(
     batch2 = path2.shape[0]
 
     do1, do2 = _parse_branched_kernel_method(method, dyadic_order, order, return_grid)
+
+    if symmetric and do1 != do2:
+        symmetric = False
 
     if return_grid:
         gl1 = dyadic_grid_length(data.length[0], do1)

@@ -25,7 +25,10 @@ from .data_handlers import (
     GridOutputHandler,
     MultiplePathInputHandler,
     PathInputHandler,
+    PathOutputHandler,
     ScalarInputHandler,
+    check_handlers_compatible,
+    call_cuda,
 )
 from .dtypes import (
     CPSIG_BRANCHED_SIG_KERNEL_BACKPROP,
@@ -60,17 +63,20 @@ def branched_gram_deriv(
 
     if method == "polynomial":
         state_ptr = None if state is None or state.numel() == 0 else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))
-        functions = CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP if data.device == "cpu" else CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP
         args = (gram_ptr, result.data_ptr, derivs_data.data_ptr, state_ptr,
                 data.batch_size, data.dimension, *data.length, depth, order, return_grid)
-        err_code = functions[data.dtype](*args, n_jobs) if data.device == "cpu" else functions[data.dtype](*args)
+        if data.device == "cpu":
+            err_code = CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP[data.dtype](*args, n_jobs)
+        else:
+            err_code = call_cuda(CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP[data.dtype], data.torch_device, *args)
     elif data.device == "cpu":
         err_code = CPSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype](
             gram_ptr, result.data_ptr, derivs_data.data_ptr, k_stack_ptr,
             data.batch_size, data.dimension, data.length[0], data.length[1],
             depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
     else:
-        err_code = CUSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype], data.torch_device,
             gram_ptr, result.data_ptr, derivs_data.data_ptr, k_stack_ptr,
             data.batch_size, data.dimension, data.length[0], data.length[1],
             depth, dyadic_order_1, dyadic_order_2, return_grid)
@@ -147,7 +153,25 @@ def branched_sig_kernel_backprop(
             )
         leading_shape = tuple(path1.shape[:-2])
         lead_size = prod(leading_shape)
-        flat_derivs = derivs.reshape(lead_size, *derivs.shape[-2:]) if return_grid else derivs.reshape(lead_size)
+        if return_grid:
+            if tuple(derivs.shape[:-2]) != leading_shape:
+                raise ValueError(
+                    f"derivs leading batch shape {tuple(derivs.shape[:-2])} "
+                    f"does not match path batch shape {leading_shape}."
+                )
+            flat_derivs = derivs.reshape(lead_size, *derivs.shape[-2:])
+        else:
+            if tuple(derivs.shape) != leading_shape:
+                raise ValueError(
+                    f"derivs shape {tuple(derivs.shape)} "
+                    f"does not match path batch shape {leading_shape}."
+                )
+            flat_derivs = derivs.reshape(lead_size)
+        if k_stack is not None and tuple(k_stack.shape[:-3]) != leading_shape:
+            raise ValueError(
+                f"k_stack leading batch shape {tuple(k_stack.shape[:-3])} "
+                f"does not match path batch shape {leading_shape}."
+            )
         flat_k_stack = None if k_stack is None else k_stack.reshape(lead_size, *k_stack.shape[-3:])
 
         ld, rd = branched_sig_kernel_backprop(
@@ -163,70 +187,72 @@ def branched_sig_kernel_backprop(
             rd = rd.reshape(*leading_shape, *rd.shape[-2:])
         return ld, rd
 
-    if time_aug or lead_lag:
-        path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-        path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+    raw_data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"])
 
-    data = MultiplePathInputHandler([path1, path2], False, False, end_time, ["path1", "path2"])
-
-    if data.batch_size == 0:
-        from .data_handlers import PathOutputHandler
-        ld = PathOutputHandler(data.data[0].data_length, data.data[0].data_dimension, data.data[0]).data
-        rd = PathOutputHandler(data.data[1].data_length, data.data[1].data_dimension, data.data[1]).data
-        return (ld if left_deriv else None), (rd if right_deriv else None)
+    if static_kernel is None:
+        sk = LinearKernel()
+    elif not isinstance(static_kernel, StaticKernel):
+        raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
+    else:
+        sk = static_kernel
 
     if return_grid:
         derivs_data = PathInputHandler(derivs, False, False, 0., "derivs")
     else:
-        derivs_data = ScalarInputHandler(derivs, bool(data.batch_shape), "derivs")
+        derivs_data = ScalarInputHandler(derivs, bool(raw_data.batch_shape), "derivs")
 
-    if not (derivs_data.type_ == data.type_ and derivs_data.device == data.device):
-        raise ValueError("derivs, path1 and path2 must all be numpy arrays or all torch tensors on the same device")
-    if not return_grid and data.batch_size != derivs_data.batch_size:
+    check_handlers_compatible(raw_data, derivs_data, "derivs, path1 and path2", check_batch=False)
+    if not return_grid and raw_data.batch_size != derivs_data.batch_size:
         raise ValueError("batch size for derivs does not match batch size of paths")
-    grid_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
-    grid_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
+    grid_len_1 = dyadic_grid_length(raw_data.length[0], dyadic_order_1)
+    grid_len_2 = dyadic_grid_length(raw_data.length[1], dyadic_order_2)
     if return_grid:
-        expected = data.batch_shape + (grid_len_1, grid_len_2)
-        if tuple(derivs.shape) != expected:
-            raise ValueError(f"derivs must have shape {expected}, got {tuple(derivs.shape)}")
+        expected = raw_data.batch_shape + (grid_len_1, grid_len_2)
+        if tuple(derivs_data.path.shape) != expected:
+            raise ValueError(f"derivs must have shape {expected}, got {tuple(derivs_data.path.shape)}")
+
+    k_stack_data = None
+    if k_stack is not None:
+        k_stack_data = PathInputHandler(k_stack, False, False, 0., "k_stack")
+        check_handlers_compatible(raw_data, k_stack_data, "k_stack, path1 and path2", check_batch=False)
+        expected = raw_data.batch_shape + (depth + 1, grid_len_1, grid_len_2)
+        if tuple(k_stack_data.path.shape) != expected:
+            raise ValueError(f"k_stack must have shape {expected}, got {tuple(k_stack_data.path.shape)}")
+
+    if _state is not None:
+        if method != "polynomial":
+            raise ValueError("_state is only supported for the polynomial method")
+        expected_state = _branched_poly_state_shape(raw_data.batch_size, *raw_data.length, depth, order)
+        if tuple(_state.shape) != expected_state:
+            raise ValueError("invalid polynomial solver state shape")
+        if str(_state.dtype)[6:] != raw_data.dtype or _state.device != raw_data.torch_device:
+            raise ValueError("polynomial solver state must match path dtype and device")
+        _state = _state.contiguous()
+
+    if raw_data.batch_size == 0:
+        ld = PathOutputHandler(raw_data.data[0].data_length, raw_data.data[0].data_dimension, raw_data.data[0]).data
+        rd = PathOutputHandler(raw_data.data[1].data_length, raw_data.data[1].data_dimension, raw_data.data[1]).data
+        return (ld if left_deriv else None), (rd if right_deriv else None)
+
+    if time_aug or lead_lag:
+        path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+        path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+        data = MultiplePathInputHandler([path1, path2], False, False, end_time, ["path1", "path2"])
+    else:
+        data = raw_data
 
     torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
     torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
 
     ctx = Context()
-    if static_kernel is None:
-        static_kernel = LinearKernel()
-    elif not isinstance(static_kernel, StaticKernel):
-        raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
-
-    gram = static_kernel(ctx, torch_path1, torch_path2)
-
-    k_stack_data = None
-    if k_stack is not None:
-        k_stack_data = PathInputHandler(k_stack, False, False, 0., "k_stack")
-        if not (k_stack_data.type_ == data.type_ and k_stack_data.device == data.device):
-            raise ValueError("k_stack, derivs, path1 and path2 must be on the same backend and device")
-        expected = data.batch_shape + (depth + 1, grid_len_1, grid_len_2)
-        if tuple(k_stack.shape) != expected:
-            raise ValueError(f"k_stack must have shape {expected}, got {tuple(k_stack.shape)}")
-
-    if _state is not None:
-        if method != "polynomial":
-            raise ValueError("_state is only supported for the polynomial method")
-        expected_state = _branched_poly_state_shape(data.batch_size, *data.length, depth, order)
-        if tuple(_state.shape) != expected_state:
-            raise ValueError("invalid polynomial solver state shape")
-        if _state.dtype != gram.dtype or _state.device != gram.device:
-            raise ValueError("polynomial solver state must match path dtype and device")
-        _state = _state.contiguous()
+    gram = sk(ctx, torch_path1, torch_path2)
 
     gram_derivs = branched_gram_deriv(
         derivs_data, data, gram, k_stack_data, depth,
         dyadic_order_1, dyadic_order_2, return_grid, n_jobs, method, order, _state)
 
-    ld = static_kernel.grad_x(ctx, gram_derivs) if left_deriv else None
-    rd = static_kernel.grad_y(ctx, gram_derivs) if right_deriv else None
+    ld = sk.grad_x(ctx, gram_derivs) if left_deriv else None
+    rd = sk.grad_y(ctx, gram_derivs) if right_deriv else None
 
     if lead_lag or time_aug:
         ld = transform_path_backprop(ld, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if left_deriv else None
@@ -266,7 +292,7 @@ def branched_sig_kernel_gram_backprop(
     pass. Polynomial grids are evaluated at the original path vertices.
     ``k_stack`` is supported only for finite differences.
     """
-    _parse_branched_kernel_method(method, dyadic_order, order, return_grid)
+    do1, do2 = _parse_branched_kernel_method(method, dyadic_order, order, return_grid)
     if method == "polynomial" and k_stack is not None:
         raise ValueError("k_stack is only supported for finite differences")
     check_type(depth, "depth", int)
@@ -297,15 +323,30 @@ def branched_sig_kernel_gram_backprop(
             k_stack = k_stack.reshape(flat_B1, flat_B2, *k_stack.shape[n1 + n2:])
 
     data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"], False)
+    batch1 = data.data[0].batch_size
+    batch2 = data.data[1].batch_size
 
-    derivs = torch.as_tensor(derivs)
+    derivs_check = PathInputHandler(derivs, False, False, 0., "derivs") if return_grid else ScalarInputHandler(derivs, True, "derivs")
+    check_handlers_compatible(data, derivs_check, "derivs, path1 and path2", check_batch=False)
+    gl1 = dyadic_grid_length(data.length[0], do1)
+    gl2 = dyadic_grid_length(data.length[1], do2)
+    expected_derivs_shape = (batch1, batch2, gl1, gl2) if return_grid else (batch1, batch2)
+    actual_derivs_shape = tuple(derivs_check.path.shape if return_grid else derivs_check.data.shape)
+    if actual_derivs_shape != expected_derivs_shape:
+        raise ValueError(f"derivs must have shape {expected_derivs_shape}, got {actual_derivs_shape}")
+
+    if k_stack is not None:
+        k_stack_check = PathInputHandler(k_stack, False, False, 0., "k_stack")
+        check_handlers_compatible(data, k_stack_check, "k_stack, path1 and path2", check_batch=False)
+        expected_k_stack_shape = (batch1, batch2, depth + 1, gl1, gl2)
+        if tuple(k_stack_check.path.shape) != expected_k_stack_shape:
+            raise ValueError(f"k_stack must have shape {expected_k_stack_shape}, got {tuple(k_stack_check.path.shape)}")
+
+    derivs = torch.as_tensor(derivs_check.path if return_grid else derivs_check.data)
     path1 = torch.as_tensor(data.path[0])
     path2 = torch.as_tensor(data.path[1])
     if k_stack is not None:
-        k_stack = torch.as_tensor(k_stack)
-
-    batch1 = path1.shape[0]
-    batch2 = path2.shape[0]
+        k_stack = torch.as_tensor(k_stack_check.path)
 
     ld = torch.zeros(path1.shape, dtype=path1.dtype, device=path1.device) if left_deriv else None
     rd = torch.zeros(path2.shape, dtype=path2.dtype, device=path2.device) if right_deriv else None

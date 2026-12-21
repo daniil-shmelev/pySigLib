@@ -31,6 +31,7 @@ from .data_handlers import (
     MultipleSigInputHandler,
     PathInputHandler,
     SigOutputHandler,
+    call_cuda,
 )
 from .sig_length import aug_dim
 from .load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
@@ -242,7 +243,8 @@ def branched_sig_to_log_sig(
             data.sig_ptr[0], result.data_ptr, data.batch_size,
             aug_dimension, degree, method, n_jobs, planar, scalar_term)
     else:
-        err_code = CUSIG_BRANCHED_SIG_TO_LOG_SIG[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_TO_LOG_SIG[data.dtype], data.torch_device,
             data.sig_ptr[0], result.data_ptr, data.batch_size,
             aug_dimension, degree, method, planar, scalar_term)
     if err_code:
@@ -410,7 +412,8 @@ def branched_log_sig(
                 data.data_ptr, result.data_ptr, data.batch_size,
                 data.data_length, data.data_dimension, degree, n_jobs)
         else:
-            err_code = CUSIG_BRANCHED_LOG_SIG_FROM_PATH[data.dtype](
+            err_code = call_cuda(
+                CUSIG_BRANCHED_LOG_SIG_FROM_PATH[data.dtype], data.torch_device,
                 data.data_ptr, result.data_ptr, data.batch_size,
                 data.data_length, data.data_dimension, degree)
         if err_code:

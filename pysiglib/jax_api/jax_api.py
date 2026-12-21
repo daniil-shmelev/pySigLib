@@ -1051,6 +1051,22 @@ _branched_sig_kernel_poly_pde.defvjp(
 # sig_kernel (public API composing static kernel + PDE solve)
 # ---------------------------------------------------------------------------
 
+def _resolve_jax_static_kernel(static_kernel):
+    if static_kernel is None:
+        from .static_kernels_jax import LinearKernel as _DefaultKernel
+        return _DefaultKernel()
+    from ..static_kernels import StaticKernel as _TorchStaticKernel
+    if isinstance(static_kernel, _TorchStaticKernel):
+        raise TypeError(
+            "Received a PyTorch pysiglib.StaticKernel in pysiglib.jax_api. "
+            "Use the corresponding kernel from pysiglib.jax_api (or subclass "
+            "pysiglib.jax_api.StaticKernel)."
+        )
+    if not callable(static_kernel):
+        raise TypeError("static_kernel must be a pysiglib.jax_api.StaticKernel or callable(x, y).")
+    return static_kernel
+
+
 def sig_kernel(
     path1,
     path2,
@@ -1080,6 +1096,10 @@ def sig_kernel(
         raise ValueError("path1 and path2 must have at least rank 2.")
     if path1.ndim != path2.ndim:
         raise ValueError("path1 and path2 must have the same ndim.")
+    if path1.shape[:-2] != path2.shape[:-2]:
+        raise ValueError("path1 and path2 must have the same batch shape.")
+    if path1.shape[-1] != path2.shape[-1]:
+        raise ValueError("path1 and path2 must have the same dimension.")
 
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
@@ -1087,24 +1107,18 @@ def sig_kernel(
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     do1, do2 = _parse_sig_kernel_method(method, dyadic_order, order, return_grid)
+    sk = _resolve_jax_static_kernel(static_kernel)
+
     if time_aug or lead_lag:
         path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
-    if path1.ndim == 2:
-        path1 = path1[None, :, :]
-        path2 = path2[None, :, :]
-        squeeze = True
-    else:
-        squeeze = False
+    batch_shape = path1.shape[:-2]
+    p1 = _ensure_3d(path1)
+    p2 = _ensure_3d(path2)
+    gram = sk(p1, p2)
 
-    if static_kernel is None:
-        from .static_kernels_jax import LinearKernel as _DefaultKernel
-        gram = _DefaultKernel()(path1, path2)
-    else:
-        gram = static_kernel(path1, path2)
-
-    dimension = path1.shape[-1]
+    dimension = p1.shape[-1]
     if method == "polynomial":
         result = _sig_kernel_poly_pde(
             gram, dimension, order, return_grid, n_jobs)
@@ -1113,15 +1127,15 @@ def sig_kernel(
             gram, dimension, do1, do2, return_grid, n_jobs)
 
     if normalize:
-        k1 = sig_kernel(path1, path1, dyadic_order=dyadic_order, method=method, order=order,
-                        static_kernel=static_kernel, n_jobs=n_jobs)
-        k2 = sig_kernel(path2, path2, dyadic_order=dyadic_order, method=method, order=order,
-                        static_kernel=static_kernel, n_jobs=n_jobs)
+        k1 = sig_kernel(p1, p1, dyadic_order=dyadic_order, method=method, order=order,
+                        static_kernel=sk, n_jobs=n_jobs)
+        k2 = sig_kernel(p2, p2, dyadic_order=dyadic_order, method=method, order=order,
+                        static_kernel=sk, n_jobs=n_jobs)
         result = result / jnp.sqrt(jnp.clip(k1 * k2, 1e-30))
 
-    if squeeze:
-        result = result.squeeze(0)
-    return result
+    if return_grid:
+        return result.reshape((*batch_shape, result.shape[-2], result.shape[-1]))
+    return result.reshape(batch_shape)
 
 
 sig_kernel.__doc__ = sig_kernel_forward.__doc__
@@ -1303,6 +1317,11 @@ def branched_sig_kernel(
     if path1.ndim != path2.ndim:
         raise ValueError("path1 and path2 must have the same ndim.")
 
+    if path1.shape[:-2] != path2.shape[:-2]:
+        raise ValueError("path1 and path2 must have the same batch shape.")
+    if path1.shape[-1] != path2.shape[-1]:
+        raise ValueError("path1 and path2 must have the same dimension.")
+
     check_type(depth, "depth", int)
     check_non_neg(depth, "depth")
     check_type(time_aug, "time_aug", bool)
@@ -1310,39 +1329,32 @@ def branched_sig_kernel(
     check_n_jobs(n_jobs)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
+    do1, do2 = _parse_branched_kernel_method(method, dyadic_order, order, return_grid)
+    sk = _resolve_jax_static_kernel(static_kernel)
 
     if time_aug or lead_lag:
         path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
-    if path1.ndim == 2:
-        path1 = path1[None, :, :]
-        path2 = path2[None, :, :]
-        squeeze = True
-    else:
-        squeeze = False
+    batch_shape = path1.shape[:-2]
+    p1 = _ensure_3d(path1)
+    p2 = _ensure_3d(path2)
+    gram = sk(p1, p2)
 
-    if static_kernel is None:
-        from .static_kernels_jax import LinearKernel as _DefaultKernel
-        gram = _DefaultKernel()(path1, path2)
-    else:
-        gram = static_kernel(path1, path2)
-
-    dimension = path1.shape[-1]
-    do1, do2 = _parse_branched_kernel_method(method, dyadic_order, order, return_grid)
+    dimension = p1.shape[-1]
     if method == "polynomial":
         result = _branched_sig_kernel_poly_pde(gram, dimension, depth, order, return_grid, n_jobs)
     else:
         result = _branched_sig_kernel_pde(gram, dimension, depth, do1, do2, return_grid, n_jobs)
 
     if normalize:
-        k1 = branched_sig_kernel(path1, path1, depth, dyadic_order, method=method, order=order, static_kernel=static_kernel, n_jobs=n_jobs)
-        k2 = branched_sig_kernel(path2, path2, depth, dyadic_order, method=method, order=order, static_kernel=static_kernel, n_jobs=n_jobs)
+        k1 = branched_sig_kernel(p1, p1, depth, dyadic_order, method=method, order=order, static_kernel=sk, n_jobs=n_jobs)
+        k2 = branched_sig_kernel(p2, p2, depth, dyadic_order, method=method, order=order, static_kernel=sk, n_jobs=n_jobs)
         result = result / jnp.sqrt(jnp.clip(k1 * k2, 1e-30))
 
-    if squeeze:
-        result = result.squeeze(0)
-    return result
+    if return_grid:
+        return result.reshape((*batch_shape, result.shape[-2], result.shape[-1]))
+    return result.reshape(batch_shape)
 
 
 branched_sig_kernel.__doc__ = branched_sig_kernel_forward.__doc__

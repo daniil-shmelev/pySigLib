@@ -31,7 +31,11 @@ def _native_error_message(device):
     from .load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
 
     device_type = getattr(device, "type", device)
-    library = CUSIG if device_type == "cuda" and BUILT_WITH_CUDA else CPSIG
+    is_cuda = (
+        device_type == "cuda"
+        or (isinstance(device_type, str) and device_type.startswith("cuda:"))
+    )
+    library = CUSIG if is_cuda and BUILT_WITH_CUDA else CPSIG
     getter_name = (
         "cusig_last_error_message" if library is CUSIG
         else "cpsig_last_error_message"
@@ -45,7 +49,7 @@ def _native_error_message(device):
 
 def err_msg(err_code, device="cpu"):
     if err_code < 100000:
-        message = CPP_ERR_MSG[err_code] + " (" + str(err_code) + ")"
+        message = CPP_ERR_MSG.get(err_code, "Unknown error") + " (" + str(err_code) + ")"
     elif err_code == 100500:
         message = "CUDA error: named symbol not found (500). pysiglib: This error may suggest your GPU's compute capability is currently not supported by pysiglib. Please contact the developer."
     else:
