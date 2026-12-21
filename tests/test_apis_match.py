@@ -14,6 +14,7 @@
 # =========================================================================
 
 import inspect
+import os
 import subprocess
 import sys
 import pytest
@@ -138,8 +139,10 @@ def test_jax_api_all_matches_public_members():
 
 def test_import_pysiglib_does_not_import_jax():
     """Importing base pysiglib must not eagerly import jax."""
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(base_api.__file__)))
     result = subprocess.run(
         [sys.executable, "-c", "import sys, pysiglib; assert 'jax' not in sys.modules"],
+        cwd=pkg_parent,
         capture_output=True,
         text=True,
         check=False,
