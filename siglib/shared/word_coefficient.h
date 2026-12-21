@@ -16,18 +16,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <vector>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#endif
 
 #ifdef __CUDACC__
 #define WORD_HD __host__ __device__
@@ -57,16 +52,19 @@ inline uint64_t mul(uint64_t a, uint64_t b) {
     return a * b;
 }
 inline uint64_t environment_option(const char* name, uint64_t fallback) {
-#ifdef _WIN32
+#ifdef _MSC_VER
     char buffer[32];
-    const auto size = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
-    if (!size) return fallback;
-    if (size >= sizeof(buffer)) throw std::invalid_argument("Coefficient environment option is too long");
+    size_t required = 0;
+    const errno_t err = getenv_s(&required, buffer, sizeof(buffer), name);
+    if (err == ERANGE || required > sizeof(buffer))
+        throw std::invalid_argument("Coefficient environment option is too long");
+    if (err != 0 || required == 0)
+        return fallback;
     const char* value = buffer;
 #else
     const char* value = std::getenv(name);
 #endif
-    if (!value) return fallback;
+    if (!value || !*value) return fallback;
     uint64_t bytes = 0;
     for (const char* digit = value; *digit; ++digit) {
         if (*digit < '0' || *digit > '9') throw std::invalid_argument("Coefficient environment option must be an unsigned integer");

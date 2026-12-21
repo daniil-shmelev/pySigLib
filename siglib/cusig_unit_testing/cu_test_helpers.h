@@ -129,25 +129,31 @@ void check_result(FN f, std::vector<T>& path, std::vector<double>& true_, Args..
     out.resize(true_.size() + 1); //+1 at the end just to check we don't write more than expected
     out[true_.size()] = -1.;
 
-    T* d_a;
-    double* d_out;
-    cudaMalloc(&d_a, sizeof(T) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
+    T* d_a = nullptr;
+    double* d_out = nullptr;
+    if (!path.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_a, sizeof(T) * path.size()));
+    EXPECT_EQ(cudaSuccess, cudaMalloc(&d_out, sizeof(double) * out.size()));
 
-    // Copy data from the host to the device (CPU -> GPU)
-    cudaMemcpy(d_a, path.data(), sizeof(T) * path.size(), cudaMemcpyHostToDevice);
+    // Copy sentinel and inputs from the host to the device (CPU -> GPU)
+    EXPECT_EQ(cudaSuccess, cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice));
+    if (!path.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_a, path.data(), sizeof(T) * path.size(), cudaMemcpyHostToDevice));
 
-    f(d_a, d_out, args...);
+    int err = f(d_a, d_out, args...);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    cudaMemcpy(out.data(), d_out, sizeof(double) * true_.size(), cudaMemcpyDeviceToHost);
+    EXPECT_EQ(cudaSuccess, cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost));
 
-    cudaFree(d_a);
+    if (d_a) cudaFree(d_a);
     cudaFree(d_out);
+
+    EXPECT_EQ(0, err) << "CUDA function returned non-zero error code";
 
     for (uint64_t i = 0; i < true_.size(); ++i)
         EXPECT_TRUE(abs(true_[i] - out[i]) < EPSILON);
 
-    EXPECT_TRUE(abs(-1. - out[true_.size()]) < EPSILON);
+    EXPECT_TRUE(abs(-1. - out[true_.size()]) < EPSILON) << "Sentinel value was overwritten";
 }
 
 template<typename FN, typename T, typename... Args>
@@ -156,28 +162,37 @@ void check_result_2(FN f, std::vector<T>& path1, std::vector<T>& path2, std::vec
     out.resize(true_.size() + 1); //+1 at the end just to check we don't write more than expected
     out[true_.size()] = -1.;
 
-    T* d_a, * d_b;
-    double * d_out;
-    cudaMalloc(&d_a, sizeof(T) * path1.size());
-    cudaMalloc(&d_b, sizeof(T) * path2.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
+    T* d_a = nullptr;
+    T* d_b = nullptr;
+    double* d_out = nullptr;
+    if (!path1.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_a, sizeof(T) * path1.size()));
+    if (!path2.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_b, sizeof(T) * path2.size()));
+    EXPECT_EQ(cudaSuccess, cudaMalloc(&d_out, sizeof(double) * out.size()));
 
-    // Copy data from the host to the device (CPU -> GPU)
-    cudaMemcpy(d_a, path1.data(), sizeof(T) * path1.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_b, path2.data(), sizeof(T) * path2.size(), cudaMemcpyHostToDevice);
+    // Copy sentinel and inputs from the host to the device (CPU -> GPU)
+    EXPECT_EQ(cudaSuccess, cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice));
+    if (!path1.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_a, path1.data(), sizeof(T) * path1.size(), cudaMemcpyHostToDevice));
+    if (!path2.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_b, path2.data(), sizeof(T) * path2.size(), cudaMemcpyHostToDevice));
 
-    f(d_a, d_b, d_out, args...);
+    int err = f(d_a, d_b, d_out, args...);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    cudaMemcpy(out.data(), d_out, sizeof(double) * true_.size(), cudaMemcpyDeviceToHost);
+    EXPECT_EQ(cudaSuccess, cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost));
 
-    cudaFree(d_a);
-    cudaFree(d_b);
+    if (d_a) cudaFree(d_a);
+    if (d_b) cudaFree(d_b);
     cudaFree(d_out);
+
+    EXPECT_EQ(0, err) << "CUDA function returned non-zero error code";
 
     for (uint64_t i = 0; i < true_.size(); ++i)
         EXPECT_TRUE(abs(true_[i] - out[i]) < EPSILON);
 
-    EXPECT_TRUE(abs(-1. - out[true_.size()]) < EPSILON);
+    EXPECT_TRUE(abs(-1. - out[true_.size()]) < EPSILON) << "Sentinel value was overwritten";
 }
 
 template<typename FN, typename T, typename... Args>
@@ -186,60 +201,81 @@ void check_result_4(FN f, std::vector<T>& path, std::vector<double>& true_, std:
     out.resize(true_.size() + 1); //+1 at the end just to check we don't write more than expected
     out[true_.size()] = -1.;
 
-    T* d_a;
-    double* d_out;
-    double* d_deriv;
-    double* d_k_grid;
-    cudaMalloc(&d_a, sizeof(T) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
-    cudaMalloc(&d_deriv, sizeof(double) * deriv.size());
-    cudaMalloc(&d_k_grid, sizeof(double) * k_grid.size());
+    T* d_a = nullptr;
+    double* d_out = nullptr;
+    double* d_deriv = nullptr;
+    double* d_k_grid = nullptr;
+    if (!path.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_a, sizeof(T) * path.size()));
+    EXPECT_EQ(cudaSuccess, cudaMalloc(&d_out, sizeof(double) * out.size()));
+    if (!deriv.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_deriv, sizeof(double) * deriv.size()));
+    if (!k_grid.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_k_grid, sizeof(double) * k_grid.size()));
 
-    // Copy data from the host to the device (CPU -> GPU)
-    cudaMemcpy(d_a, path.data(), sizeof(T) * path.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_deriv, deriv.data(), sizeof(double) * deriv.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_k_grid, k_grid.data(), sizeof(double) * k_grid.size(), cudaMemcpyHostToDevice);
+    // Copy sentinel and inputs from the host to the device (CPU -> GPU)
+    EXPECT_EQ(cudaSuccess, cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice));
+    if (!path.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_a, path.data(), sizeof(T) * path.size(), cudaMemcpyHostToDevice));
+    if (!deriv.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_deriv, deriv.data(), sizeof(double) * deriv.size(), cudaMemcpyHostToDevice));
+    if (!k_grid.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_k_grid, k_grid.data(), sizeof(double) * k_grid.size(), cudaMemcpyHostToDevice));
 
-    f(d_a, d_out, d_deriv, d_k_grid, args...);
+    int err = f(d_a, d_out, d_deriv, d_k_grid, args...);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    cudaMemcpy(out.data(), d_out, sizeof(double) * true_.size(), cudaMemcpyDeviceToHost);
+    EXPECT_EQ(cudaSuccess, cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost));
 
-    cudaFree(d_a);
+    if (d_a) cudaFree(d_a);
     cudaFree(d_out);
-    cudaFree(d_deriv);
-    cudaFree(d_k_grid);
+    if (d_deriv) cudaFree(d_deriv);
+    if (d_k_grid) cudaFree(d_k_grid);
+
+    EXPECT_EQ(0, err) << "CUDA function returned non-zero error code";
 
     for (uint64_t i = 0; i < true_.size(); ++i)
         EXPECT_TRUE(abs(true_[i] - out[i]) < EPSILON);
 
-    EXPECT_TRUE(abs(-1. - out[true_.size()]) < EPSILON);
+    EXPECT_TRUE(abs(-1. - out[true_.size()]) < EPSILON) << "Sentinel value was overwritten";
 }
 
 template<typename FN, typename T, typename... Args>
 std::vector<double> run_backprop_cuda(FN f, std::vector<T>& gram, uint64_t out_size, std::vector<double>& deriv, std::vector<double>& k_grid, Args... args) {
     std::vector<double> out(out_size, 0.);
 
-    T* d_gram;
-    double* d_out;
-    double* d_deriv;
-    double* d_k_grid;
-    cudaMalloc(&d_gram, sizeof(T) * gram.size());
-    cudaMalloc(&d_out, sizeof(double) * out_size);
-    cudaMalloc(&d_deriv, sizeof(double) * deriv.size());
-    cudaMalloc(&d_k_grid, sizeof(double) * k_grid.size());
+    T* d_gram = nullptr;
+    double* d_out = nullptr;
+    double* d_deriv = nullptr;
+    double* d_k_grid = nullptr;
+    if (!gram.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_gram, sizeof(T) * gram.size()));
+    if (out_size > 0)
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_out, sizeof(double) * out_size));
+    if (!deriv.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_deriv, sizeof(double) * deriv.size()));
+    if (!k_grid.empty())
+        EXPECT_EQ(cudaSuccess, cudaMalloc(&d_k_grid, sizeof(double) * k_grid.size()));
 
-    cudaMemcpy(d_gram, gram.data(), sizeof(T) * gram.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_deriv, deriv.data(), sizeof(double) * deriv.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_k_grid, k_grid.data(), sizeof(double) * k_grid.size(), cudaMemcpyHostToDevice);
+    if (!gram.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_gram, gram.data(), sizeof(T) * gram.size(), cudaMemcpyHostToDevice));
+    if (!deriv.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_deriv, deriv.data(), sizeof(double) * deriv.size(), cudaMemcpyHostToDevice));
+    if (!k_grid.empty())
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(d_k_grid, k_grid.data(), sizeof(double) * k_grid.size(), cudaMemcpyHostToDevice));
 
-    f(d_gram, d_out, d_deriv, d_k_grid, args...);
+    int err = f(d_gram, d_out, d_deriv, d_k_grid, args...);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out_size, cudaMemcpyDeviceToHost);
+    if (out_size > 0)
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(out.data(), d_out, sizeof(double) * out_size, cudaMemcpyDeviceToHost));
 
-    cudaFree(d_gram);
-    cudaFree(d_out);
-    cudaFree(d_deriv);
-    cudaFree(d_k_grid);
+    if (d_gram) cudaFree(d_gram);
+    if (d_out) cudaFree(d_out);
+    if (d_deriv) cudaFree(d_deriv);
+    if (d_k_grid) cudaFree(d_k_grid);
+
+    EXPECT_EQ(0, err) << "CUDA backprop function returned non-zero error code";
 
     return out;
 }

@@ -12,15 +12,26 @@
 # The probe rejects jaxlib < 0.9.1 because older versions expose XLA_FFI_API_MINOR
 # less than 3, which is incompatible with the handlers compiled from this tree.
 
-if(NOT Python_EXECUTABLE)
-    message(FATAL_ERROR "FindJaxlib.cmake requires Python_EXECUTABLE to be set (call find_package(Python COMPONENTS Interpreter) first)")
-endif()
-
 set(JAXLIB_FOUND FALSE)
 set(JAXLIB_INCLUDE_DIR "")
 set(JAXLIB_PROBE_LOG "")
 
-set(_jax_probe_script [=[
+# Explicit override via JAX_INCLUDE_DIR short-circuits the Python probe.
+if(DEFINED JAX_INCLUDE_DIR AND NOT "${JAX_INCLUDE_DIR}" STREQUAL "")
+    if(EXISTS "${JAX_INCLUDE_DIR}/xla/ffi/api/ffi.h" AND
+       EXISTS "${JAX_INCLUDE_DIR}/xla/ffi/api/c_api.h")
+        set(JAXLIB_INCLUDE_DIR "${JAX_INCLUDE_DIR}")
+        set(JAXLIB_FOUND TRUE)
+        set(JAXLIB_PROBE_LOG "  Using explicit JAX_INCLUDE_DIR: ${JAX_INCLUDE_DIR}")
+    else()
+        set(JAXLIB_PROBE_LOG "  Explicit JAX_INCLUDE_DIR missing XLA FFI headers (xla/ffi/api/ffi.h and c_api.h): ${JAX_INCLUDE_DIR}")
+    endif()
+else()
+    if(NOT Python_EXECUTABLE)
+        message(FATAL_ERROR "FindJaxlib.cmake requires Python_EXECUTABLE to be set (call find_package(Python COMPONENTS Interpreter) first)")
+    endif()
+
+    set(_jax_probe_script [=[
 import importlib.util
 import importlib.metadata
 import pathlib
@@ -29,6 +40,26 @@ import sys
 
 log = []
 MIN_JAXLIB = (0, 9, 1)
+
+def _site_packages_dirs():
+    """Return candidate site-packages directories (venv, user, and base Python)."""
+    try:
+        sp = list(site.getsitepackages())
+    except AttributeError:
+        sp = []
+    try:
+        user_sp = site.getusersitepackages()
+        if user_sp and user_sp not in sp:
+            sp.append(user_sp)
+    except AttributeError:
+        pass
+    base = pathlib.Path(sys.base_prefix) / "Lib" / "site-packages"
+    if base.is_dir() and str(base) not in sp:
+        sp.append(str(base))
+    base_posix = pathlib.Path(sys.base_prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    if base_posix.is_dir() and str(base_posix) not in sp:
+        sp.append(str(base_posix))
+    return sp
 
 # Check jaxlib version first - older versions have incompatible XLA FFI headers
 def get_jaxlib_version():
@@ -48,22 +79,7 @@ def get_jaxlib_version():
 
 def _version_from_site_packages():
     """Try to read jaxlib version from dist-info in site-packages."""
-    try:
-        sp = site.getsitepackages()
-    except AttributeError:
-        sp = []
-    try:
-        sp.append(site.getusersitepackages())
-    except AttributeError:
-        pass
-    # Also check base Python's site-packages
-    base = pathlib.Path(sys.base_prefix) / "Lib" / "site-packages"
-    if base.is_dir() and str(base) not in sp:
-        sp.append(str(base))
-    base_posix = pathlib.Path(sys.base_prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    if base_posix.is_dir() and str(base_posix) not in sp:
-        sp.append(str(base_posix))
-    for d in sp:
+    for d in _site_packages_dirs():
         for dist in pathlib.Path(d).glob("jaxlib-*.dist-info"):
             ver = dist.name.split("-")[1]
             return ver
@@ -93,21 +109,7 @@ def search_roots():
             log.append(f"  importlib: {mod} not found")
 
     # 2. System/user site-packages (finds jaxlib in host env during isolated builds)
-    try:
-        sp = site.getsitepackages()
-    except AttributeError:
-        sp = []
-    try:
-        sp.append(site.getusersitepackages())
-    except AttributeError:
-        pass
-    # Also check the base Python's site-packages (outside the venv)
-    base = pathlib.Path(sys.base_prefix) / "Lib" / "site-packages"
-    if base.is_dir() and str(base) not in sp:
-        sp.append(str(base))
-    base_posix = pathlib.Path(sys.base_prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    if base_posix.is_dir() and str(base_posix) not in sp:
-        sp.append(str(base_posix))
+    sp = _site_packages_dirs()
     log.append(f"  site-packages dirs: {sp}")
     for d in sp:
         for mod in ("jaxlib", "jax"):
@@ -134,26 +136,19 @@ sys.stderr.write("\n".join(log))
 raise SystemExit(1)
 ]=])
 
-execute_process(
-    COMMAND "${Python_EXECUTABLE}" -c "${_jax_probe_script}"
-    RESULT_VARIABLE _jax_probe_result
-    OUTPUT_VARIABLE _jax_probe_stdout
-    ERROR_VARIABLE _jax_probe_stderr
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_STRIP_TRAILING_WHITESPACE
-)
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -c "${_jax_probe_script}"
+        RESULT_VARIABLE _jax_probe_result
+        OUTPUT_VARIABLE _jax_probe_stdout
+        ERROR_VARIABLE _jax_probe_stderr
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_STRIP_TRAILING_WHITESPACE
+    )
 
-set(JAXLIB_PROBE_LOG "${_jax_probe_stderr}")
+    set(JAXLIB_PROBE_LOG "${_jax_probe_stderr}")
 
-if(_jax_probe_result EQUAL 0)
-    set(JAXLIB_FOUND TRUE)
-    set(JAXLIB_INCLUDE_DIR "${_jax_probe_stdout}")
-endif()
-
-# Explicit override via JAX_INCLUDE_DIR
-if(NOT JAXLIB_FOUND AND DEFINED JAX_INCLUDE_DIR)
-    if(EXISTS "${JAX_INCLUDE_DIR}/xla/ffi/api/ffi.h")
-        set(JAXLIB_INCLUDE_DIR "${JAX_INCLUDE_DIR}")
+    if(_jax_probe_result EQUAL 0)
         set(JAXLIB_FOUND TRUE)
+        set(JAXLIB_INCLUDE_DIR "${_jax_probe_stdout}")
     endif()
 endif()

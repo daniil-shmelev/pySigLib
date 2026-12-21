@@ -13,10 +13,11 @@
  * limitations under the License.
  * ========================================================================= */
 
-#include "dll_funcs.h"
+#include "cpsig.h"
+#include "cusig.h"
 #include "tests.h"
 #include "utils.h"
-#include "../cusig/cu_runtime_utils.h"
+#include "cu_runtime_utils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -262,11 +263,13 @@ void example_batch_sig_kernel_backprop(
 ) {
     print_header("Batch Sig Kernel Backprop");
 
+    uint64_t dyadic_length_1 = ((length1 - 1) << dyadic_order_1) + 1;
+    uint64_t dyadic_length_2 = ((length2 - 1) << dyadic_order_2) + 1;
     uint64_t gram_size = (length1 - 1) * (length2 - 1) * batch_size;
     std::vector<double> gram = test_data<double>(gram_size);
     std::vector<double> deriv = test_data<double>(batch_size);
-    std::vector<double> out(batch_size * (length1 - 1) * (length2 - 1));
-    std::vector<double> k_grid = test_data<double>(batch_size * length1 * length2);
+    std::vector<double> out(gram_size);
+    std::vector<double> k_grid = test_data<double>(batch_size * dyadic_length_1 * dyadic_length_2);
 
     time_function(num_runs, sig_kernel_backprop_d, gram.data(), out.data(), deriv.data(), k_grid.data(), batch_size, dimension, length1, length2, dyadic_order_1, dyadic_order_2, false, n_jobs);
 
@@ -290,14 +293,14 @@ void example_batch_sig_kernel_backprop_cuda(
     uint64_t gram_size = (length1 - 1) * (length2 - 1) * batch_size;
     std::vector<double> gram = test_data<double>(gram_size);
     std::vector<double> deriv = test_data<double>(batch_size);
-    std::vector<double> k_grid = test_data<double>(batch_size * length1 * length2);
+    std::vector<double> k_grid = test_data<double>(batch_size * grid_size);
 
     double* d_gram;
     double* d_out;
     double* d_deriv;
     double* d_k_grid;
-    cudaMalloc(&d_gram, sizeof(double) * batch_size * gram_size);
-    cudaMalloc(&d_out, sizeof(double) * batch_size * gram_size);
+    cudaMalloc(&d_gram, sizeof(double) * gram_size);
+    cudaMalloc(&d_out, sizeof(double) * gram_size);
     cudaMalloc(&d_deriv, sizeof(double) * batch_size);
     cudaMalloc(&d_k_grid, sizeof(double) * batch_size * grid_size);
 
@@ -355,7 +358,7 @@ void example_batch_sig_to_log_sig_d(
     std::vector<double> out(batch_size * out_len, 0.);
 
     prepare_log_sig(dimension, degree, method, true);
-    time_function(num_runs, sig_to_log_sig_d, sig.data(), out.data(), batch_size, dimension, degree, time_aug, lead_lag, method, n_jobs);
+    time_function(num_runs, sig_to_log_sig_d, sig.data(), out.data(), batch_size, dimension, degree, time_aug, lead_lag, method, true, n_jobs);
 
     std::cout << "done\n";
 }
@@ -382,7 +385,7 @@ void example_batch_sig_to_log_sig_cuda_d(
     cudaMemcpy(d_sig, sig.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
 
     prepare_log_sig_cuda(dimension, degree, method, false);
-    time_function(num_runs, sig_to_log_sig_cuda_d, d_sig, d_out, batch_size, dimension, degree, method);
+    time_function(num_runs, sig_to_log_sig_cuda_d, d_sig, d_out, batch_size, dimension, degree, method, true);
 
     cudaFree(d_sig);
     cudaFree(d_out);
@@ -411,7 +414,7 @@ void example_batch_sig_to_log_sig_backprop_d(
     std::vector<double> out(batch_size * slen, 0.);
 
     prepare_log_sig(dimension, degree, method, true);
-    time_function(num_runs, sig_to_log_sig_backprop_d, sig.data(), out.data(), derivs.data(), batch_size, dimension, degree, time_aug, lead_lag, method, n_jobs);
+    time_function(num_runs, sig_to_log_sig_backprop_d, sig.data(), out.data(), derivs.data(), batch_size, dimension, degree, time_aug, lead_lag, method, true, n_jobs);
 
     std::cout << "done\n";
 }
@@ -441,7 +444,7 @@ void example_batch_sig_to_log_sig_backprop_cuda_d(
     cudaMemcpy(d_derivs, derivs.data(), sizeof(double) * batch_size * derivs_len, cudaMemcpyHostToDevice);
 
     prepare_log_sig_cuda(dimension, degree, method, false);
-    time_function(num_runs, sig_to_log_sig_backprop_cuda_d, d_sig, d_out, d_derivs, batch_size, dimension, degree, method);
+    time_function(num_runs, sig_to_log_sig_backprop_cuda_d, d_sig, d_out, d_derivs, batch_size, dimension, degree, method, true);
 
     cudaFree(d_sig);
     cudaFree(d_out);
@@ -473,7 +476,7 @@ void example_batch_sig_combine_cuda_d(
     cudaMemcpy(d_sig1, sig1.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
     cudaMemcpy(d_sig2, sig2.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
 
-    time_function(num_runs, sig_combine_cuda_d, d_sig1, d_sig2, d_out, batch_size, dimension, degree);
+    time_function(num_runs, sig_combine_cuda_d, d_sig1, d_sig2, d_out, batch_size, dimension, degree, true);
 
     cudaFree(d_sig1);
     cudaFree(d_sig2);
@@ -499,7 +502,7 @@ void example_batch_sig_combine_backprop_d(
     std::vector<double> sig1_deriv(total);
     std::vector<double> sig2_deriv(total);
 
-    time_function(num_runs, sig_combine_backprop_d, sig_combined_deriv.data(), sig1_deriv.data(), sig2_deriv.data(), sig1.data(), sig2.data(), batch_size, dimension, degree, n_jobs);
+    time_function(num_runs, sig_combine_backprop_d, sig_combined_deriv.data(), sig1_deriv.data(), sig2_deriv.data(), sig1.data(), sig2.data(), batch_size, dimension, degree, true, n_jobs);
 
     std::cout << "done\n";
 }
@@ -533,7 +536,7 @@ void example_batch_sig_combine_backprop_cuda_d(
     cudaMemcpy(d_sig2, sig2.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
     cudaMemcpy(d_sig_combined_deriv, sig_combined_deriv.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
 
-    time_function(num_runs, sig_combine_backprop_cuda_d, d_sig_combined_deriv, d_sig1_deriv, d_sig2_deriv, d_sig1, d_sig2, batch_size, dimension, degree);
+    time_function(num_runs, sig_combine_backprop_cuda_d, d_sig_combined_deriv, d_sig1_deriv, d_sig2_deriv, d_sig1, d_sig2, batch_size, dimension, degree, true);
 
     cudaFree(d_sig1);
     cudaFree(d_sig2);
@@ -1167,6 +1170,7 @@ namespace {
 
 template<typename T>
 void profile_coefficient(const std::string& directory, const std::map<std::string, std::string>& options) {
+    (void)directory;
     auto value = [&](const char* key, const char* fallback) {
         const auto it = options.find(key);
         return it == options.end() ? std::string(fallback) : it->second;
@@ -1180,28 +1184,22 @@ void profile_coefficient(const std::string& directory, const std::map<std::strin
     const uint64_t d = std::stoull(value("dimension", "8")), repeats = std::stoull(value("repeats", "20"));
     const uint64_t warmup = std::stoull(value("warmup", "5"));
     if (!m || !n || !batch || !words || !d || !repeats) throw std::invalid_argument("Profile dimensions must be positive");
-    if (gpu) {
-        load_cusig(directory);
-        get_cusig_fn_ptrs();
-    } else {
-        load_cpsig(directory);
-        get_cpsig_fn_ptrs();
-    }
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_f_fn, sig_coef_d_fn> cpu_forward;
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_backprop_f_fn, sig_coef_backprop_d_fn> cpu_backward;
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_cuda_f_fn, sig_coef_cuda_d_fn> cuda_forward;
-    std::conditional_t<std::is_same_v<T, float>, sig_coef_backprop_cuda_f_fn, sig_coef_backprop_cuda_d_fn> cuda_backward;
-    if constexpr (std::is_same_v<T, float>) {
-        cpu_forward = sig_coef_f;
-        cpu_backward = sig_coef_backprop_f;
-        cuda_forward = sig_coef_cuda_f;
-        cuda_backward = sig_coef_backprop_cuda_f;
-    } else {
-        cpu_forward = sig_coef_d;
-        cpu_backward = sig_coef_backprop_d;
-        cuda_forward = sig_coef_cuda_d;
-        cuda_backward = sig_coef_backprop_cuda_d;
-    }
+    auto cpu_forward = [](auto&&... args) {
+        if constexpr (std::is_same_v<T, float>) return sig_coef_f(args...);
+        else return sig_coef_d(args...);
+    };
+    auto cpu_backward = [](auto&&... args) {
+        if constexpr (std::is_same_v<T, float>) return sig_coef_backprop_f(args...);
+        else return sig_coef_backprop_d(args...);
+    };
+    auto cuda_forward = [](auto&&... args) {
+        if constexpr (std::is_same_v<T, float>) return sig_coef_cuda_f(args...);
+        else return sig_coef_cuda_d(args...);
+    };
+    auto cuda_backward = [](auto&&... args) {
+        if constexpr (std::is_same_v<T, float>) return sig_coef_backprop_cuda_f(args...);
+        else return sig_coef_backprop_cuda_d(args...);
+    };
     const bool save_prefixes = method == 0 && phase != "forward";
     std::vector<T> path(batch * (n + 1) * d), out(batch * words), grad(path.size());
     std::vector<T> saved(save_prefixes ? batch * words * m : 0);
@@ -1261,8 +1259,7 @@ void profile_coefficient(const std::string& directory, const std::map<std::strin
         << ",\"method\":\"" << method_name << "\",\"phase\":\"" << phase << "\"}" << std::endl;
     if (gpu) {
         check(cudaEventDestroy(start)); check(cudaEventDestroy(stop));
-        unload_cusig();
-    } else unload_cpsig();
+    }
 }
 
 } // namespace

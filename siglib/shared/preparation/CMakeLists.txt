@@ -1,6 +1,7 @@
 add_library(pysiglib_preparation STATIC
     log_sig/lyndon_words.cpp
     log_sig/log_sig_cache.cpp
+    log_sig/bch_data.cpp
     log_sig/bch_cache.cpp
     branched_sig/branched_log_sig_cache.cpp
     branched_sig/branched_sig_cache_io.cpp

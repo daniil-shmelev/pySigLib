@@ -17,10 +17,8 @@
 #include "cpsig.h"
 #include "macros.h"
 #include "cp_dispatch.h"
-#include "cache_lifecycle/cp_poly_cache.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "cache_lifecycle/cp_branched_log_cache.h"
-#include "cache_lifecycle/cp_branched_sig_coef_cache.h"
 
 static void prepare_branched_log_sig_(
 	uint64_t dimension,
