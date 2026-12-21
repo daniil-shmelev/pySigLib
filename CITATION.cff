@@ -1,5 +1,14 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
+title: "pySigLib: Fast Signature-Based Computations on CPU and GPU"
+authors:
+  - family-names: Shmelev
+    given-names: Daniil
+  - family-names: Salvi
+    given-names: Cristopher
+license: Apache-2.0
+repository-code: "https://github.com/daniil-shmelev/pySigLib"
+url: "https://pysiglib.readthedocs.io"
 preferred-citation:
   type: article
   title: "pySigLib--Fast Signature-Based Computations on CPU and GPU"

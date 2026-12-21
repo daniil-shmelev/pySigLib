@@ -13,7 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
-from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX
+from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX, BUILT_WITH_JAX_FFI
 from .torch_api import (linear_log_sig, linear_branched_sig, linear_branched_log_sig,
                         branched_sig_join, branched_log_sig_join)
 from ..words import (
@@ -25,7 +25,6 @@ from ..trees import (
     forests, forest_to_idx, idx_to_forest,
     lyndon_forests, lyndon_forest_to_idx, idx_to_lyndon_forest,
 )
-from ..transform_path import transform_path
 from ..sig_length import sig_length, log_sig_length
 from ..sig_coef import extract_sig_coef
 from ..branched_sig_coef import extract_branched_sig_coef

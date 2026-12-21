@@ -22,30 +22,20 @@ charset-normalizer==3.5.2
     # via requests
 docutils==0.21.2
     # via
-    #   pybtex-docutils
     #   pydata-sphinx-theme
     #   sphinx
-    #   sphinxcontrib-bibtex
 idna==3.20
     # via requests
 imagesize==2.0.1
     # via sphinx
 jinja2==3.1.6
     # via sphinx
-latexcodec==3.0.1
-    # via pybtex
 markupsafe==3.0.4
     # via jinja2
 packaging==26.3
     # via
     #   pydata-sphinx-theme
     #   sphinx
-pybtex==0.26.1
-    # via
-    #   pybtex-docutils
-    #   sphinxcontrib-bibtex
-pybtex-docutils==1.0.3
-    # via sphinxcontrib-bibtex
 pydata-sphinx-theme==0.15.4
     # via sphinx-book-theme
 pygments==2.21.0
@@ -53,8 +43,6 @@ pygments==2.21.0
     #   accessible-pygments
     #   pydata-sphinx-theme
     #   sphinx
-pyyaml==6.0.3
-    # via pybtex
 requests==2.34.2
     # via sphinx
 roman-numerals==4.1.0
@@ -73,7 +61,6 @@ sphinx==8.2.3
     #   sphinx-book-theme
     #   sphinx-copybutton
     #   sphinx-design
-    #   sphinxcontrib-bibtex
 sphinx-book-theme==1.1.4
     # via -r requirements.in
 sphinx-copybutton==0.5.2
@@ -82,8 +69,6 @@ sphinx-design==0.8.0
     # via -r requirements.in
 sphinxcontrib-applehelp==2.0.0
     # via sphinx
-sphinxcontrib-bibtex==2.6.3
-    # via -r requirements.in
 sphinxcontrib-devhelp==2.0.0
     # via sphinx
 sphinxcontrib-htmlhelp==2.1.0
@@ -100,7 +85,3 @@ typing-extensions==4.16.0
     #   pydata-sphinx-theme
 urllib3==2.8.0
     # via requests
-
-# The following packages are considered to be unsafe in a requirements file:
-setuptools==84.2.1
-    # via sphinxcontrib-bibtex

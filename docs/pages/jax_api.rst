@@ -19,5 +19,6 @@ and ``jax.grad`` differentiation.
 
 .. note::
 
-    pySigLib must be built with JAX FFI support enabled (requires jaxlib >= 0.5.0, Python 3.10+).
-    Check ``pysiglib.BUILT_WITH_JAX_FFI`` to verify.
+    pySigLib must be built with JAX FFI support enabled (requires ``jax >= 0.9.1`` / ``jaxlib >= 0.9.1``, Python 3.11+).
+    Install with ``pip install "pysiglib[jax]"`` (or ``pip install "jax>=0.9.1"``) and check
+    ``pysiglib.BUILT_WITH_JAX_FFI`` to verify.

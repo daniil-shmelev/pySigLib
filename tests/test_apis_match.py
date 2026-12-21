@@ -14,6 +14,8 @@
 # =========================================================================
 
 import inspect
+import subprocess
+import sys
 import pytest
 
 import pysiglib as base_api
@@ -21,6 +23,7 @@ import pysiglib.torch_api as torch_api
 
 # Backprop functions are intentionally not exposed in the derivable APIs.
 EXCLUDED_SUFFIXES = ("_backprop",)
+BUILD_FLAGS = ("SYSTEM", "BUILT_WITH_CUDA", "BUILT_WITH_AVX", "BUILT_WITH_JAX_FFI")
 
 
 def get_public_members(module):
@@ -104,6 +107,46 @@ def test_jax_api_has_no_backprop_functions():
         if name.endswith("_backprop")
     ]
     assert not bad, f"jax_api should not expose backprop functions: {bad}"
+
+
+def test_build_flags_exposed_in_all_apis():
+    """Runtime build flags must be exposed consistently across APIs."""
+    for flag in BUILD_FLAGS:
+        assert hasattr(base_api, flag), f"{flag} missing from pysiglib"
+        assert hasattr(torch_api, flag), f"{flag} missing from pysiglib.torch_api"
+        if JAX_AVAILABLE:
+            assert hasattr(jax_api, flag), f"{flag} missing from pysiglib.jax_api"
+
+
+@pytest.mark.skipif(not JAX_AVAILABLE, reason="JAX is not installed")
+def test_jax_api_all_matches_public_members():
+    """jax_api.__all__ must stay in sync with all public functions, classes, and build flags."""
+    exported = jax_api.__all__
+    assert len(exported) == len(set(exported)), "Duplicate entries in jax_api.__all__"
+
+    missing_attrs = [name for name in exported if not hasattr(jax_api, name)]
+    assert not missing_attrs, f"jax_api.__all__ contains undefined names: {missing_attrs}"
+
+    expected = set(BASE_API_MEMBERS.keys()) | set(BUILD_FLAGS)
+    actual = set(exported)
+    assert actual == expected, (
+        f"jax_api.__all__ mismatch:\n"
+        f"Missing from __all__: {sorted(expected - actual)}\n"
+        f"Unexpected in __all__: {sorted(actual - expected)}"
+    )
+
+
+def test_import_pysiglib_does_not_import_jax():
+    """Importing base pysiglib must not eagerly import jax."""
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys, pysiglib; assert 'jax' not in sys.modules"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"Importing pysiglib eagerly imported jax:\nstdout: {result.stdout}\nstderr: {result.stderr}"
+    )
 
 
 # ---------------------------------------------------------------------------
