@@ -29,7 +29,7 @@ NVIDIA driver is required to run on the GPU.
 JAX support
 ++++++++++++++++++++++++++++++
 
-Release wheels include XLA FFI bindings for JAX. Install JAX separately in a Python 3.11 or later environment:
+Release wheels include XLA FFI bindings for JAX. Install JAX separately:
 
 .. code-block:: console
 
@@ -148,7 +148,7 @@ to a semicolon-separated list, ``all-major``, or ``all`` before installing:
 JAX support (source builds)
 ++++++++++++++++++++++++++++++
 
-For Python 3.11 and later, both packages declare ``jaxlib >= 0.9.1`` as an isolated build dependency. A standard ``pip install`` therefore provides the FFI headers even if JAX is absent from the active environment. Install JAX in that environment to use the API. Run these commands from the repository root:
+Both packages declare ``jaxlib >= 0.9.1`` as an isolated build dependency. A standard ``pip install`` therefore provides the FFI headers even if JAX is absent from the active environment. Install JAX in that environment to use the API. Run these commands from the repository root:
 
 .. code-block:: console
 
@@ -156,7 +156,7 @@ For Python 3.11 and later, both packages declare ``jaxlib >= 0.9.1`` as an isola
     pip install .
     pip install ./plugins/cuda    # only if you need CUDA
 
-When build isolation is disabled, install ``jaxlib >= 0.9.1`` in the build environment yourself. Builds on Python 3.9 or 3.10 omit the FFI dependency. The CMake build skips FFI if compatible headers are unavailable or ``PYSIGLIB_JAX_FFI=OFF``. To verify the installed base package:
+When build isolation is disabled, install ``jaxlib >= 0.9.1`` in the build environment yourself. The CMake build skips FFI if compatible headers are unavailable or ``PYSIGLIB_JAX_FFI=OFF``. To verify the installed base package:
 
 .. code-block:: python
 

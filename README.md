@@ -19,7 +19,7 @@
 
 [![PyPI - Version](https://img.shields.io/pypi/v/pysiglib)](https://pypi.org/project/pysiglib/)
 [![PyPI - Downloads](https://static.pepy.tech/badge/pysiglib/month)](https://pepy.tech/projects/pysiglib)
-[![Python Versions](https://img.shields.io/badge/python-%3E%3D3.9-blue)](https://pypi.org/project/pysiglib/)
+[![Python Versions](https://img.shields.io/badge/python-%3E%3D3.11-blue)](https://pypi.org/project/pysiglib/)
 [![CI - Test](https://github.com/daniil-shmelev/pySigLib/actions/workflows/unit_tests.yml/badge.svg)](https://github.com/daniil-shmelev/pySigLib/actions/workflows/unit_tests.yml)
 [![Read the Docs](https://img.shields.io/readthedocs/pysiglib)](https://pysiglib.readthedocs.io)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)

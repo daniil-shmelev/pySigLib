@@ -3,10 +3,14 @@ name: Unit Tests
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
     branches:
       - "**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -18,18 +22,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.9", "3.11"]
-        exclude:
-          - os: ubuntu-latest
-            python-version: "3.9"
-          - os: macos-latest
-            python-version: "3.9"
         include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
-          - os: macos-latest
-            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.14"
+          - os: macos-15
+            python-version: "3.14"
 
     steps:
       - name: Checkout code
@@ -40,23 +43,30 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install CPU PyTorch (Linux)
+        if: runner.os == 'Linux'
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
       - name: Install dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
-          python3 -m pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
-          python3 -m pip install kauri
+          python -m pip install -r requirements.txt
+          python -m pip install pytest 'jax>=0.9.1'
+          python -m pip install kauri
+
+      - name: Install package (with C++ unit tests)
+        if: matrix.python-version == '3.14'
+        run: python -m pip install "-Cbuild-dir=build_tests" "-Ccmake.define.PYSIGLIB_TESTS=ON" .
 
       - name: Install package
+        if: matrix.python-version != '3.14'
         run: python -m pip install .
 
       - name: Run Python tests
-        run: pytest
-
-      - name: Build C++ unit tests
-        run: |
-          cmake -B build_tests -DPYSIGLIB_TESTS=ON -DPYSIGLIB_BENCHMARKS=OFF -DPYSIGLIB_JAX_FFI=OFF -DCMAKE_BUILD_TYPE=Release
-          cmake --build build_tests --target cpsig_tests --config Release -j4
+        run: pytest tests
 
       - name: Run C++ unit tests
+        if: matrix.python-version == '3.14'
         run: ctest --test-dir build_tests --output-on-failure -C Release

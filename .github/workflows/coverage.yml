@@ -3,8 +3,11 @@ name: Coverage
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -26,16 +29,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
-          python3 -m pip install numpy==1.26.4
-          python3 -m pip install pytest pytest-cov cython wheel 'jax>=0.9.1'
-          python3 -m pip install kauri
-          python3 -m pip install iisignature --no-build-isolation
-          python3 -m pip install git+https://github.com/crispitagorico/sigkernel.git --no-build-isolation
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pytest-cov 'jax>=0.9.1' kauri
 
       - name: Install package
-        run: CUSIG=0 python -m pip install .
+        run: python -m pip install .
 
       - name: Run tests and collect coverage
         run: pytest --cov=pysiglib --cov-report=xml

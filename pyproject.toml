@@ -1,11 +1,10 @@
 [build-system]
 # jaxlib provides the XLA FFI headers at build time. Pinned to >=0.9.1 so the
-# headers expose XLA_FFI_API_MINOR=3 (needed by our compiled handlers). Skipped
-# on Python <3.11 (jax dropped 3.10 in 0.7.0); CMake then disables JAX FFI.
+# headers expose XLA_FFI_API_MINOR=3 (needed by our compiled handlers).
 requires = [
     "scikit-build-core>=1.0",
     "ninja>=1.11",
-    "jaxlib>=0.9.1; python_version>='3.11'",
+    "jaxlib>=0.9.1",
 ]
 build-backend = "scikit_build_core.build"
 
@@ -30,7 +29,7 @@ keywords = [
     "pytorch",
     "jax",
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 readme = "README.md"
 authors = [

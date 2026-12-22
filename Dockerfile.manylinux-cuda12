@@ -1,6 +1,6 @@
-# Custom manylinux_2_28 image with CUDA 12.4 toolkit for building pysiglib CUDA wheels
+# Custom manylinux_2_28 image with CUDA 12.9 toolkit for building pysiglib CUDA wheels
 # via cibuildwheel. Extends pypa's standard manylinux_2_28_x86_64 image (AlmaLinux 8 +
-# gcc 12) and drops the NVIDIA CUDA 12.4 toolkit on top.
+# gcc 14) and drops the NVIDIA CUDA 12.9 toolkit on top.
 #
 # Build locally:
 #   docker build -t pysiglib-manylinux-cuda12:local -f Dockerfile.manylinux-cuda12 .

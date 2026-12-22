@@ -103,7 +103,7 @@ jobs:
 
       - name: Build and push
         if: ${{ steps.gate.outputs.run == 'true' && matrix.key == 'test' }}
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -116,7 +116,7 @@ jobs:
 
       - name: Build and push
         if: ${{ steps.gate.outputs.run == 'true' && matrix.key == 'manylinux' }}
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}

@@ -1,13 +1,13 @@
 # Pre-built test image for pysiglib CUDA wheels. Based on nvidia/cuda's
 # runtime image (libcudart + driver glue only, no toolkit/nvcc) with Python,
 # pytest, pytest-timeout and torch pre-installed. Each test-linux-cuda run in
-# wheels.yml only has to `pip install <wheel>`, with no apt-get or ~2 GB torch
+# release.yml only has to `pip install <wheel>`, with no apt-get or ~2 GB torch
 # redownload per run.
 #
 # Build locally:
 #   docker build -t pysiglib-test-cuda12:local -f Dockerfile.test-cuda .
 #
-# Push via .github/workflows/build-test-image.yml, which tags the image as
+# Push via .github/workflows/build-cuda-images.yml, which tags the image as
 # ghcr.io/<owner>/pysiglib-test-cuda12:cuda-<version>.
 
 ARG CUDA_VERSION=12.9.1
