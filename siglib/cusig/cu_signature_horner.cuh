@@ -15,9 +15,16 @@
 
 #pragma once
 
+#include "cache_lifecycle/cu_workspace_pool.h"
+
 #include <utility>
 
 namespace cuda_horner {
+
+inline DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>>& signature_horner_workspaces() {
+	static DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>> workspaces;
+	return workspaces;
+}
 
 __host__ __device__ constexpr uint64_t power(int dimension, int level) {
 	uint64_t result = 1;
@@ -421,10 +428,11 @@ void backward_degree_two(
 	const size_t row_elems = checked_cuda_size_mul(static_cast<size_t>(t_length), out_dim, "CUDA degree-two backprop");
 	const size_t row_bytes = checked_cuda_size_mul(row_elems, sizeof(T), "CUDA degree-two backprop");
 	const uint64_t fold_gx = (static_cast<uint64_t>(orig_length) * input.dimension + 255) / 256;
-	std::lock_guard lock(cuda_path_workspaces().mutex);
+	auto& workspaces = signature_horner_workspaces();
+	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	auto& buffer = cuda_path_workspaces().devices[device].signature_backward;
+	auto& buffer = workspaces.devices[device];
 	const uint64_t cap = std::max<uint64_t>(1, std::min<uint64_t>(batch_size, (size_t(64) << 20) / std::max<size_t>(1, row_bytes)));
 	T* scratch = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA degree-two backprop"));
 	for (uint64_t off = 0; off < batch_size;) {
@@ -1561,10 +1569,11 @@ bool launch_tree_fwd_(
 		static_cast<size_t>(C) * sig_stride + (use_smem ? 0 : 2 * n_elems), sizeof(T), "CUDA signature chunked forward");
 	const uint64_t cap = std::max<uint64_t>(1, std::min<uint64_t>(batch_size, (size_t(64) << 20) / std::max<size_t>(1, row_bytes)));
 
-	std::lock_guard lock(cuda_path_workspaces().mutex);
+	auto& workspaces = signature_horner_workspaces();
+	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	auto& buffer = cuda_path_workspaces().devices[device].signature_backward;
+	auto& buffer = workspaces.devices[device];
 	T* ws = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA signature chunked forward"));
 	for (uint64_t off = 0; off < batch_size;) {
 		const uint64_t sz = std::min<uint64_t>(cap, batch_size - off);
@@ -1686,10 +1695,11 @@ bool launch_tree_bwd_(
 	const size_t row_bytes = checked_cuda_size_mul(row_elems, sizeof(T), "CUDA signature backprop");
 	const uint64_t cap = std::max<uint64_t>(1, std::min<uint64_t>(batch_size, (size_t(128) << 20) / std::max<size_t>(1, row_bytes)));
 
-	std::lock_guard lock(cuda_path_workspaces().mutex);
+	auto& workspaces = signature_horner_workspaces();
+	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	auto& buffer = cuda_path_workspaces().devices[device].signature_backward;
+	auto& buffer = workspaces.devices[device];
 	T* ws = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA signature backprop"));
 
 	const uint64_t conv_gx = (static_cast<uint64_t>(orig_length) * data_dim + 255) / 256;

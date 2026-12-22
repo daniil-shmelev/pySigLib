@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #include "cusig.h"
-#include "cu_path_reduction.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 #include "cu_runtime_utils.h"
 #include "cu_atomic.h"
 #include "cu_macros.h"
@@ -96,6 +96,11 @@ inline uint64_t choose_ws_cap_hint_(uint64_t total_tasks, size_t row_bytes) {
 	return std::min<uint64_t>(total_tasks, std::max<uint64_t>(1, k_ws_cap_bytes / row_bytes));
 }
 
+DeviceWorkspacePool<CudaBatchWorkspaceSlot>& sig_kernel_workspaces_() {
+	static DeviceWorkspacePool<CudaBatchWorkspaceSlot> workspaces;
+	return workspaces;
+}
+
 template<typename T, typename Fn>
 void with_sk_workspace_(
 	uint64_t total_tasks, size_t row_elems, uint64_t max_cap_hint, const char* op_name, Fn&& fn
@@ -105,21 +110,18 @@ void with_sk_workspace_(
 		1, std::min<uint64_t>({ total_tasks, max_cap_hint, CUDA_BATCH_GRID_CAPACITY }));
 	const size_t requested_bytes = checked_cuda_size_mul(static_cast<size_t>(want_cap), row_bytes, op_name);
 
-	auto& workspaces = cuda_path_workspaces();
+	auto& workspaces = sig_kernel_workspaces_();
 	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
 	auto& entry = workspaces.devices[device];
-	const auto allocated_bytes = [&] {
-		return entry.sig_kernel ? entry.sig_kernel->capacity() * entry.sig_kernel->row_elements() : 0;
-	};
-	if (!entry.sig_kernel || requested_bytes > entry.sig_kernel_requested_bytes || row_bytes > allocated_bytes()) {
-		entry.sig_kernel.reset();
-		entry.sig_kernel = std::make_unique<CudaBatchWorkspace<std::byte>>(want_cap, row_bytes, op_name);
-		entry.sig_kernel_requested_bytes = requested_bytes;
+	if (!entry.buffer || requested_bytes > entry.requested_bytes || row_bytes > entry.allocated_bytes()) {
+		entry.buffer.reset();
+		entry.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(want_cap, row_bytes, op_name);
+		entry.requested_bytes = requested_bytes;
 	}
-	const uint64_t cap = std::min<uint64_t>(want_cap, std::max<uint64_t>(1, allocated_bytes() / row_bytes));
-	fn(reinterpret_cast<T*>(entry.sig_kernel->get()), cap);
+	const uint64_t cap = std::min<uint64_t>(want_cap, std::max<uint64_t>(1, entry.allocated_bytes() / row_bytes));
+	fn(reinterpret_cast<T*>(entry.buffer->get()), cap);
 	check_cuda_kernel_launch();
 }
 
@@ -1581,6 +1583,10 @@ void sig_kernel_paths_backprop_cuda_(
 }
 
 }  // namespace
+
+void release_sig_kernel_state() {
+	sig_kernel_workspaces_().release();
+}
 
 extern "C" {
 

@@ -14,22 +14,31 @@
  * ========================================================================= */
 
 #pragma once
-#include <cstdint>
-#include "log_sig_method.h"
 
-// Host-side functions for logsig_to_sig methods 1/2.
-// Compiled by MSVC C++20, callable from CUDA host code.
+#include "../cu_runtime_utils.h"
 
-void build_expansion_matrix_f(
-	float* h_expand,
-	uint64_t sig_len, uint64_t m,
-	uint64_t dimension, uint64_t degree, LogSigMethod method
-);
+#include <cstddef>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
-void build_expansion_matrix_d(
-	double* h_expand,
-	uint64_t sig_len, uint64_t m,
-	uint64_t dimension, uint64_t degree, LogSigMethod method
-);
+template<typename Entry>
+struct DeviceWorkspacePool {
+	std::mutex mutex;
+	std::unordered_map<int, Entry> devices;
 
-uint64_t get_lyndon_count(uint64_t dimension, uint64_t degree);
+	void release() {
+		std::lock_guard<std::mutex> lock(mutex);
+		cuda_sync_and_clear_device_map(
+			devices, [](int device) { return device; });
+	}
+};
+
+struct CudaBatchWorkspaceSlot {
+	std::unique_ptr<CudaBatchWorkspace<std::byte>> buffer;
+	size_t requested_bytes = 0;
+
+	size_t allocated_bytes() const noexcept {
+		return buffer ? buffer->capacity() * buffer->row_elements() : 0;
+	}
+};

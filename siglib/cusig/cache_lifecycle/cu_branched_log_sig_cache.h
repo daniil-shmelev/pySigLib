@@ -27,11 +27,11 @@
 #include <vector>
 
 struct BranchedLogHornerPlanGPU {
-	uint32_t* d_product_offsets = nullptr;
-	uint32_t* d_product_factors = nullptr;
-	uint32_t* d_coproduct_offsets = nullptr;
-	uint32_t* d_coproduct_pairs = nullptr;
-	uint32_t* d_flat_to_product = nullptr;
+	CudaBuf<uint32_t> d_product_offsets;
+	CudaBuf<uint32_t> d_product_factors;
+	CudaBuf<uint32_t> d_coproduct_offsets;
+	CudaBuf<uint32_t> d_coproduct_pairs;
+	CudaBuf<uint32_t> d_flat_to_product;
 
 	uint32_t total_length = 0;
 	uint32_t num_trees = 0;
@@ -41,33 +41,24 @@ struct BranchedLogHornerPlanGPU {
 	BranchedLogHornerPlanGPU() = default;
 	BranchedLogHornerPlanGPU(const BranchedLogHornerPlanGPU&) = delete;
 	BranchedLogHornerPlanGPU& operator=(const BranchedLogHornerPlanGPU&) = delete;
-
-	~BranchedLogHornerPlanGPU() {
-		if (d_product_offsets) cudaFree(d_product_offsets);
-		if (d_product_factors) cudaFree(d_product_factors);
-		if (d_coproduct_offsets) cudaFree(d_coproduct_offsets);
-		if (d_coproduct_pairs) cudaFree(d_coproduct_pairs);
-		if (d_flat_to_product) cudaFree(d_flat_to_product);
-	}
 };
 
 struct CuMkwBasisGpuCache {
 	// Method 1 uses indices. Method 2 additionally uses these CSR matrices.
 	// Both matrix orientations are needed because the backward pass is adjoint.
-	uint32_t* d_lyndon_idx = nullptr;
-	int* d_sparse_vals = nullptr;
-	uint32_t* d_sparse_cols = nullptr;
-	uint32_t* d_sparse_row_ptr = nullptr;
-	int* d_sparse_vals_t = nullptr;
-	uint32_t* d_sparse_cols_t = nullptr;
-	uint32_t* d_sparse_row_ptr_t = nullptr;
+	CudaBuf<uint32_t> d_lyndon_idx;
+	CudaBuf<int> d_sparse_vals;
+	CudaBuf<uint32_t> d_sparse_cols;
+	CudaBuf<uint32_t> d_sparse_row_ptr;
+	CudaBuf<int> d_sparse_vals_t;
+	CudaBuf<uint32_t> d_sparse_cols_t;
+	CudaBuf<uint32_t> d_sparse_row_ptr_t;
 	uint32_t compact_length = 0;
 	BranchedLogSigMethod method = BranchedLogSigMethod::Expanded;
 
 	CuMkwBasisGpuCache() = default;
 	CuMkwBasisGpuCache(const CuMkwBasisGpuCache&) = delete;
 	CuMkwBasisGpuCache& operator=(const CuMkwBasisGpuCache&) = delete;
-	~CuMkwBasisGpuCache();
 };
 
 struct CuBranchedLogCacheKey {
@@ -134,6 +125,11 @@ bool is_cuda_branched_log_horner_plan_prepared_(
 	uint64_t max_nodes,
 	bool planar);
 
+const BranchedLogHornerPlanGPU& get_branched_log_horner_plan_gpu_(
+	uint64_t dimension,
+	uint64_t max_nodes,
+	bool planar);
+
 void prepare_cuda_mkw_basis_cache_(
 	const BranchedSigCache& cache,
 	const BasisCache& basis);
@@ -146,3 +142,6 @@ const CuMkwBasisGpuCache& get_cuda_mkw_basis_gpu_cache_(
 void prepare_cuda_branched_bch_cache_(
 	const BranchedSigCache& cache,
 	const BranchedBchCache& host_cache);
+
+void release_branched_log_sig_gpu_state();
+void clear_cuda_branched_log_sig_gpu_cache_();

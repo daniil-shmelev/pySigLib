@@ -18,13 +18,13 @@
 #include "cu_log_signature.h"
 #include "cu_log_sig_backprop.h"
 #include "cache_lifecycle/cu_log_sig_cache.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
 
 // =========================================================================
 // Scratch buffer workspace - cached across calls to avoid per-call
@@ -32,52 +32,21 @@
 // =========================================================================
 
 struct CUDALogSigWorkspace {
-	void* d_temp = nullptr;
-	void* d_buff1 = nullptr;
-	void* d_buff2 = nullptr;
-	size_t temp_bytes = 0;
-	size_t buff1_bytes = 0;
-	size_t buff2_bytes = 0;
+	GrowableCudaBuf temp;
+	GrowableCudaBuf buff1;
+	GrowableCudaBuf buff2;
 
 	void ensure(size_t need_temp, size_t need_buff1, size_t need_buff2) {
-		if (need_temp > temp_bytes) {
-			if (d_temp) { cudaFree(d_temp); d_temp = nullptr; temp_bytes = 0; }
-			CUDA_CHECK(cudaMalloc(&d_temp, need_temp));
-			temp_bytes = need_temp;
-		}
-		if (need_buff1 > buff1_bytes) {
-			if (d_buff1) { cudaFree(d_buff1); d_buff1 = nullptr; buff1_bytes = 0; }
-			CUDA_CHECK(cudaMalloc(&d_buff1, need_buff1));
-			buff1_bytes = need_buff1;
-		}
-		if (need_buff2 > buff2_bytes) {
-			if (d_buff2) { cudaFree(d_buff2); d_buff2 = nullptr; buff2_bytes = 0; }
-			CUDA_CHECK(cudaMalloc(&d_buff2, need_buff2));
-			buff2_bytes = need_buff2;
-		}
+		temp.ensure(need_temp);
+		buff1.ensure(need_buff1);
+		buff2.ensure(need_buff2);
 	}
-
-	void free() {
-		if (d_temp) { cudaFree(d_temp); d_temp = nullptr; temp_bytes = 0; }
-		if (d_buff1) { cudaFree(d_buff1); d_buff1 = nullptr; buff1_bytes = 0; }
-		if (d_buff2) { cudaFree(d_buff2); d_buff2 = nullptr; buff2_bytes = 0; }
-	}
-
-	CUDALogSigWorkspace() = default;
-	CUDALogSigWorkspace(const CUDALogSigWorkspace&) = delete;
-	CUDALogSigWorkspace& operator=(const CUDALogSigWorkspace&) = delete;
-
-	~CUDALogSigWorkspace() { free(); }
 };
 
-static std::unordered_map<int, CUDALogSigWorkspace> g_workspaces;
-static std::mutex g_workspace_mu;
+static DeviceWorkspacePool<CUDALogSigWorkspace> g_workspaces;
 
 void free_cuda_log_sig_workspace_() {
-	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	cuda_sync_and_clear_device_map(
-		g_workspaces,
-		[](int device) { return device; });
+	g_workspaces.release();
 }
 
 // =========================================================================
@@ -216,8 +185,8 @@ void sig_to_log_sig_cuda_core_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	auto& ws = g_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_workspaces.mutex);
+	auto& ws = g_workspaces.devices[device];
 	ws.ensure(0, sizeof(T) * batch_size * buff1_len, sizeof(T) * batch_size * sig_len);
 
 	// Choose threads per block based on largest level size
@@ -234,8 +203,8 @@ void sig_to_log_sig_cuda_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_kernel<T><<<
 			batch_chunk.grid, threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(ws.d_buff1),
-				static_cast<T*>(ws.d_buff2),
+				sig, out, ws.buff1.as<T>(),
+				ws.buff2.as<T>(),
 				d_level_index.get(), degree, sig_len, buff1_len,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -401,8 +370,8 @@ void sig_to_log_sig_cuda_m1_core_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	auto& ws = g_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_workspaces.mutex);
+	auto& ws = g_workspaces.devices[device];
 	ws.ensure(
 		sizeof(T) * batch_size * sig_len,
 		sizeof(T) * batch_size * buff1_len,
@@ -418,9 +387,9 @@ void sig_to_log_sig_cuda_m1_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_m1_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(ws.d_temp),
-				static_cast<T*>(ws.d_buff1),
-				static_cast<T*>(ws.d_buff2),
+				sig, out, ws.temp.as<T>(),
+				ws.buff1.as<T>(),
+				ws.buff2.as<T>(),
 				cache.d_level_index, cache.d_lyndon_idx,
 				degree, sig_len, buff1_len, log_sig_len,
 				batch_chunk.offset, batch_chunk.size
@@ -450,8 +419,8 @@ void sig_to_log_sig_cuda_m2_core_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	auto& ws = g_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_workspaces.mutex);
+	auto& ws = g_workspaces.devices[device];
 	ws.ensure(
 		sizeof(T) * batch_size * sig_len,
 		sizeof(T) * batch_size * buff1_len,
@@ -467,9 +436,9 @@ void sig_to_log_sig_cuda_m2_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_m2_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(ws.d_temp),
-				static_cast<T*>(ws.d_buff1),
-				static_cast<T*>(ws.d_buff2),
+				sig, out, ws.temp.as<T>(),
+				ws.buff1.as<T>(),
+				ws.buff2.as<T>(),
 				cache.d_level_index, cache.d_lyndon_idx,
 				cache.d_sparse_vals, cache.d_sparse_cols, cache.d_sparse_row_ptr,
 				degree, sig_len, buff1_len, log_sig_len,
@@ -486,44 +455,19 @@ void sig_to_log_sig_cuda_m2_core_(
 // =========================================================================
 
 struct CUDALogSigBackpropWorkspace {
-	void* d_buf = nullptr;
-	size_t buf_bytes = 0;
-	void* d_derivs = nullptr;
-	size_t derivs_bytes = 0;
+	GrowableCudaBuf buf;
+	GrowableCudaBuf derivs;
 
 	void ensure(size_t need_buf, size_t need_derivs) {
-		if (need_buf > buf_bytes) {
-			if (d_buf) { cudaFree(d_buf); d_buf = nullptr; buf_bytes = 0; }
-			CUDA_CHECK(cudaMalloc(&d_buf, need_buf));
-			buf_bytes = need_buf;
-		}
-		if (need_derivs > derivs_bytes) {
-			if (d_derivs) { cudaFree(d_derivs); d_derivs = nullptr; derivs_bytes = 0; }
-			CUDA_CHECK(cudaMalloc(&d_derivs, need_derivs));
-			derivs_bytes = need_derivs;
-		}
+		buf.ensure(need_buf);
+		derivs.ensure(need_derivs);
 	}
-
-	void free() {
-		if (d_buf) { cudaFree(d_buf); d_buf = nullptr; buf_bytes = 0; }
-		if (d_derivs) { cudaFree(d_derivs); d_derivs = nullptr; derivs_bytes = 0; }
-	}
-
-	CUDALogSigBackpropWorkspace() = default;
-	CUDALogSigBackpropWorkspace(const CUDALogSigBackpropWorkspace&) = delete;
-	CUDALogSigBackpropWorkspace& operator=(const CUDALogSigBackpropWorkspace&) = delete;
-
-	~CUDALogSigBackpropWorkspace() { free(); }
 };
 
-static std::unordered_map<int, CUDALogSigBackpropWorkspace> g_bp_workspaces;
-static std::mutex g_bp_workspace_mu;
+static DeviceWorkspacePool<CUDALogSigBackpropWorkspace> g_bp_workspaces;
 
 void free_cuda_log_sig_backprop_workspace_() {
-	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	cuda_sync_and_clear_device_map(
-		g_bp_workspaces,
-		[](int device) { return device; });
+	g_bp_workspaces.release();
 }
 
 void release_log_sig_state() {
@@ -632,11 +576,11 @@ void sig_to_log_sig_backprop_cuda_core_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	auto& ws = g_bp_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_bp_workspaces.mutex);
+	auto& ws = g_bp_workspaces.devices[device];
 	ws.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
 
-	CUDA_CHECK(cudaMemcpy(ws.d_derivs, log_sig_derivs, derivs_size, cudaMemcpyDeviceToDevice));
+	CUDA_CHECK(cudaMemcpy(ws.derivs.get(), log_sig_derivs, derivs_size, cudaMemcpyDeviceToDevice));
 
 	uint64_t max_level_size = level_index_host[degree + 1] - level_index_host[degree];
 	unsigned int threads_per_block = host_choose_threads_per_block(max_level_size);
@@ -650,8 +594,8 @@ void sig_to_log_sig_backprop_cuda_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_backprop_kernel<T><<<
 			batch_chunk.grid, threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(ws.d_derivs),
-				static_cast<T*>(ws.d_buf), d_level_index.get(),
+				sig, out, ws.derivs.as<T>(),
+				ws.buf.as<T>(), d_level_index.get(),
 				dimension, degree, sig_len, buff1_len, scratch_per_element,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -755,8 +699,8 @@ void sig_to_log_sig_backprop_cuda_m1_core_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	auto& ws = g_bp_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_bp_workspaces.mutex);
+	auto& ws = g_bp_workspaces.devices[device];
 	ws.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
 
 	size_t smem_size = (degree + 2) * sizeof(uint64_t) + cache.threads_per_block * sizeof(T);
@@ -770,8 +714,8 @@ void sig_to_log_sig_backprop_cuda_m1_core_(
 		sig_to_log_sig_backprop_m1_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
 				sig, out, log_sig_derivs,
-				static_cast<T*>(ws.d_derivs),
-				static_cast<T*>(ws.d_buf),
+				ws.derivs.as<T>(),
+				ws.buf.as<T>(),
 				cache.d_level_index, cache.d_lyndon_idx,
 				dimension, degree, sig_len, buff1_len, log_sig_len,
 				scratch_per_element, batch_chunk.offset, batch_chunk.size
@@ -890,8 +834,8 @@ void sig_to_log_sig_backprop_cuda_m2_core_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	auto& ws = g_bp_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_bp_workspaces.mutex);
+	auto& ws = g_bp_workspaces.devices[device];
 	ws.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
 
 	size_t smem_size = (degree + 2) * sizeof(uint64_t) + cache.threads_per_block * sizeof(T);
@@ -905,8 +849,8 @@ void sig_to_log_sig_backprop_cuda_m2_core_(
 		sig_to_log_sig_backprop_m2_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
 				sig, out, log_sig_derivs,
-				static_cast<T*>(ws.d_derivs),
-				static_cast<T*>(ws.d_buf),
+				ws.derivs.as<T>(),
+				ws.buf.as<T>(),
 				cache.d_level_index, cache.d_lyndon_idx,
 				cache.d_sparse_vals_t, cache.d_sparse_cols_t,
 				cache.d_sparse_row_ptr_t,

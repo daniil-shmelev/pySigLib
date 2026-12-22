@@ -79,12 +79,13 @@ endif()
 
 add_library(cusig SHARED
     cu_branched_polynomial_sig_kernel.cu
-	cu_branched_log_bch.cu
+    cu_branched_log_bch.cu
     cu_branched_log_signature.cu
     cu_branched_signature.cu
     cu_branched_sig_kernel.cu
-    cu_exp_host.cpp
     cu_exp_signature.cu
+    cache_lifecycle/cu_branched_log_sig_cache.cu
+    cache_lifecycle/cu_branched_sig_cache.cu
     cache_lifecycle/cu_log_sig_cache.cu
     cu_log_sig_combine.cu
     cu_log_signature.cu

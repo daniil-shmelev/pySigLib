@@ -17,6 +17,7 @@
 #include "cu_macros.h"
 #include "cu_atomic.h"
 #include "cache_lifecycle/cu_branched_log_sig_cache.h"
+#include "cache_lifecycle/cu_branched_sig_cache.h"
 #include "cache_lifecycle/cu_disk_cache.h"
 #include "cu_path_transforms.h"
 #include "cu_utils.h"
@@ -28,439 +29,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 #include <vector>
-
-// =========================================================================
-// GPU cache: mirrors BranchedSigCache on device memory
-// =========================================================================
-
-struct BranchedSigCacheGPU {
-	// 32-bit GPU copies for fast index arithmetic
-	uint32_t* d_coprod_data32 = nullptr;
-	uint32_t* d_coprod_offsets32 = nullptr;
-	uint32_t* d_labels_offsets32 = nullptr;
-	uint32_t* d_order_index32 = nullptr;
-	uint32_t* d_chain_index_offsets32 = nullptr;
-	uint32_t* d_chain_indices32 = nullptr;
-
-	double* d_inv_factorial_f64 = nullptr;
-	float* d_inv_factorial_f32 = nullptr;
-	uint8_t* d_labels_data = nullptr;
-
-	uint32_t total_length = 0;
-	uint32_t num_trees = 0;
-	uint32_t coprod_data_len = 0;
-	uint32_t deriv_target_count = 0;
-	int max_nodes = 0;
-
-	BranchedSigCacheGPU() = default;
-	BranchedSigCacheGPU(const BranchedSigCacheGPU&) = delete;
-	BranchedSigCacheGPU& operator=(const BranchedSigCacheGPU&) = delete;
-
-	~BranchedSigCacheGPU() {
-		if (d_coprod_data32) cudaFree(d_coprod_data32);
-		if (d_coprod_offsets32) cudaFree(d_coprod_offsets32);
-		if (d_labels_offsets32) cudaFree(d_labels_offsets32);
-		if (d_order_index32) cudaFree(d_order_index32);
-		if (d_chain_index_offsets32) cudaFree(d_chain_index_offsets32);
-		if (d_chain_indices32) cudaFree(d_chain_indices32);
-		if (d_inv_factorial_f64) cudaFree(d_inv_factorial_f64);
-		if (d_inv_factorial_f32) cudaFree(d_inv_factorial_f32);
-		if (d_labels_data) cudaFree(d_labels_data);
-	}
-};
-
-struct BranchedSigCacheKey {
-	int device = 0;
-	uint64_t dimension = 0;
-	uint64_t max_nodes = 0;
-	bool planar = false;
-
-	bool operator==(const BranchedSigCacheKey& other) const noexcept {
-		return device == other.device
-			&& dimension == other.dimension
-			&& max_nodes == other.max_nodes
-			&& planar == other.planar;
-	}
-};
-
-struct BranchedSigCacheKeyHash {
-	size_t operator()(const BranchedSigCacheKey& key) const noexcept {
-		size_t h = std::hash<int>{}(key.device);
-		auto combine = [&h](uint64_t value) {
-			h ^= std::hash<uint64_t>{}(value) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
-		};
-		combine(key.dimension);
-		combine(key.max_nodes);
-		combine(static_cast<uint64_t>(key.planar));
-		return h;
-	}
-};
-
-static std::unordered_map<
-	BranchedSigCacheKey,
-	std::unique_ptr<BranchedSigCacheGPU>,
-	BranchedSigCacheKeyHash
-> s_gpu_cache_map;
-static std::mutex s_gpu_cache_map_mu;
-
-struct BranchedSigCoefCacheGPU {
-	uint32_t* d_target_indices = nullptr;
-	uint32_t* d_coprod_data = nullptr;
-	uint32_t* d_coprod_offsets = nullptr;
-	uint32_t* d_labels_offsets = nullptr;
-	uint32_t* d_order_index = nullptr;
-	uint32_t* d_leaf_indices = nullptr;
-	uint32_t* d_correction_offsets = nullptr;
-	uint32_t* d_correction_locals = nullptr;
-	std::vector<uint32_t> correction_offsets;
-	double* d_inv_factorial_f64 = nullptr;
-	float* d_inv_factorial_f32 = nullptr;
-	uint8_t* d_labels_data = nullptr;
-	uint32_t cache_size = 0;
-	uint32_t num_targets = 0;
-	uint32_t coprod_data_len = 0;
-	uint32_t dimension = 0;
-	uint32_t max_nodes = 0;
-
-	BranchedSigCoefCacheGPU() = default;
-	BranchedSigCoefCacheGPU(const BranchedSigCoefCacheGPU&) = delete;
-	BranchedSigCoefCacheGPU& operator=(const BranchedSigCoefCacheGPU&) = delete;
-
-	~BranchedSigCoefCacheGPU() {
-		if (d_target_indices) cudaFree(d_target_indices);
-		if (d_coprod_data) cudaFree(d_coprod_data);
-		if (d_coprod_offsets) cudaFree(d_coprod_offsets);
-		if (d_labels_offsets) cudaFree(d_labels_offsets);
-		if (d_order_index) cudaFree(d_order_index);
-		if (d_leaf_indices) cudaFree(d_leaf_indices);
-		if (d_correction_offsets) cudaFree(d_correction_offsets);
-		if (d_correction_locals) cudaFree(d_correction_locals);
-		if (d_inv_factorial_f64) cudaFree(d_inv_factorial_f64);
-		if (d_inv_factorial_f32) cudaFree(d_inv_factorial_f32);
-		if (d_labels_data) cudaFree(d_labels_data);
-	}
-};
-
-struct BranchedSigCoefCacheKey {
-	int device = 0;
-	uint64_t data_dimension = 0;
-	uint64_t dimension = 0;
-	uint64_t max_nodes = 0;
-	bool planar = false;
-	std::vector<uint64_t> tree_data;
-
-	bool operator==(const BranchedSigCoefCacheKey& other) const noexcept {
-		return device == other.device
-			&& data_dimension == other.data_dimension
-			&& dimension == other.dimension
-			&& max_nodes == other.max_nodes
-			&& planar == other.planar
-			&& tree_data == other.tree_data;
-	}
-};
-
-struct BranchedSigCoefCacheKeyHash {
-	size_t operator()(const BranchedSigCoefCacheKey& key) const noexcept {
-		size_t h = std::hash<int>{}(key.device);
-		auto combine = [&h](uint64_t value) {
-			h ^= std::hash<uint64_t>{}(value) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
-		};
-		combine(key.data_dimension);
-		combine(key.dimension);
-		combine(key.max_nodes);
-		combine(static_cast<uint64_t>(key.planar));
-		for (uint64_t value : key.tree_data)
-			combine(value);
-		return h;
-	}
-};
-
-static std::unordered_map<
-	BranchedSigCoefCacheKey,
-	std::unique_ptr<BranchedSigCoefCacheGPU>,
-	BranchedSigCoefCacheKeyHash
-> s_gpu_coef_cache_map;
-static std::mutex s_gpu_coef_cache_map_mu;
-
-void release_branched_sig_gpu_state() {
-	{
-		std::lock_guard<std::mutex> lock(s_gpu_cache_map_mu);
-		cuda_sync_and_clear_device_map(
-			s_gpu_cache_map,
-			[](const BranchedSigCacheKey& key) { return key.device; });
-	}
-	{
-		std::lock_guard<std::mutex> lock(s_gpu_coef_cache_map_mu);
-		cuda_sync_and_clear_device_map(
-			s_gpu_coef_cache_map,
-			[](const BranchedSigCoefCacheKey& key) { return key.device; });
-	}
-}
-
-template<typename T>
-static void upload(T*& d_ptr, const T* h_data, size_t count) {
-	if (count == 0) {
-		d_ptr = nullptr;
-		return;
-	}
-	CUDA_CHECK(cudaMalloc(&d_ptr, count * sizeof(T)));
-	CUDA_CHECK(cudaMemcpy(d_ptr, h_data, count * sizeof(T), cudaMemcpyHostToDevice));
-}
-
-static void prepare_branched_sig_gpu_cache_(
-	uint64_t dimension,
-	uint64_t max_nodes,
-	bool planar = false,
-	bool use_disk = false,
-	BranchedSigCache* host_cache = nullptr
-) {
-	BranchedSigCacheKey key;
-	CUDA_CHECK(cudaGetDevice(&key.device));
-	key.dimension = dimension;
-	key.max_nodes = max_nodes;
-	key.planar = planar;
-	if (host_cache == nullptr) {
-		std::lock_guard<std::mutex> lock(s_gpu_cache_map_mu);
-		auto it = s_gpu_cache_map.find(key);
-		if (it != s_gpu_cache_map.end())
-			return;
-	}
-
-	BranchedSigCache c;
-	if (use_disk)
-		ensure_cuda_cache_dir_();
-	if (!use_disk || !read_branched_sig_cache(
-		get_cuda_cache_dir_() / cu_cache_folder_name,
-		dimension, max_nodes, planar, c)) {
-		c = BranchedSigCache(dimension, max_nodes, planar);
-		if (use_disk)
-			write_branched_sig_cache(
-				get_cuda_cache_dir_() / cu_cache_folder_name, c);
-	}
-	{
-		std::lock_guard<std::mutex> lock(s_gpu_cache_map_mu);
-		if (s_gpu_cache_map.find(key) != s_gpu_cache_map.end()) {
-			if (host_cache != nullptr)
-				*host_cache = std::move(c);
-			return;
-		}
-	}
-
-	uint64_t num_trees = c.total_length - 1;
-
-	// Convert to 32-bit for GPU (with overflow check)
-	auto safe_narrow = [](const uint64_t* src, uint32_t* dst, size_t n) {
-		for (size_t i = 0; i < n; ++i) {
-			if (src[i] > UINT32_MAX)
-				throw std::overflow_error("Branched sig cache value exceeds uint32 range");
-			dst[i] = static_cast<uint32_t>(src[i]);
-		}
-	};
-	std::vector<uint32_t> coprod_data32(c.coproduct_data.size());
-	std::vector<uint32_t> coprod_offsets32(c.coproduct_offsets.size());
-	std::vector<uint32_t> labels_offsets32(c.node_labels_offsets.size());
-	std::vector<uint32_t> order_index32(c.order_index.size());
-	std::vector<uint32_t> chain_index_offsets32(c.chain_index_offsets.size());
-	std::vector<uint32_t> chain_indices32(c.chain_indices.size());
-	safe_narrow(c.coproduct_data.data(), coprod_data32.data(), c.coproduct_data.size());
-	safe_narrow(c.coproduct_offsets.data(), coprod_offsets32.data(), c.coproduct_offsets.size());
-	safe_narrow(c.node_labels_offsets.data(), labels_offsets32.data(), c.node_labels_offsets.size());
-	safe_narrow(c.order_index.data(), order_index32.data(), c.order_index.size());
-	safe_narrow(c.chain_index_offsets.data(), chain_index_offsets32.data(), c.chain_index_offsets.size());
-	safe_narrow(c.chain_indices.data(), chain_indices32.data(), c.chain_indices.size());
-
-	std::vector<float> inv_factorial_f32(num_trees);
-	for (size_t i = 0; i < num_trees; ++i) inv_factorial_f32[i] = static_cast<float>(c.inv_tree_factorial[i]);
-
-	// Upload to GPU
-	auto gpu = std::make_unique<BranchedSigCacheGPU>();
-	auto narrow32 = [](uint64_t v) -> uint32_t {
-		if (v > UINT32_MAX) throw std::overflow_error("Branched sig cache value exceeds uint32 range");
-		return static_cast<uint32_t>(v);
-	};
-	gpu->total_length = narrow32(c.total_length);
-	gpu->num_trees = narrow32(num_trees);
-	gpu->coprod_data_len = narrow32(c.coproduct_data.size());
-	gpu->deriv_target_count = order_index32[static_cast<size_t>(max_nodes)] + 1;
-	gpu->max_nodes = static_cast<int>(max_nodes);
-
-	upload(gpu->d_coprod_data32, coprod_data32.data(), coprod_data32.size());
-	upload(gpu->d_coprod_offsets32, coprod_offsets32.data(), coprod_offsets32.size());
-	upload(gpu->d_labels_offsets32, labels_offsets32.data(), labels_offsets32.size());
-	upload(gpu->d_order_index32, order_index32.data(), order_index32.size());
-	upload(gpu->d_chain_index_offsets32, chain_index_offsets32.data(), chain_index_offsets32.size());
-	upload(gpu->d_chain_indices32, chain_indices32.data(), chain_indices32.size());
-	upload(gpu->d_inv_factorial_f64, c.inv_tree_factorial.data(), c.inv_tree_factorial.size());
-	upload(gpu->d_inv_factorial_f32, inv_factorial_f32.data(), inv_factorial_f32.size());
-	upload(gpu->d_labels_data, c.node_labels_data.data(), c.node_labels_data.size());
-
-	std::lock_guard<std::mutex> lock(s_gpu_cache_map_mu);
-	s_gpu_cache_map.try_emplace(key, std::move(gpu));
-	if (host_cache != nullptr)
-		*host_cache = std::move(c);
-}
-
-static const BranchedSigCacheGPU& get_gpu_cache(
-	uint64_t dimension,
-	uint64_t max_nodes,
-	bool planar = false
-) {
-	BranchedSigCacheKey key;
-	CUDA_CHECK(cudaGetDevice(&key.device));
-	key.dimension = dimension;
-	key.max_nodes = max_nodes;
-	key.planar = planar;
-	std::lock_guard<std::mutex> lock(s_gpu_cache_map_mu);
-	auto it = s_gpu_cache_map.find(key);
-	if (it != s_gpu_cache_map.end())
-		return *(it->second);
-	throw cache_not_found_error(
-		"CUDA branched sig cache not found - call prepare_branched_sig with device='cuda' first");
-}
-
-static void prepare_branched_sig_coef_cache_cuda_(
-	const uint64_t* tree_data,
-	uint64_t tree_data_len,
-	uint64_t data_dimension,
-	uint64_t dimension,
-	uint64_t max_nodes,
-	bool planar,
-	bool use_disk
-) {
-	if (data_dimension == 0)
-		throw std::invalid_argument("prepare_branched_sig_coef_cuda received dimension 0");
-	if (tree_data == nullptr && tree_data_len != 0)
-		throw std::invalid_argument("prepare_branched_sig_coef_cuda received null tree_data");
-
-	BranchedSigCoefCacheKey key;
-	CUDA_CHECK(cudaGetDevice(&key.device));
-	key.data_dimension = data_dimension;
-	key.dimension = dimension;
-	key.max_nodes = max_nodes;
-	key.planar = planar;
-	if (tree_data_len != 0)
-		key.tree_data.assign(tree_data, tree_data + tree_data_len);
-
-	{
-		std::lock_guard<std::mutex> lock(s_gpu_coef_cache_map_mu);
-		auto it = s_gpu_coef_cache_map.find(key);
-		if (it != s_gpu_coef_cache_map.end())
-			return;
-	}
-
-	BranchedSigCoefCache cache;
-	if (use_disk)
-		ensure_cuda_cache_dir_();
-	if (!use_disk || !read_branched_sig_coef_cache(
-		get_cuda_cache_dir_() / cu_cache_folder_name, data_dimension, dimension,
-		max_nodes, planar, key.tree_data, cache)) {
-		cache = BranchedSigCoefCache(
-			key.tree_data.data(), key.tree_data.size(), data_dimension, dimension,
-			max_nodes, planar);
-		if (use_disk)
-			write_branched_sig_coef_cache(
-				get_cuda_cache_dir_() / cu_cache_folder_name, data_dimension,
-				dimension, max_nodes, planar, key.tree_data, cache);
-	}
-
-	auto narrow = [](const std::vector<uint64_t>& source) {
-		std::vector<uint32_t> result(source.size());
-		for (size_t i = 0; i < source.size(); ++i) {
-			if (source[i] > UINT32_MAX)
-				throw std::overflow_error("Branched sig coef cache value exceeds uint32 range");
-			result[i] = static_cast<uint32_t>(source[i]);
-		}
-		return result;
-	};
-	auto narrow_value = [](uint64_t value) {
-		if (value > UINT32_MAX)
-			throw std::overflow_error("Branched sig coef cache size exceeds uint32 range");
-		return static_cast<uint32_t>(value);
-	};
-
-	const auto target_indices = narrow(cache.target_indices);
-	const auto coprod_data = narrow(cache.coproduct_data);
-	const auto coprod_offsets = narrow(cache.coproduct_offsets);
-	const auto labels_offsets = narrow(cache.node_labels_offsets);
-	const auto order_index = narrow(cache.order_index);
-	const auto leaf_indices = narrow(cache.leaf_indices);
-	std::vector<uint32_t> correction_offsets(cache.correction_indices.size());
-	std::vector<uint32_t> correction_locals(cache.correction_indices.size());
-	for (size_t i = 0; i < cache.correction_indices.size(); ++i) {
-		correction_offsets[i] = narrow_value(cache.correction_indices[i].first);
-		correction_locals[i] = narrow_value(cache.correction_indices[i].second);
-	}
-	std::vector<float> inv_factorial_f32(cache.inv_tree_factorial.size());
-	for (size_t i = 0; i < cache.inv_tree_factorial.size(); ++i)
-		inv_factorial_f32[i] = static_cast<float>(cache.inv_tree_factorial[i]);
-
-	auto gpu = std::make_unique<BranchedSigCoefCacheGPU>();
-	gpu->cache_size = narrow_value(cache.inv_tree_factorial.size());
-	gpu->num_targets = narrow_value(cache.target_indices.size());
-	gpu->coprod_data_len = narrow_value(cache.coproduct_data.size());
-	gpu->correction_offsets = correction_offsets;
-	gpu->dimension = narrow_value(dimension);
-	gpu->max_nodes = narrow_value(cache.max_nodes);
-	upload(gpu->d_target_indices, target_indices.data(), target_indices.size());
-	upload(gpu->d_coprod_data, coprod_data.data(), coprod_data.size());
-	upload(gpu->d_coprod_offsets, coprod_offsets.data(), coprod_offsets.size());
-	upload(gpu->d_labels_offsets, labels_offsets.data(), labels_offsets.size());
-	upload(gpu->d_order_index, order_index.data(), order_index.size());
-	upload(gpu->d_leaf_indices, leaf_indices.data(), leaf_indices.size());
-	upload(gpu->d_correction_offsets, correction_offsets.data(), correction_offsets.size());
-	upload(gpu->d_correction_locals, correction_locals.data(), correction_locals.size());
-	upload(gpu->d_inv_factorial_f64, cache.inv_tree_factorial.data(), cache.inv_tree_factorial.size());
-	upload(gpu->d_inv_factorial_f32, inv_factorial_f32.data(), inv_factorial_f32.size());
-	upload(gpu->d_labels_data, cache.node_labels_data.data(), cache.node_labels_data.size());
-
-	std::lock_guard<std::mutex> lock(s_gpu_coef_cache_map_mu);
-	s_gpu_coef_cache_map.try_emplace(std::move(key), std::move(gpu));
-}
-
-static const BranchedSigCoefCacheGPU& get_branched_sig_coef_cache_cuda_(
-	const uint64_t* tree_data,
-	uint64_t tree_data_len,
-	uint64_t data_dimension,
-	uint64_t dimension,
-	uint64_t max_nodes,
-	bool planar
-) {
-	if (tree_data == nullptr && tree_data_len != 0)
-		throw std::invalid_argument("branched_sig_coef_cuda received null tree_data");
-	BranchedSigCoefCacheKey key;
-	CUDA_CHECK(cudaGetDevice(&key.device));
-	key.data_dimension = data_dimension;
-	key.dimension = dimension;
-	key.max_nodes = max_nodes;
-	key.planar = planar;
-	if (tree_data_len != 0)
-		key.tree_data.assign(tree_data, tree_data + tree_data_len);
-
-	std::lock_guard<std::mutex> lock(s_gpu_coef_cache_map_mu);
-	const auto it = s_gpu_coef_cache_map.find(key);
-	if (it == s_gpu_coef_cache_map.end())
-		throw cache_not_found_error(
-			"CUDA branched signature coefficient cache not found - call prepare_branched_sig_coef with device='cuda' first");
-	return *(it->second);
-}
-
-static uint32_t branched_sig_coef_num_corrections_(
-	const BranchedSigCoefCacheGPU& cache,
-	uint64_t correction_len
-) {
-	return static_cast<uint32_t>(std::lower_bound(
-		cache.correction_offsets.begin(), cache.correction_offsets.end(), correction_len)
-		- cache.correction_offsets.begin());
-}
-
-void clear_cuda_branched_sig_gpu_cache_() {
-	release_branched_sig_gpu_state();
-}
 
 #include "cu_branched_sig_coef.cuh"
 
@@ -1895,9 +1466,9 @@ void branched_sig_cuda_core_(
 	// Select float or double inv_factorial
 	const T* d_inv_fact;
 	if constexpr (std::is_same_v<T, float>)
-		d_inv_fact = reinterpret_cast<const T*>(gc.d_inv_factorial_f32);
+		d_inv_fact = gc.d_inv_factorial_f32.get();
 	else
-		d_inv_fact = reinterpret_cast<const T*>(gc.d_inv_factorial_f64);
+		d_inv_fact = gc.d_inv_factorial_f64.get();
 
 	const bool use_shared_storage = try_configure_dynamic_smem(
 		branched_sig_ker<T, true>, smem);
@@ -2087,9 +1658,9 @@ void launch_branched_sig_coef_forward_(
 		"CUDA branched sig coef");
 	const T* d_inv_factorial;
 	if constexpr (std::is_same_v<T, float>)
-		d_inv_factorial = reinterpret_cast<const T*>(cache.d_inv_factorial_f32);
+		d_inv_factorial = cache.d_inv_factorial_f32.get();
 	else
-		d_inv_factorial = reinterpret_cast<const T*>(cache.d_inv_factorial_f64);
+		d_inv_factorial = cache.d_inv_factorial_f64.get();
 
 	const bool use_shared_storage = try_configure_dynamic_smem(
 		branched_sig_coef_forward_kernel_<T, true>, smem);
@@ -2356,9 +1927,9 @@ void branched_sig_coef_backprop_cuda_core_(
 		table_bytes, "CUDA branched sig coef backprop");
 	const T* d_inv_factorial;
 	if constexpr (std::is_same_v<T, float>)
-		d_inv_factorial = reinterpret_cast<const T*>(cache.d_inv_factorial_f32);
+		d_inv_factorial = cache.d_inv_factorial_f32.get();
 	else
-		d_inv_factorial = reinterpret_cast<const T*>(cache.d_inv_factorial_f64);
+		d_inv_factorial = cache.d_inv_factorial_f64.get();
 
 	const bool use_shared_forward = try_configure_dynamic_smem(
 		branched_sig_coef_forward_kernel_<T, true>, forward_smem);
@@ -2622,9 +2193,9 @@ void branched_sig_backprop_cuda_core_(
 
 	const T* d_inv_fact;
 	if constexpr (std::is_same_v<T, float>)
-		d_inv_fact = reinterpret_cast<const T*>(gc.d_inv_factorial_f32);
+		d_inv_fact = gc.d_inv_factorial_f32.get();
 	else
-		d_inv_fact = reinterpret_cast<const T*>(gc.d_inv_factorial_f64);
+		d_inv_fact = gc.d_inv_factorial_f64.get();
 
 	const bool use_shared_storage = try_configure_dynamic_smem(
 		branched_sig_backprop_ker<T, true>, smem);

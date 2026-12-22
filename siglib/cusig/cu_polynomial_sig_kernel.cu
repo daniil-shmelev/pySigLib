@@ -15,84 +15,32 @@
 
 #include "cusig.h"
 #include "cu_utils.h"
+#include "cache_lifecycle/cu_poly_table_cache.h"
 #include "../shared/preparation/polynomial_sig_kernel/polynomial_sig_kernel_tables.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <vector>
 
-template<typename T>
-struct SigPolyTableCacheEntry {
-	int device;
-	uint64_t order;
-	T* data;
-};
-
-static std::mutex sig_poly_table_cache_mutex_;
-
-template<typename T>
-static std::vector<SigPolyTableCacheEntry<T>>& sig_poly_table_cache_() {
-	static std::vector<SigPolyTableCacheEntry<T>> cache;
-	return cache;
-}
+struct SigPolyTableTag {};
+static CudaPolyTableCache<SigPolyTableTag> sig_poly_table_cache_;
 
 template<typename T>
 static const T* get_sig_poly_tables_(uint64_t order) {
-	int device = 0;
-	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(sig_poly_table_cache_mutex_);
-	auto& cache = sig_poly_table_cache_<T>();
-	for (const auto& entry : cache) {
-		if (entry.device == device && entry.order == order)
-			return entry.data;
-	}
-
-	const PolynomialSigKernelTables<T> prepared(order);
-	const uint64_t size = prepared.size;
-	const uint64_t matrix_size = size * size;
-	std::vector<T> host_tables(2 * matrix_size);
-	T* const mat1 = host_tables.data();
-	T* const mat2 = mat1 + matrix_size;
-	std::copy(prepared.mat1.begin(), prepared.mat1.end(), mat1);
-	std::copy(prepared.mat2.begin(), prepared.mat2.end(), mat2);
-
-	CudaBuf<T> device_tables(host_tables.size() * sizeof(T));
-	CUDA_CHECK(cudaMemcpy(device_tables.get(), host_tables.data(),
-		host_tables.size() * sizeof(T), cudaMemcpyHostToDevice));
-	T* const result = device_tables.release();
-	cache.push_back({device, order, result});
-	return result;
-}
-
-template<typename T>
-static void release_sig_poly_tables_() {
-	auto& cache = sig_poly_table_cache_<T>();
-	if (cache.empty())
-		return;
-	std::vector<int> devices;
-	devices.reserve(cache.size());
-	for (const auto& entry : cache)
-		devices.push_back(entry.device);
-	std::sort(devices.begin(), devices.end());
-	devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
-	for (int dev : devices) {
-		ScopedCudaDevice guard(dev);
-		if (guard.valid)
-			(void)cudaDeviceSynchronize();
-		for (const auto& entry : cache) {
-			if (entry.device == dev)
-				(void)cudaFree(entry.data);
-		}
-	}
-	cache.clear();
+	return sig_poly_table_cache_.get_or_build<T>(order, [](uint64_t table_order) {
+		const PolynomialSigKernelTables<T> prepared(table_order);
+		const uint64_t size = prepared.size;
+		const uint64_t matrix_size = size * size;
+		std::vector<T> host_tables(2 * matrix_size);
+		std::copy(prepared.mat1.begin(), prepared.mat1.end(), host_tables.data());
+		std::copy(prepared.mat2.begin(), prepared.mat2.end(), host_tables.data() + matrix_size);
+		return host_tables;
+	});
 }
 
 void release_sig_kernel_poly_state() {
-	std::lock_guard<std::mutex> lock(sig_poly_table_cache_mutex_);
-	release_sig_poly_tables_<float>();
-	release_sig_poly_tables_<double>();
+	sig_poly_table_cache_.release();
 }
 
 template<typename T>

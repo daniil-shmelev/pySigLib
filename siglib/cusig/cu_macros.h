@@ -15,7 +15,6 @@
 
 #pragma once
 
-#include <charconv>
 #include <filesystem>
 #include <new>
 #include <stdexcept>
@@ -66,20 +65,7 @@
         return e.code;                                                  \
     }                                                                   \
     catch (const std::runtime_error& e) {                               \
-        std::string msg = e.what();                                     \
-        set_pysiglib_last_error(msg.c_str());                           \
-        auto cuda_pos = msg.find("CUDA Error (");                       \
-        if (cuda_pos != std::string::npos) {                            \
-            const auto num_start = cuda_pos + 12;                       \
-            const auto num_end = msg.find(')', num_start);              \
-            if (num_end != std::string::npos) {                         \
-                int code = 0;                                           \
-                const char* beg = msg.data() + num_start;               \
-                const char* end_ptr = msg.data() + num_end;             \
-                if (std::from_chars(beg, end_ptr, code).ec == std::errc{}) \
-                    return 100000 + code;                               \
-            }                                                           \
-        }                                                               \
+        set_pysiglib_last_error(e.what());                              \
         return 10;                                                      \
     }                                                                   \
     catch (...) {                                                       \

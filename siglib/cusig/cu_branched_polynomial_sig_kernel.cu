@@ -16,75 +16,25 @@
 #include "cusig.h"
 #include "cu_utils.h"
 #include "cu_macros.h"
+#include "cache_lifecycle/cu_poly_table_cache.h"
 #include "../shared/branched_polynomial.h"
 #include "../shared/preparation/polynomial_sig_kernel/branched_polynomial_tables.h"
 #include <algorithm>
-#include <mutex>
 #include <type_traits>
-template<typename T>
-struct BranchedPolyTableCacheEntry {
-	int device;
-	uint64_t order;
-	T* data;
-};
 
-static std::mutex branched_poly_table_cache_mutex_;
-
-template<typename T>
-static std::vector<BranchedPolyTableCacheEntry<T>>& branched_poly_table_cache_() {
-	static std::vector<BranchedPolyTableCacheEntry<T>> cache;
-	return cache;
-}
+struct BranchedPolyTableTag {};
+static CudaPolyTableCache<BranchedPolyTableTag> branched_poly_table_cache_;
 
 template<typename T>
 static const T* get_branched_poly_tables_(uint64_t order) {
-	int device = 0;
-	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(branched_poly_table_cache_mutex_);
-	auto& cache = branched_poly_table_cache_<T>();
-	for (const auto& entry : cache) {
-		if (entry.device == device && entry.order == order)
-			return entry.data;
-	}
-
-    const BranchedPolynomialTables<T> prepared(order);
-    const auto& host_tables = prepared.data;
-
-	CudaBuf<T> device_tables(host_tables.size() * sizeof(T));
-	CUDA_CHECK(cudaMemcpy(device_tables.get(), host_tables.data(),
-		host_tables.size() * sizeof(T), cudaMemcpyHostToDevice));
-	T* const result = device_tables.release();
-	cache.push_back({device, order, result});
-	return result;
-}
-
-template<typename T>
-static void release_branched_poly_tables_() {
-	auto& cache = branched_poly_table_cache_<T>();
-	if (cache.empty())
-		return;
-	std::vector<int> devices;
-	devices.reserve(cache.size());
-	for (const auto& entry : cache)
-		devices.push_back(entry.device);
-	std::sort(devices.begin(), devices.end());
-	devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
-	for (int dev : devices) {
-		ScopedCudaDevice guard(dev);
-		if (guard.valid)
-			(void)cudaDeviceSynchronize();
-		for (const auto& entry : cache) {
-			if (entry.device == dev)
-				(void)cudaFree(entry.data);
-		}
-	}
-	cache.clear();
+	return branched_poly_table_cache_.get_or_build<T>(order, [](uint64_t table_order) {
+		const BranchedPolynomialTables<T> prepared(table_order);
+		return prepared.data;
+	});
 }
 
 void release_branched_sig_kernel_poly_state() {
-	std::lock_guard<std::mutex> lock(branched_poly_table_cache_mutex_);
-	release_branched_poly_tables_<float>();
-	release_branched_poly_tables_<double>();
+	branched_poly_table_cache_.release();
 }
 
 
