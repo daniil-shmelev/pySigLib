@@ -15,6 +15,7 @@
 
 #include "cusig.h"
 #include "cu_utils.h"
+#include "cu_scalar_staging.cuh"
 #include "cu_log_signature.h"
 #include "cu_log_sig_backprop.h"
 #include "cache_lifecycle/cu_log_sig_cache.h"
@@ -99,62 +100,6 @@ __global__ void sig_to_log_sig_kernel(
 // =========================================================================
 // Host-side sig_to_log_sig core launch (method 0)
 // =========================================================================
-
-// Helper kernels: scalar_term=false staging between full and stripped layouts.
-// These run once per call, only on the scalar_term=false branch - zero cost
-// when scalar_term=true.
-template<typename T>
-__global__ void prepend_scalar_one_kernel(
-	const T* __restrict__ in_stripped,   // [batch, full_len-1]
-	T* __restrict__ out_full,            // [batch, full_len]
-	uint64_t full_len,
-	uint64_t total
-) {
-	for (uint64_t flat = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-		flat < total; flat += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-		const uint64_t b = flat / full_len;
-		const uint64_t i = flat - b * full_len;
-		if (i == 0) out_full[flat] = static_cast<T>(1);
-		else out_full[flat] = in_stripped[b * (full_len - 1) + (i - 1)];
-	}
-}
-
-template<typename T>
-__global__ void strip_scalar_kernel(
-	const T* __restrict__ in_full,       // [batch, full_len]
-	T* __restrict__ out_stripped,        // [batch, full_len-1]
-	uint64_t full_len,
-	uint64_t total
-) {
-	const uint64_t stripped_len = full_len - 1;
-	for (uint64_t flat = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-		flat < total; flat += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-		const uint64_t b = flat / stripped_len;
-		const uint64_t i = flat - b * stripped_len;
-		out_stripped[flat] = in_full[b * full_len + i + 1];
-	}
-}
-
-template<typename T>
-static void stage_prepend_(const T* in_stripped, T* out_full, uint64_t batch_size, uint64_t full_len) {
-	const unsigned int block = 256;
-	const uint64_t total = batch_size * full_len;
-	const unsigned int grid = static_cast<unsigned int>(std::min<uint64_t>(
-		(total + block - 1) / block, CUDA_BATCH_GRID_LIMIT));
-	prepend_scalar_one_kernel<T><<<grid, block>>>(in_stripped, out_full, full_len, total);
-	check_cuda_error();
-}
-
-template<typename T>
-static void stage_strip_(const T* in_full, T* out_stripped, uint64_t batch_size, uint64_t full_len) {
-	if (full_len == 1) return;
-	const unsigned int block = 256;
-	const uint64_t total = batch_size * (full_len - 1);
-	const unsigned int grid = static_cast<unsigned int>(std::min<uint64_t>(
-		(total + block - 1) / block, CUDA_BATCH_GRID_LIMIT));
-	strip_scalar_kernel<T><<<grid, block>>>(in_full, out_stripped, full_len, total);
-	check_cuda_error();
-}
 
 template<typename T>
 void sig_to_log_sig_cuda_core_(
@@ -905,7 +850,7 @@ void sig_to_log_sig_backprop_cuda_(
 	const uint64_t full_len = host_sig_length(dimension, degree);
 
 	CudaBuf<T> d_sig_full(batch_size * full_len * sizeof(T));
-	stage_prepend_<T>(sig, d_sig_full.get(), batch_size, full_len);
+	cuda_stage_prepend_scalar<T>(sig, d_sig_full.get(), batch_size, full_len, static_cast<T>(1));
 
 	CudaBuf<T> d_out_full(batch_size * full_len * sizeof(T));
 
@@ -914,7 +859,7 @@ void sig_to_log_sig_backprop_cuda_(
 		CudaBuf<T> d_lsd_full(batch_size * full_len * sizeof(T));
 		// d(log_sig)/d... leading slot is 0 (log_sig[0] is constant).
 		CUDA_CHECK(cudaMemset(d_lsd_full.get(), 0, batch_size * full_len * sizeof(T)));
-		stage_prepend_<T>(log_sig_derivs, d_lsd_full.get(), batch_size, full_len);
+		cuda_stage_prepend_scalar<T>(log_sig_derivs, d_lsd_full.get(), batch_size, full_len, static_cast<T>(1));
 		sig_to_log_sig_backprop_cuda_core_<T>(d_sig_full.get(), d_out_full.get(), d_lsd_full.get(), batch_size, dimension, degree);
 	}
 	else if (method == LogSigMethod::LyndonWords) {
@@ -927,7 +872,7 @@ void sig_to_log_sig_backprop_cuda_(
 		throw std::invalid_argument("sig_to_log_sig_backprop_cuda: method must be 0, 1, or 2");
 	}
 
-	stage_strip_<T>(d_out_full.get(), out, batch_size, full_len);
+	cuda_stage_strip_scalar<T>(d_out_full.get(), out, batch_size, full_len);
 }
 
 // =========================================================================
@@ -971,13 +916,13 @@ void sig_to_log_sig_cuda_(
 	// scalar_term=false: stage input/output through full-sized buffers.
 	const uint64_t full_len = host_sig_length(dimension, degree);
 	CudaBuf<T> d_sig_full(batch_size * full_len * sizeof(T));
-	stage_prepend_<T>(sig, d_sig_full.get(), batch_size, full_len);
+	cuda_stage_prepend_scalar<T>(sig, d_sig_full.get(), batch_size, full_len, static_cast<T>(1));
 
 	if (method == LogSigMethod::Expanded) {
 		// Output is sig-shaped. Stage through a full-sized output buffer.
 		CudaBuf<T> d_out_full(batch_size * full_len * sizeof(T));
 		sig_to_log_sig_cuda_core_<T>(d_sig_full.get(), d_out_full.get(), batch_size, dimension, degree);
-		stage_strip_<T>(d_out_full.get(), out, batch_size, full_len);
+		cuda_stage_strip_scalar<T>(d_out_full.get(), out, batch_size, full_len);
 	}
 	else if (method == LogSigMethod::LyndonWords) {
 		// Output is log-sig-shaped (no scalar concept); write directly.

@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "checked_math.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -52,12 +53,10 @@ inline void check_method(int method) {
 }
 
 inline uint64_t add(uint64_t a, uint64_t b) {
-    if (b > UINT64_MAX - a) throw std::overflow_error("Coefficient size addition overflow");
-    return a + b;
+    return pysiglib_math::checked_add(a, b, "Coefficient size addition overflow");
 }
 inline uint64_t mul(uint64_t a, uint64_t b) {
-    if (a && b > UINT64_MAX / a) throw std::overflow_error("Coefficient size multiplication overflow");
-    return a * b;
+    return pysiglib_math::checked_mul(a, b, "Coefficient size multiplication overflow");
 }
 inline uint64_t environment_option(const char* name, uint64_t fallback) {
 #ifdef _WIN32

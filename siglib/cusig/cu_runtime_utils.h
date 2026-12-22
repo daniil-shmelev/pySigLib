@@ -16,6 +16,7 @@
 #pragma once
 
 #include "cuda_runtime.h"
+#include "../shared/checked_math.h"
 #include "../shared/errors.h"
 
 #include <algorithm>
@@ -40,17 +41,13 @@ struct cuda_runtime_error : coded_runtime_error {
 inline size_t checked_cuda_size_add(
 	size_t left, size_t right, const char* op_name
 ) {
-	if (right > std::numeric_limits<size_t>::max() - left)
-		throw std::overflow_error(std::string(op_name) + ": size addition overflow");
-	return left + right;
+	return pysiglib_math::checked_size_add(left, right, op_name);
 }
 
 inline size_t checked_cuda_size_mul(
 	size_t left, size_t right, const char* op_name
 ) {
-	if (left != 0 && right > std::numeric_limits<size_t>::max() / left)
-		throw std::overflow_error(std::string(op_name) + ": size multiplication overflow");
-	return left * right;
+	return pysiglib_math::checked_size_mul(left, right, op_name);
 }
 
 inline void check_cuda_error() {

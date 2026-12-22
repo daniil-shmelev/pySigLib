@@ -15,6 +15,7 @@
 
 #include "cusig.h"
 #include "cu_utils.h"
+#include "cu_scalar_staging.cuh"
 #include "cu_atomic.h"
 #include "cache_lifecycle/cu_log_sig_cache.h"
 #include "cache_lifecycle/cu_workspace_pool.h"
@@ -437,79 +438,6 @@ void release_exp_sig_state() {
 // Host-side forward launch
 // =========================================================================
 
-// Helper kernels for scalar_term=false staging.
-template<typename T>
-__global__ void exp_prepend_scalar_one_kernel(
-	const T* __restrict__ in_stripped,
-	T* __restrict__ out_full,
-	uint64_t full_len,
-	uint64_t total
-) {
-	for (uint64_t flat = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-		flat < total; flat += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-		const uint64_t b = flat / full_len;
-		const uint64_t i = flat - b * full_len;
-		if (i == 0) out_full[flat] = static_cast<T>(1);
-		else out_full[flat] = in_stripped[b * (full_len - 1) + (i - 1)];
-	}
-}
-
-template<typename T>
-__global__ void exp_strip_scalar_kernel(
-	const T* __restrict__ in_full,
-	T* __restrict__ out_stripped,
-	uint64_t full_len,
-	uint64_t total
-) {
-	const uint64_t stripped_len = full_len - 1;
-	for (uint64_t flat = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-		flat < total; flat += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-		const uint64_t b = flat / stripped_len;
-		const uint64_t i = flat - b * stripped_len;
-		out_stripped[flat] = in_full[b * full_len + i + 1];
-	}
-}
-
-template<typename T>
-__global__ void exp_prepend_zero_kernel(
-	const T* __restrict__ in_stripped,   // stripped log-sig (log-sig[0]=0 is implicit)
-	T* __restrict__ out_full,
-	uint64_t full_len,
-	uint64_t total
-) {
-	for (uint64_t flat = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-		flat < total; flat += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-		const uint64_t b = flat / full_len;
-		const uint64_t i = flat - b * full_len;
-		if (i == 0) out_full[flat] = static_cast<T>(0);
-		else out_full[flat] = in_stripped[b * (full_len - 1) + (i - 1)];
-	}
-}
-
-template<typename T>
-static void exp_stage_prepend_(const T* in_stripped, T* out_full, uint64_t batch_size, uint64_t full_len, bool prepend_one) {
-	const unsigned int block = 256;
-	const uint64_t total = batch_size * full_len;
-	const unsigned int grid = static_cast<unsigned int>(std::min<uint64_t>(
-		(total + block - 1) / block, CUDA_BATCH_GRID_LIMIT));
-	if (prepend_one)
-		exp_prepend_scalar_one_kernel<T><<<grid, block>>>(in_stripped, out_full, full_len, total);
-	else
-		exp_prepend_zero_kernel<T><<<grid, block>>>(in_stripped, out_full, full_len, total);
-	check_cuda_error();
-}
-
-template<typename T>
-static void exp_stage_strip_(const T* in_full, T* out_stripped, uint64_t batch_size, uint64_t full_len) {
-	if (full_len == 1) return;
-	const unsigned int block = 256;
-	const uint64_t total = batch_size * (full_len - 1);
-	const unsigned int grid = static_cast<unsigned int>(std::min<uint64_t>(
-		(total + block - 1) / block, CUDA_BATCH_GRID_LIMIT));
-	exp_strip_scalar_kernel<T><<<grid, block>>>(in_full, out_stripped, full_len, total);
-	check_cuda_error();
-}
-
 // Core kernel launches factored out - same body as before; callers now handle
 // scalar_term staging. This keeps scalar_term=true zero-overhead.
 template<typename T>
@@ -562,12 +490,12 @@ void logsig_to_sig_cuda_(
 
 	if (method == LogSigMethod::Expanded) {
 		CudaBuf<T> d_ls_full(batch_size * full_len * sizeof(T));
-		exp_stage_prepend_<T>(log_sig, d_ls_full.get(), batch_size, full_len, /*prepend_one=*/false);
+		cuda_stage_prepend_scalar<T>(log_sig, d_ls_full.get(), batch_size, full_len, static_cast<T>(0));
 		logsig_to_sig_cuda_core_<T>(d_ls_full.get(), d_out_full.get(), batch_size, dimension, degree, method);
 	} else {
 		logsig_to_sig_cuda_core_<T>(log_sig, d_out_full.get(), batch_size, dimension, degree, method);
 	}
-	exp_stage_strip_<T>(d_out_full.get(), out, batch_size, full_len);
+	cuda_stage_strip_scalar<T>(d_out_full.get(), out, batch_size, full_len);
 }
 
 template<typename T>
@@ -604,14 +532,14 @@ void logsig_to_sig_backprop_cuda_(
 	const uint64_t full_len = host_sig_length(dimension, degree);
 
 	CudaBuf<T> d_dsig_full(batch_size * full_len * sizeof(T));
-	exp_stage_prepend_<T>(d_sig, d_dsig_full.get(), batch_size, full_len, /*prepend_one=*/false);
+	cuda_stage_prepend_scalar<T>(d_sig, d_dsig_full.get(), batch_size, full_len, static_cast<T>(0));
 
 	if (method == LogSigMethod::Expanded) {
 		CudaBuf<T> d_ls_full(batch_size * full_len * sizeof(T));
-		exp_stage_prepend_<T>(log_sig, d_ls_full.get(), batch_size, full_len, /*prepend_one=*/false);
+		cuda_stage_prepend_scalar<T>(log_sig, d_ls_full.get(), batch_size, full_len, static_cast<T>(0));
 		CudaBuf<T> d_dlogsig_full(batch_size * full_len * sizeof(T));
 		logsig_to_sig_backprop_cuda_core_<T>(d_ls_full.get(), d_dlogsig_full.get(), d_dsig_full.get(), batch_size, dimension, degree, method);
-		exp_stage_strip_<T>(d_dlogsig_full.get(), d_logsig, batch_size, full_len);
+		cuda_stage_strip_scalar<T>(d_dlogsig_full.get(), d_logsig, batch_size, full_len);
 	} else {
 		logsig_to_sig_backprop_cuda_core_<T>(log_sig, d_logsig, d_dsig_full.get(), batch_size, dimension, degree, method);
 	}

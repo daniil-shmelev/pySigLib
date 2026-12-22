@@ -15,20 +15,18 @@
 
 #pragma once
 
+#include "../checked_math.h"
+
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
 
 inline uint64_t checked_branched_add_(uint64_t a, uint64_t b, const char* message) {
-	if (a > UINT64_MAX - b)
-		throw std::overflow_error(message);
-	return a + b;
+	return pysiglib_math::checked_add(a, b, message);
 }
 
 inline uint64_t checked_branched_mul_(uint64_t a, uint64_t b, const char* message) {
-	if (a != 0 && b > UINT64_MAX / a)
-		throw std::overflow_error(message);
-	return a * b;
+	return pysiglib_math::checked_mul(a, b, message);
 }
 
 inline void compute_planar_branched_counts_(

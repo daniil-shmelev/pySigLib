@@ -20,7 +20,7 @@
 #include "hwy/foreach_target.h"
 #include "hwy/highway.h"
 #include "cpsig.h"
-#include "cp_branched_signature.h"
+#include "cp_branched_signature_forward.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "macros.h"
 
@@ -39,10 +39,6 @@ template void branched_sig_combine_<double>(const double* bsig1, const double* b
 template void branched_sig_combine_backprop_<float>(const float* bsig1, const float* bsig2, const float* derivs, float* out1, float* out2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool planar, bool scalar_term);
 
 template void branched_sig_combine_backprop_<double>(const double* bsig1, const double* bsig2, const double* derivs, double* out1, double* out2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool planar, bool scalar_term);
-
-template void branched_sig_backprop_<float>(const float* path, float* out, const float* bsig_derivs, const float* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, float end_time, bool planar, bool scalar_term, const float* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
-
-template void branched_sig_backprop_<double>(const double* path, double* out, const double* bsig_derivs, const double* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, double end_time, bool planar, bool scalar_term, const double* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
 
 }
 }

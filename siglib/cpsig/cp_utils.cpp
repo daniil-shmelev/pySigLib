@@ -16,37 +16,16 @@
 #include "cppch.h"
 #include "cpsig.h"
 #include "cp_utils.h"
+#include "../shared/preparation/log_sig/tensor_basis.h"
 #include "../shared/trees/basis_counts.h"
 #include "macros.h"
 
 uint64_t power(uint64_t base, uint64_t exp) noexcept {
-    uint64_t result = 1;
-    while (exp > 0) {
-        if (exp & 1) {
-            if (result != 0 && base > UINT64_MAX / result)
-                return 0;
-            result *= base;
-        }
-        exp >>= 1;
-        if (exp > 0) {
-            if (base != 0 && base > UINT64_MAX / base)
-                return 0;
-            base *= base;
-        }
-    }
-    return result;
+    return tensor_power(base, exp);
 }
 
 void populate_level_index(uint64_t* level_index, uint64_t dimension, uint64_t degree) {
-    level_index[0] = 0;
-    for (uint64_t i = 1; i < degree; i++) {
-        if (dimension != 0 && level_index[i - 1] > UINT64_MAX / dimension)
-            throw std::overflow_error("populate_level_index: level_index overflow");
-        const uint64_t mul = level_index[i - 1] * dimension;
-        if (mul > UINT64_MAX - 1)
-            throw std::overflow_error("populate_level_index: level_index overflow");
-        level_index[i] = mul + 1;
-    }
+    tensor_populate_level_index(level_index, dimension, degree, "populate_level_index: level_index overflow");
 }
 
 static std::vector<std::vector<uint64_t>> compute_divisors(uint64_t N) {
@@ -89,19 +68,7 @@ static int64_t mobius(uint64_t N)
 }
 
 extern "C" CPSIG_API uint64_t sig_length(uint64_t dimension, uint64_t degree) noexcept {
-    if (dimension == 0) {
-        return 1;
-    }
-    else if (dimension == 1) {
-        return degree + 1;
-    }
-    else {
-        const auto pwr = power(dimension, degree + 1);
-        if (pwr)
-            return (pwr - 1) / (dimension - 1);
-        else
-            return 0;
-    }
+    return tensor_sig_length(dimension, degree);
 }
 
 extern "C" CPSIG_API uint64_t log_sig_length(uint64_t dimension, uint64_t degree) noexcept {

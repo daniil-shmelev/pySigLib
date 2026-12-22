@@ -15,6 +15,7 @@
 
 #pragma once
 #include "cu_runtime_utils.h"
+#include "../shared/preparation/log_sig/tensor_basis.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -147,48 +148,21 @@ inline void configure_dynamic_smem(Kernel kernel, size_t smem, const char* op_na
 // =========================================================================
 
 inline uint64_t host_power(uint64_t base, uint64_t exp) {
-	uint64_t result = 1;
-	while (exp > 0) {
-		if (exp & 1) {
-			// result * base overflows iff base > UINT64_MAX / result
-			if (result != 0 && base > UINT64_MAX / result)
-				return 0;
-			result *= base;
-		}
-		exp >>= 1;
-		if (exp > 0) {
-			// base * base overflows iff base > UINT64_MAX / base
-			if (base != 0 && base > UINT64_MAX / base)
-				return 0;
-			base *= base;
-		}
-	}
-	return result;
+	return tensor_power(base, exp);
 }
 
 inline uint64_t host_sig_length(uint64_t dimension, uint64_t degree) {
-	if (dimension == 0) return 1;
-	if (dimension == 1) {
-		if (degree == UINT64_MAX)
-			throw std::overflow_error("host_sig_length: degree overflow");
-		return degree + 1;
-	}
-	const auto pwr = host_power(dimension, degree + 1);
-	if (!pwr)
+	if (dimension == 1 && degree == UINT64_MAX)
+		throw std::overflow_error("host_sig_length: degree overflow");
+	const uint64_t len = tensor_sig_length(dimension, degree);
+	if (len == 0)
 		throw std::overflow_error("host_sig_length: sig length overflow");
-	return (pwr - 1) / (dimension - 1);
+	return len;
 }
 
 inline void host_populate_level_index(uint64_t* level_index, uint64_t dimension, uint64_t count) {
-	level_index[0] = 0;
-	for (uint64_t i = 1; i < count; ++i) {
-		if (dimension != 0 && level_index[i - 1] > UINT64_MAX / dimension)
-			throw std::overflow_error("host_populate_level_index: level_index overflow");
-		const uint64_t mul = level_index[i - 1] * dimension;
-		if (mul > UINT64_MAX - 1)
-			throw std::overflow_error("host_populate_level_index: level_index overflow");
-		level_index[i] = mul + 1;
-	}
+	tensor_populate_level_index(
+		level_index, dimension, count, "host_populate_level_index: level_index overflow");
 }
 
 // =========================================================================

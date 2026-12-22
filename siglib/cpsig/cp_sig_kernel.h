@@ -31,6 +31,7 @@
 
 #include "multithreading.h"
 #include "macros.h"
+#include "cp_small_buf.h"
 #include "cp_simd-inl.h"
 #include "hwy/contrib/math/math-inl.h"
 
@@ -77,23 +78,6 @@ inline void validate_path_kernel_args_(
 		throw std::invalid_argument("sig_kernel_paths: RBF parameter must be positive");
 	validate_sig_kernel_dims_(length1, length2, do1, do2);
 }
-
-template<typename Elem, uint64_t StackBytes>
-struct KernelSmallBuf_ {
-	static constexpr uint64_t stack_cap = StackBytes >= sizeof(Elem) ? (StackBytes / sizeof(Elem)) : 1;
-	Elem stack[stack_cap];
-	std::unique_ptr<Elem[]> heap;
-	Elem* ptr = stack;
-
-	explicit KernelSmallBuf_(uint64_t count) {
-		if (count > stack_cap) {
-			heap = std::make_unique<Elem[]>(count);
-			ptr = heap.get();
-		}
-	}
-	Elem* data() { return ptr; }
-	const Elem* data() const { return ptr; }
-};
 
 template<typename T, class Tag, uint64_t W>
 struct alignas(hn::MaxLanes(Tag()) * sizeof(T)) LaneTile_ {
@@ -499,8 +483,8 @@ void sig_kernel_gram_tiled_(
 
 	run_parallel_for_((batch_size + L - 1) / L, n_jobs, [&](uint64_t g_begin, uint64_t g_end) HWY_ATTR {
 		const Tag desc;
-		KernelSmallBuf_<Tile, 16384> prev_buf(dl2), cur_buf(dl2);
-		KernelSmallBuf_<Tile, 8192> g_row_buf(n2), A_buf(r1 > 1 ? n2 : 0), B_buf(r1 > 1 ? n2 : 0);
+		SmallByteBuf<Tile, 16384> prev_buf(dl2), cur_buf(dl2);
+		SmallByteBuf<Tile, 8192> g_row_buf(n2), A_buf(r1 > 1 ? n2 : 0), B_buf(r1 > 1 ? n2 : 0);
 		Tile* prev = prev_buf.data(), *cur = cur_buf.data(), *g_row = g_row_buf.data();
 		GramRowCellOp_<T, Tag, W> cell_op{ g_row };
 
@@ -550,9 +534,9 @@ void sig_kernel_backprop_gram_tiled_(
 	const T s = static_cast<T>(1.0) / static_cast<T>(1ULL << (do1 + do2));
 
 	run_parallel_for_((batch_size + L - 1) / L, n_jobs, [&](uint64_t g_begin, uint64_t g_end) HWY_ATTR {
-		KernelSmallBuf_<Tile, 8192> kn_buf(dl2), kc_buf(dl2), eo_buf(dl2), en_buf(dl2);
-		KernelSmallBuf_<Tile, 8192> kp_buf(dl2), kcur_buf(dl2), dext_buf(return_grid ? dl2 : 0);
-		KernelSmallBuf_<Tile, 8192> g_row_buf(n2), gb_buf(n2);
+		SmallByteBuf<Tile, 8192> kn_buf(dl2), kc_buf(dl2), eo_buf(dl2), en_buf(dl2);
+		SmallByteBuf<Tile, 8192> kp_buf(dl2), kcur_buf(dl2), dext_buf(return_grid ? dl2 : 0);
+		SmallByteBuf<Tile, 8192> g_row_buf(n2), gb_buf(n2);
 		Tile* Kn = kn_buf.data(), *Kc = kc_buf.data(), *Eo = eo_buf.data(), *En = en_buf.data();
 		Tile* k_prev = kp_buf.data(), *k_cur = kcur_buf.data();
 		Tile* d_ext = return_grid ? dext_buf.data() : nullptr;
@@ -783,8 +767,8 @@ struct FwdBufs_ {
 
 template<typename Tile>
 struct FwdWorkspace_ {
-	KernelSmallBuf_<Tile, 16384> prev, cur;
-	KernelSmallBuf_<Tile, 8192> A, B, Pc, Pn;
+	SmallByteBuf<Tile, 16384> prev, cur;
+	SmallByteBuf<Tile, 8192> A, B, Pc, Pn;
 	FwdWorkspace_(uint64_t dl1, uint64_t n1, uint64_t length1, bool need_ab, bool need_p)
 		: prev(dl1), cur(dl1), A(need_ab ? n1 : 0), B(need_ab ? n1 : 0),
 		  Pc(need_p ? length1 : 0), Pn(need_p ? length1 : 0) {}
@@ -793,9 +777,9 @@ struct FwdWorkspace_ {
 
 template<typename Tile>
 struct BwdWorkspace_ {
-	KernelSmallBuf_<Tile, 8192> A, B, Kn, Kc, Eo, En, Gb, C, Pbc, Pbn;
-	KernelSmallBuf_<Tile, 16384> xbar;
-	KernelSmallBuf_<Tile, 4096> ybar_q;
+	SmallByteBuf<Tile, 8192> A, B, Kn, Kc, Eo, En, Gb, C, Pbc, Pbn;
+	SmallByteBuf<Tile, 16384> xbar;
+	SmallByteBuf<Tile, 4096> ybar_q;
 	std::unique_ptr<Tile[]> K, P;
 	BwdWorkspace_(
 		uint64_t dl1, uint64_t dl2, uint64_t n1, uint64_t length1, uint64_t length2,
@@ -1046,7 +1030,7 @@ FORCE_INLINE void for_each_pair_group_(
 	constexpr uint64_t L = Tile::L;
 	const uint64_t x_rows = IsRbf ? kp.length1 : (kp.length1 - 1);
 	const uint64_t y_rows = IsRbf ? kp.length2 : (kp.length2 - 1);
-	KernelSmallBuf_<Tile, 16384> xs_buf(x_rows * kp.d), ys_buf(y_rows * kp.d);
+	SmallByteBuf<Tile, 16384> xs_buf(x_rows * kp.d), ys_buf(y_rows * kp.d);
 	for (uint64_t g = g_begin; g < g_end; ++g) {
 		const uint64_t b0 = g * L, valid = std::min<uint64_t>(L, batch1 - b0);
 		pack_path_lanes_<T, Tag, W>(path1, xs_buf.data(), b0, valid, kp.length1, kp.d, IsRbf, static_cast<T>(1));
@@ -1062,7 +1046,7 @@ FORCE_INLINE void for_each_gram_task_(
 	uint64_t batch2, const PathKernelParams_<T>& kp, Fn&& fn
 ) {
 	constexpr uint64_t L = LaneTile_<T, Tag, W>::L;
-	KernelSmallBuf_<T, 8192> xs_buf((IsRbf ? kp.length1 : (kp.length1 - 1)) * kp.d);
+	SmallByteBuf<T, 8192> xs_buf((IsRbf ? kp.length1 : (kp.length1 - 1)) * kp.d);
 	uint64_t cached_a = UINT64_MAX;
 	for (uint64_t ti = t_begin; ti < t_end; ++ti) {
 		const uint64_t a = tasks[ti].a, cg = tasks[ti].cg;

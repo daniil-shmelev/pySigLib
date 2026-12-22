@@ -13,16 +13,6 @@
  * limitations under the License.
  * ========================================================================= */
 
-template<class T, uint64_t StackCap>
-struct SmallScratch {
-    T stack[StackCap];
-    std::vector<T> heap;
-    T* ptr = stack;
-    explicit SmallScratch(uint64_t n) { if (n > StackCap) { heap.resize(n); ptr = heap.data(); } }
-    T* data() { return ptr; }
-    T& operator[](uint64_t i) { return ptr[i]; }
-};
-
 template<bool Dual, class T>
 FORCE_INLINE T legendre_scale(unsigned r) {
     static constexpr auto table = []() {
@@ -607,7 +597,7 @@ bool axis_cpu_words(const T* path, T* out, const T* seeds, const pc::Words& word
         const auto* letters = words.word(w);
         for (uint64_t j = 1; j < words.packed[w]; ++j) if (letters[j] != letters[0]) return false;
     }
-    SmallScratch<uint64_t, 32> channels(dim > 1 ? words.count : 0);
+    SmallBuf<uint64_t, 32> channels(dim > 1 ? words.count : 0);
     uint64_t n_ch = 0;
     if (dim > 1) {
         for (uint64_t w = 0; w < words.count; ++w) if (words.packed[w]) {
@@ -681,7 +671,7 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
         return compact ? static_cast<const uint64_t*>(remapped.data()) + (words.word(w) - words.word(0)) : words.word(w);
     };
 
-    SmallScratch<int64_t, 64> lr(2 * d);
+    SmallBuf<int64_t, 64> lr(2 * d);
     int64_t* left = lr.data(), *right = left + d;
     std::fill_n(left, 2 * d, int64_t(-1));
     uint64_t end_rows = 0;
@@ -695,8 +685,8 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
 
     // Group & sort words for deduplication and prefix/suffix cache reuse.
     struct WordRun { uint64_t start, len; };
-    SmallScratch<uint64_t, 64> order(words.count);
-    SmallScratch<WordRun, 64> runs(words.count);
+    SmallBuf<uint64_t, 64> order(words.count);
+    SmallBuf<WordRun, 64> runs(words.count);
     for (uint64_t w = 0; w < words.count; ++w) order[w] = w;
     if (words.count > 1) {
         const bool sort_suffix = !Backward && !prefixes;
@@ -831,7 +821,7 @@ bool prefix_suffix_cpu(const T* path, T* out, const T* coefs, const T* seeds, co
         T* dx = space;
         T* endpoints = dx + size * (Backward && !partial_size ? 2 : 1);
         T* scratch = endpoints + endpoints_size;
-        SmallScratch<T, 32> end_delta(d);
+        SmallBuf<T, 32> end_delta(d);
 
         for (uint64_t task = begin; task < end; ++task) {
             const uint64_t sample = task / parts, part = task % parts;
