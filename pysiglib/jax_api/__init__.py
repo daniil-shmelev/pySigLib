@@ -48,7 +48,7 @@ from ..log_sig import set_cache_dir, prepare_log_sig, clear_cache
 from ..branched_sig import prepare_branched_sig, branched_sig_length
 from ..branched_log_sig import branched_log_sig_length, prepare_branched_log_sig
 from ..branched_sig_coef import extract_branched_sig_coef, prepare_branched_sig_coef
-from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX
+from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX, BUILT_WITH_JAX_FFI
 
 # ``Context`` / ``StaticKernel`` are shared with the base API - users writing
 # custom kernels inherit from the same ABC in both environments.
@@ -159,10 +159,13 @@ class BranchedLogSigWindowStream(_BranchedLogSigWindowStream):
 
 
 __all__ = [
+    "SYSTEM", "BUILT_WITH_CUDA", "BUILT_WITH_AVX", "BUILT_WITH_JAX_FFI",
     "branched_sig_score", "expected_branched_sig_score", "branched_sig_mmd",
     "sig", "sig_combine", "transform_path",
     "sig_to_log_sig", "logsig_to_sig", "log_sig", "log_sig_combine",
     "sig_join", "log_sig_join", "linear_sig",
+    "linear_log_sig", "linear_branched_sig", "linear_branched_log_sig",
+    "branched_sig_join", "branched_log_sig_join",
     "sig_kernel", "sig_kernel_gram",
     "branched_sig_kernel", "branched_sig_kernel_gram",
     "sig_coef", "branched_sig_coef",
@@ -174,7 +177,10 @@ __all__ = [
     "sig_length", "log_sig_length",
     "words_of_length", "words", "lyndon_words_of_length", "lyndon_words",
     "is_lyndon", "word_to_idx", "idx_to_word",
+    "lyndon_word_to_idx", "idx_to_lyndon_word",
     "trees", "trees_of_order", "tree_to_idx", "idx_to_tree",
+    "forests", "forest_to_idx", "idx_to_forest",
+    "lyndon_forests", "lyndon_forest_to_idx", "idx_to_lyndon_forest",
     "extract_sig_coef", "extract_branched_sig_coef",
     "set_cache_dir", "prepare_log_sig", "clear_cache",
     "Context", "StaticKernel",

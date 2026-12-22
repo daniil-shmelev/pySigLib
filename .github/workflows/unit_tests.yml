@@ -51,18 +51,15 @@ jobs:
         run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 
       - name: Install dependencies
-        run: |
-          python -m pip install -r requirements.txt
-          python -m pip install pytest 'jax>=0.9.1'
-          python -m pip install kauri
+        run: python -m pip install 'jax>=0.9.1'
 
       - name: Install package (with C++ unit tests)
         if: matrix.python-version == '3.14'
-        run: python -m pip install "-Cbuild-dir=build_tests" "-Ccmake.define.PYSIGLIB_TESTS=ON" .
+        run: python -m pip install "-Cbuild-dir=build_tests" "-Ccmake.define.PYSIGLIB_TESTS=ON" ".[test]"
 
       - name: Install package
         if: matrix.python-version != '3.14'
-        run: python -m pip install .
+        run: python -m pip install ".[test]"
 
       - name: Run Python tests
         run: pytest tests

@@ -56,11 +56,11 @@ experimental = true
 provider = "scikit_build_core.metadata.regex"
 input = "../../pysiglib/_version.py"
 
-# Custom provider that reads the same _version.py and emits the
-# `pysiglib==<version>` ABI-lockstep pin. See _pin_provider.py.
+# Custom provider at the repo root that reads the same _version.py and emits
+# the `pysiglib==<version>` ABI-lockstep pin. See ../../_pin_provider.py.
 [tool.scikit-build.metadata.dependencies]
 provider = "_pin_provider"
-provider-path = "."
+provider-path = "../.."
 
 [tool.scikit-build.cmake.define]
 PYSIGLIB_AVX = {env = "SIGLIB_VEC", default = "ON"}

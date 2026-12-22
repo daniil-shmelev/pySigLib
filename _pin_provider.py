@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # =========================================================================
-"""scikit-build-core dynamic-metadata provider for the base pysiglib wheel.
+"""scikit-build-core dynamic-metadata provider shared by pysiglib and pysiglib-cuda.
 
-Returns ``optional-dependencies`` with the ``cuda`` extra's
-``pysiglib-cuda==<version>`` pin derived from ``pysiglib/_version.py`` (the
-single source of truth). The ``jax`` extra is unaffected by version bumps so
-its constraint is hard-coded here.
+Reads ``__version__`` from ``pysiglib/_version.py`` (the single source of truth)
+and emits:
+- ``optional-dependencies`` for the base ``pysiglib`` wheel (``cuda``, ``jax``,
+  and ``test`` extras), and
+- ``dependencies`` for the ``pysiglib-cuda`` plugin wheel (``pysiglib==<version>``
+  ABI-lockstep pin plus the CUDA 12 cuBLAS runtime).
 
-PEP 621 forbids expressions in ``[project.optional-dependencies]``, hence the
-build backend's ``[tool.scikit-build.metadata.optional-dependencies]``
-indirection.
+PEP 621 forbids expressions in ``[project.dependencies]`` and
+``[project.optional-dependencies]``, hence the build backend's
+``[tool.scikit-build.metadata.*]`` indirection.
 """
 from __future__ import annotations
 
@@ -44,19 +46,23 @@ def _read_pysiglib_version() -> str:
     return match.group("v")
 
 
-def dynamic_metadata(field: str, _settings: dict[str, Any] | None) -> dict[str, list[str]]:
-    if field != "optional-dependencies":
-        raise ValueError(
-            "only 'optional-dependencies' is supported, got " + repr(field)
-        )
+def dynamic_metadata(field: str, _settings: dict[str, Any] | None) -> Any:
     version = _read_pysiglib_version()
-    return {
-        "cuda": ["pysiglib-cuda==" + version],
-        # jax>=0.9.1 is the first release whose XLA FFI framework version is 0.3,
-        # matching what our FFI handlers are compiled against. Older jax versions
-        # will fail at handler registration with an API-version-mismatch error.
-        "jax": ["jax>=0.9.1"],
-    }
+    if field == "optional-dependencies":
+        return {
+            "cuda": ["pysiglib-cuda==" + version],
+            # jax>=0.9.1 is the first release whose XLA FFI framework version is 0.3,
+            # matching what our FFI handlers are compiled against. Older jax versions
+            # will fail at handler registration with an API-version-mismatch error.
+            "jax": ["jax>=0.9.1"],
+            "test": ["pytest", "kauri>=2.3.0"],
+        }
+    if field == "dependencies":
+        return ["pysiglib==" + version, "nvidia-cublas-cu12>=12,<13"]
+    raise ValueError(
+        "only 'optional-dependencies' or 'dependencies' is supported, got "
+        + repr(field)
+    )
 
 
 def get_requires_for_dynamic_metadata(_settings: dict[str, Any] | None) -> list[str]:

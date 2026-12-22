@@ -1,4 +1,4 @@
-Requests
-setuptools
+# Minimal runtime dependencies for documentation builds (Read the Docs / Sphinx autodoc)
+# where pysiglib is imported from source without compiling the native wheel.
 numpy
 torch

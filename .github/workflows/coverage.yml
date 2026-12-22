@@ -31,11 +31,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install -r requirements.txt
-          python -m pip install pytest pytest-cov 'jax>=0.9.1' kauri
+          python -m pip install pytest-cov 'jax>=0.9.1'
 
       - name: Install package
-        run: python -m pip install .
+        run: python -m pip install ".[test]"
 
       - name: Run tests and collect coverage
         run: pytest --cov=pysiglib --cov-report=xml

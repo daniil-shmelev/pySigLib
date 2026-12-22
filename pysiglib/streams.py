@@ -13,6 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
+import sys
 from typing import Union, List, Tuple, Optional
 import numpy as np
 import torch
@@ -28,17 +29,21 @@ from .branched_sig import branched_sig, branched_sig_combine, branched_sig_lengt
 from .branched_log_sig import (branched_log_sig, branched_sig_to_log_sig,
                                _resolve_branched_log_sig_method)
 
-try:
-    import jax
-    import jax.numpy as jnp
-    _HAS_JAX = True
-except ImportError:
-    _HAS_JAX = False
-
-
 def _is_jax(x):
-    """Return True if ``x`` is a JAX array. Returns False if JAX is not installed."""
-    return _HAS_JAX and isinstance(x, jax.Array)
+    """Return True if ``x`` is a JAX array without eagerly importing JAX."""
+    jax = sys.modules.get("jax")
+    if jax is None:
+        return False
+    jax_array = getattr(jax, "Array", None)
+    return jax_array is not None and isinstance(x, jax_array)
+
+
+def _jnp():
+    """Return ``jax.numpy`` (called only when a JAX array is already present)."""
+    jnp = sys.modules.get("jax.numpy")
+    if jnp is None:
+        import jax.numpy as jnp
+    return jnp
 
 
 def _make_zero(length, batch_shape, like_arr):
@@ -47,7 +52,7 @@ def _make_zero(length, batch_shape, like_arr):
     if isinstance(like_arr, torch.Tensor):
         return torch.zeros(full_shape, dtype=like_arr.dtype, device=like_arr.device)
     if _is_jax(like_arr):
-        return jnp.zeros(full_shape, dtype=like_arr.dtype)
+        return _jnp().zeros(full_shape, dtype=like_arr.dtype)
     return np.zeros(full_shape, dtype=like_arr.dtype)
 
 
@@ -72,7 +77,7 @@ def _stack(arrays, like_arr):
     if isinstance(like_arr, torch.Tensor):
         return torch.stack(arrays)
     if _is_jax(like_arr):
-        return jnp.stack(arrays)
+        return _jnp().stack(arrays)
     return np.stack(arrays)
 
 
@@ -118,7 +123,7 @@ def _cat_time(a, b):
     if isinstance(a, torch.Tensor):
         return torch.cat([a, b], dim=-2)
     if _is_jax(a):
-        return jnp.concatenate([a, b], axis=-2)
+        return _jnp().concatenate([a, b], axis=-2)
     return np.concatenate([a, b], axis=-2)
 
 
@@ -127,7 +132,7 @@ def _expand_time(point):
     if isinstance(point, torch.Tensor):
         return point.unsqueeze(-2)
     if _is_jax(point):
-        return jnp.expand_dims(point, axis=-2)
+        return _jnp().expand_dims(point, axis=-2)
     return point[..., np.newaxis, :]
 
 
@@ -137,7 +142,7 @@ def _flip_time(path):
         return path.flip(-2).contiguous()
     if _is_jax(path):
         # JAX arrays are immutable; jnp.flip returns a fresh array.
-        return jnp.flip(path, axis=-2)
+        return _jnp().flip(path, axis=-2)
     return np.flip(path, axis=-2).copy()
 
 
@@ -830,7 +835,7 @@ class _WindowStream:
         if isinstance(first, torch.Tensor):
             batch = torch.stack(self._pending, dim=-2)
         elif _is_jax(first):
-            batch = jnp.stack(self._pending, axis=-2)
+            batch = _jnp().stack(self._pending, axis=-2)
         else:
             batch = np.stack(self._pending, axis=-2)
         if self._buffer is None:

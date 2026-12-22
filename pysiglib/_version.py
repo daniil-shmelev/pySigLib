@@ -18,5 +18,6 @@
 #   - pyproject.toml [tool.scikit-build.metadata.version] (wheel metadata)
 #   - plugins/cuda/pyproject.toml (plugin wheel metadata; same version for ABI lockstep)
 #   - docs/conf.py (Sphinx release tag)
-#   - plugins/cuda/pysiglib_cuda/__init__.py (runtime ABI guard)
+#   - _pin_provider.py (dynamic wheel dependency pins)
+#   - pysiglib/load_siglib.py (runtime ABI guard)
 __version__ = "4.2.0"
