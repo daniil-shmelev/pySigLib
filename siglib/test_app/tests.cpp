@@ -830,7 +830,7 @@ void example_batch_sig_coef_cuda_d(
     // Copy to device
     cudaMemcpy(d_path, path.data(), sizeof(double) * path_size, cudaMemcpyHostToDevice);
 
-    time_function(num_runs, sig_coef_cuda_d, d_path, d_out, multi_idx.data(), num_idx, degrees.data(), batch_size, dimension, length, false, false, false, 1., 0);
+    time_function(num_runs, sig_coef_cuda_d, d_path, d_out, multi_idx.data(), num_idx, degrees.data(), batch_size, dimension, length, false, false, 1., false, 0);
 
     cudaFree(d_path);
     cudaFree(d_out);
@@ -1011,7 +1011,7 @@ void example_batch_branched_sig_d(
 ) {
     print_header("Batch Branched Signature Double");
 
-    prepare_branched_sig(dimension, max_nodes, false, planar);
+    prepare_branched_sig(dimension, max_nodes, planar, false);
     uint64_t out_len = branched_sig_length(dimension, max_nodes, planar);
     uint64_t out_size = out_len * batch_size;
 
@@ -1042,7 +1042,7 @@ void example_batch_branched_sig_cuda_d(
 ) {
     print_header("Batch Branched Signature CUDA Double");
 
-    prepare_branched_sig(dimension, max_nodes, false, planar);
+    prepare_branched_sig(dimension, max_nodes, planar, false);
     prepare_branched_sig_cuda(dimension, max_nodes, planar, false);
     uint64_t out_len = branched_sig_length(dimension, max_nodes, planar);
     uint64_t path_size = batch_size * dimension * length;
@@ -1118,7 +1118,7 @@ void example_batch_branched_log_sig_d(
         throw std::invalid_argument("method must be 0, 1, 2, or 3");
 
     const bool scalar_term = true;
-    prepare_branched_log_sig(dimension, max_nodes, method, false, planar);
+    prepare_branched_log_sig(dimension, max_nodes, method, planar, false);
     prepare_branched_log_sig_cuda(dimension, max_nodes, method, planar, false);
 
     uint64_t bsig_len = branched_sig_length(dimension, max_nodes, planar);
@@ -1234,7 +1234,7 @@ void profile_coefficient(const std::string& directory, const std::map<std::strin
         check(cudaEventCreate(&start)); check(cudaEventCreate(&stop));
     }
     auto f = [&](T* result, bool prefixes) {
-        const int code = gpu ? cuda_forward(x, result, indices.data(), words, degrees.data(), batch, d, n + 1, prefixes, false, false, T(1), method)
+        const int code = gpu ? cuda_forward(x, result, indices.data(), words, degrees.data(), batch, d, n + 1, false, false, T(1), prefixes, method)
             : cpu_forward(x, result, indices.data(), words, degrees.data(), batch, d, n + 1, false, false, T(1), prefixes, threads, method);
         if (code) throw std::runtime_error("Coefficient forward failed: " + std::to_string(code));
     };

@@ -513,16 +513,16 @@ extern "C" {
 	* @param batch_size Batch size.
 	* @param dimension Dimension of the paths.
 	* @param length Length of the paths.
-	* @param prefixes If true, output all prefix coefficients; if false, output only the final coefficient.
 	* @param time_aug Whether to add time augmentation (default = false).
 	* @param lead_lag Whether to apply the lead-lag transform (default = false).
 	* @param end_time End time for time augmentation (default = 1.0).
+	* @param prefixes If true, output all prefix coefficients; if false, output only the final coefficient (default = false).
 	* @param method Coefficient algorithm: 0 for Horner, 1 for prefix-suffix (default).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug = false, bool lead_lag = false, float end_time = 1., int method = 1) noexcept;
+	[[nodiscard]] CUSIG_API int sig_coef_cuda_f(const float* path, float* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug = false, bool lead_lag = false, float end_time = 1., bool prefixes = false, int method = 1) noexcept;
 	/** @copydoc sig_coef_cuda_f */
-	[[nodiscard]] CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool prefixes, bool time_aug = false, bool lead_lag = false, double end_time = 1., int method = 1) noexcept;
+	[[nodiscard]] CUSIG_API int sig_coef_cuda_d(const double* path, double* out, const uint64_t* multi_idx, uint64_t num_multi_idx, const uint64_t* degrees, uint64_t batch_size, uint64_t dimension, uint64_t length, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool prefixes = false, int method = 1) noexcept;
 	/** @} */
 
 	/** @defgroup sig_coef_backprop_cuda_functions Sig coef backprop CUDA functions
@@ -935,6 +935,24 @@ extern "C" {
 	* @return Status code (0 = success).
 	*/
 	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+	/** @copydoc branched_log_sig_from_path_cuda_f */
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+
+	/**
+	* @brief Backpropagates through direct planar MKW BCH path computation.
+	* @param derivs Input cotangents, with the same layout as the forward output.
+	* @param path_derivs Preallocated path gradients, size batch_size * length * dimension.
+	* @param path Row-major input paths, size batch_size * length * dimension.
+	* @param batch_size Number of independent batch items.
+	* @param length Number of points in each input path.
+	* @param dimension Dimension of the input path before transformations requested by this call.
+	* @param max_nodes Maximum number of nodes in the branched basis.
+	* @return Status code (0 = success).
+	*/
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+	/** @copydoc branched_log_sig_from_path_backprop_cuda_f */
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+
 	/**
 	* @brief Append or prepend a linear segment to planar method-2/3 log coordinates on CUDA.
 	* Requires method-3 preparation.
@@ -966,23 +984,6 @@ extern "C" {
 	[[nodiscard]] CUSIG_API int branched_log_sig_join_backprop_cuda_f(const float* derivs, float* d_logsig, float* d_displacement, const float* logsig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept;
 	/** @copydoc branched_log_sig_join_backprop_cuda_f */
 	[[nodiscard]] CUSIG_API int branched_log_sig_join_backprop_cuda_d(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept;
-	/** @copydoc branched_log_sig_from_path_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
-
-	/**
-	* @brief Backpropagates through direct planar MKW BCH path computation.
-	* @param derivs Input cotangents, with the same layout as the forward output.
-	* @param path_derivs Preallocated path gradients, size batch_size * length * dimension.
-	* @param path Row-major input paths, size batch_size * length * dimension.
-	* @param batch_size Number of independent batch items.
-	* @param length Number of points in each input path.
-	* @param dimension Dimension of the input path before transformations requested by this call.
-	* @param max_nodes Maximum number of nodes in the branched basis.
-	* @return Status code (0 = success).
-	*/
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
-	/** @copydoc branched_log_sig_from_path_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
 	/** @} */
 
 	/** @defgroup linear_sig_cuda_functions Linear sig CUDA functions

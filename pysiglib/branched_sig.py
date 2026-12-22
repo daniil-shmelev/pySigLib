@@ -83,7 +83,7 @@ def prepare_branched_sig(
     aug_dimension = aug_dim(dimension, time_aug, lead_lag)
     if device in ("cpu", "both"):
         err_code = CPSIG.prepare_branched_sig(
-            aug_dimension, degree, use_disk, planar)
+            aug_dimension, degree, planar, use_disk)
         if err_code:
             raise Exception(
                 "Error in pysiglib.prepare_branched_sig: "

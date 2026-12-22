@@ -21,7 +21,6 @@
 #include "hwy/highway.h"
 #include "cpsig.h"
 #include "cache_lifecycle/cp_branched_log_cache.h"
-#include "cp_branched_log_signature.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "cp_bch.h"
 #include "../shared/preparation/branched_sig/branched_log_plan.h"

@@ -109,7 +109,7 @@ BENCHMARK(BM_prepare_branched_sig_nonplanar)->Unit(benchmark::kMicrosecond);
 static void BM_prepare_branched_sig_planar(benchmark::State& state) {
     for (auto _ : state) {
         clear_caches_outside_timing(state);
-        check(::prepare_branched_sig(3, 4, false, true), "prepare_branched_sig");
+        check(::prepare_branched_sig(3, 4, true, false), "prepare_branched_sig");
     }
 }
 BENCHMARK(BM_prepare_branched_sig_planar)->Unit(benchmark::kMicrosecond);
@@ -127,7 +127,7 @@ static void BM_prepare_branched_log_sig_planar(benchmark::State& state) {
     const int method = static_cast<int>(state.range(0));
     for (auto _ : state) {
         clear_caches_outside_timing(state);
-        check(::prepare_branched_log_sig(3, 4, method, false, true),
+        check(::prepare_branched_log_sig(3, 4, method, true, false),
               "prepare_branched_log_sig");
     }
 }
@@ -971,7 +971,7 @@ static void BM_branched_sig_correction(benchmark::State& state) {
 BENCHMARK(BM_branched_sig_correction)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_planar(benchmark::State& state) {
-    check(::prepare_branched_sig(3, 4, false, true), "prepare_branched_sig");
+    check(::prepare_branched_sig(3, 4, true, false), "prepare_branched_sig");
     const uint64_t blen = ::branched_sig_length(3, 4, true);
     auto path = random_data(8 * 3 * 32, 1);
     std::vector<double> out(8 * blen);
@@ -998,7 +998,7 @@ static void BM_branched_sig_backprop(benchmark::State& state) {
 BENCHMARK(BM_branched_sig_backprop)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_backprop_planar(benchmark::State& state) {
-    check(::prepare_branched_sig(3, 4, false, true), "prepare_branched_sig");
+    check(::prepare_branched_sig(3, 4, true, false), "prepare_branched_sig");
     const uint64_t blen = ::branched_sig_length(3, 4, true);
     auto path = random_data(8 * 3 * 32, 1);
     auto bsig = random_data(8 * blen, 2);
@@ -1057,7 +1057,7 @@ BENCHMARK(BM_branched_sig_to_log_sig)
 
 static void BM_branched_sig_to_log_sig_planar(benchmark::State& state) {
     const int method = static_cast<int>(state.range(0));
-    check(::prepare_branched_log_sig(3, 4, method, false, true),
+    check(::prepare_branched_log_sig(3, 4, method, true, false),
           "prepare_branched_log_sig");
     const uint64_t blen = ::branched_sig_length(3, 4, true);
     const uint64_t out_len = method == 0
@@ -1079,7 +1079,7 @@ BENCHMARK(BM_branched_sig_to_log_sig_planar)
 
 static void BM_branched_log_sig_from_path_planar_method_3(
         benchmark::State& state) {
-    check(::prepare_branched_log_sig(3, 4, 3, false, true),
+    check(::prepare_branched_log_sig(3, 4, 3, true, false),
           "prepare_branched_log_sig");
     const uint64_t out_len = ::branched_log_sig_length(3, 4, true);
     auto path = random_data(64 * 32 * 3, 1);
@@ -1121,7 +1121,7 @@ BENCHMARK(BM_branched_sig_to_log_sig_backprop)
 static void BM_branched_sig_to_log_sig_backprop_planar(
         benchmark::State& state) {
     const int method = static_cast<int>(state.range(0));
-    check(::prepare_branched_log_sig(3, 4, method, false, true),
+    check(::prepare_branched_log_sig(3, 4, method, true, false),
           "prepare_branched_log_sig");
     const uint64_t blen = ::branched_sig_length(3, 4, true);
     const uint64_t out_len = method == 0
@@ -1146,7 +1146,7 @@ BENCHMARK(BM_branched_sig_to_log_sig_backprop_planar)
 
 static void BM_branched_log_sig_from_path_backprop_planar_method_3(
         benchmark::State& state) {
-    check(::prepare_branched_log_sig(3, 4, 3, false, true),
+    check(::prepare_branched_log_sig(3, 4, 3, true, false),
           "prepare_branched_log_sig");
     const uint64_t out_len = ::branched_log_sig_length(3, 4, true);
     auto path = random_data(64 * 32 * 3, 1);

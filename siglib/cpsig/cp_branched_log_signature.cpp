@@ -43,17 +43,17 @@ HWY_EXPORT_T(branched_sig_to_log_sig_d, branched_sig_to_log_sig_<double>);
 HWY_EXPORT_T(branched_sig_to_log_sig_backprop_f, branched_sig_to_log_sig_backprop_<float>);
 HWY_EXPORT_T(branched_sig_to_log_sig_backprop_d, branched_sig_to_log_sig_backprop_<double>);
 HWY_EXPORT_T(branched_log_sig_from_path_f, branched_log_sig_from_path_<float>);
+HWY_EXPORT_T(branched_log_sig_from_path_d, branched_log_sig_from_path_<double>);
+HWY_EXPORT_T(branched_log_sig_from_path_backprop_f, branched_log_sig_from_path_backprop_<float>);
+HWY_EXPORT_T(branched_log_sig_from_path_backprop_d, branched_log_sig_from_path_backprop_<double>);
 HWY_EXPORT_T(branched_log_sig_join_f, batch_branched_log_sig_join_<float>);
 HWY_EXPORT_T(branched_log_sig_join_d, batch_branched_log_sig_join_<double>);
 HWY_EXPORT_T(branched_log_sig_join_backprop_f, batch_branched_log_sig_join_backprop_<float>);
 HWY_EXPORT_T(branched_log_sig_join_backprop_d, batch_branched_log_sig_join_backprop_<double>);
-HWY_EXPORT_T(branched_log_sig_from_path_d, branched_log_sig_from_path_<double>);
-HWY_EXPORT_T(branched_log_sig_from_path_backprop_f, branched_log_sig_from_path_backprop_<float>);
-HWY_EXPORT_T(branched_log_sig_from_path_backprop_d, branched_log_sig_from_path_backprop_<double>);
 
 extern "C" {
 
-	CPSIG_API int prepare_branched_log_sig(uint64_t dimension, uint64_t max_nodes, int method, bool use_disk, bool planar) noexcept {
+	CPSIG_API int prepare_branched_log_sig(uint64_t dimension, uint64_t max_nodes, int method, bool planar, bool use_disk) noexcept {
 		SAFE_CALL(prepare_branched_log_sig_(dimension, max_nodes, parse_branched_log_sig_method(method), use_disk, planar));
 	}
 
@@ -77,6 +77,18 @@ extern "C" {
 		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_f)(path, out, batch_size, length, dimension, max_nodes, n_jobs));
 	}
 
+	CPSIG_API int branched_log_sig_from_path_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_d)(path, out, batch_size, length, dimension, max_nodes, n_jobs));
+	}
+
+	CPSIG_API int branched_log_sig_from_path_backprop_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_backprop_f)(derivs, path_derivs, path, batch_size, length, dimension, max_nodes, n_jobs));
+	}
+
+	CPSIG_API int branched_log_sig_from_path_backprop_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_backprop_d)(derivs, path_derivs, path, batch_size, length, dimension, max_nodes, n_jobs));
+	}
+
 	CPSIG_API int branched_log_sig_join_f(const float* logsig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs) noexcept {
 		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_join_f)(logsig, displacement, out, batch_size, dimension, max_nodes, prepend, n_jobs));
 	}
@@ -88,18 +100,6 @@ extern "C" {
 	}
 	CPSIG_API int branched_log_sig_join_backprop_d(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs) noexcept {
 		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_join_backprop_d)(derivs, d_logsig, d_displacement, logsig, displacement, batch_size, dimension, max_nodes, prepend, n_jobs));
-	}
-
-	CPSIG_API int branched_log_sig_from_path_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_d)(path, out, batch_size, length, dimension, max_nodes, n_jobs));
-	}
-
-	CPSIG_API int branched_log_sig_from_path_backprop_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_backprop_f)(derivs, path_derivs, path, batch_size, length, dimension, max_nodes, n_jobs));
-	}
-
-	CPSIG_API int branched_log_sig_from_path_backprop_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_log_sig_from_path_backprop_d)(derivs, path_derivs, path, batch_size, length, dimension, max_nodes, n_jobs));
 	}
 
 }

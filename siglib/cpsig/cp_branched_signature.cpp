@@ -32,7 +32,7 @@ HWY_EXPORT_T(branched_sig_backprop_d, branched_sig_backprop_<double>);
 
 extern "C" {
 
-	CPSIG_API int prepare_branched_sig(uint64_t dimension, uint64_t max_nodes, bool use_disk, bool planar) noexcept {
+	CPSIG_API int prepare_branched_sig(uint64_t dimension, uint64_t max_nodes, bool planar, bool use_disk) noexcept {
 		SAFE_CALL(prepare_branched_sig_cache(dimension, max_nodes, use_disk, planar));
 	}
 

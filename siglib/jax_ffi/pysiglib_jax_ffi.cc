@@ -1060,7 +1060,7 @@ ffi::Error SigCoefImpl(
                 else
                     err_code = CudaFns<T>::coef(BufferData<T>(path), BufferData<T>(out), indices.begin(),
                         degrees.size(), degrees.begin(), spec.batch_size, spec.dimension, spec.length,
-                        !terminal, time_aug, lead_lag, static_cast<T>(end_time), static_cast<int>(method));
+                        time_aug, lead_lag, static_cast<T>(end_time), !terminal, static_cast<int>(method));
                 return err_code ? NativeCallErrorCuda(fn_name, err_code) : ffi::Error::Success();
             } else
 #endif

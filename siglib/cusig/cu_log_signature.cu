@@ -936,6 +936,10 @@ void sig_to_log_sig_backprop_cuda_(
 ) {
 	if (dimension == 0) throw std::invalid_argument("sig_to_log_sig_backprop_cuda received dimension 0");
 	if (degree == 0) throw std::invalid_argument("sig_to_log_sig_backprop_cuda received degree 0");
+	if (method != LogSigMethod::Expanded && method != LogSigMethod::LyndonWords && method != LogSigMethod::LyndonBasis)
+		throw std::invalid_argument("sig_to_log_sig_backprop_cuda: method must be 0, 1, or 2");
+	if (batch_size == 0)
+		return;
 
 	if (scalar_term) {
 		// Hot path: unchanged.
@@ -998,6 +1002,10 @@ void sig_to_log_sig_cuda_(
 ) {
 	if (dimension == 0) throw std::invalid_argument("sig_to_log_sig_cuda received dimension 0");
 	if (degree == 0) throw std::invalid_argument("sig_to_log_sig_cuda received degree 0");
+	if (method != LogSigMethod::Expanded && method != LogSigMethod::LyndonWords && method != LogSigMethod::LyndonBasis)
+		throw std::invalid_argument("sig_to_log_sig_cuda: method must be 0, 1, or 2");
+	if (batch_size == 0)
+		return;
 
 	if (scalar_term) {
 		// Hot path: unchanged.
