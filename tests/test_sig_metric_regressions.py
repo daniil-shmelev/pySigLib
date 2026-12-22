@@ -102,11 +102,8 @@ def test_metrics_accept_reversed_numpy_views(branched, method, dtype, time_aug, 
                    prefix + "sig_mmd"):
         function = getattr(ps, metric)
         expected = function(x_copy, y_copy, **options)
-        for api in ([ps, pt] if branched else [ps]):
+        for api in (ps, pt):
             actual = getattr(api, metric)(x, y, **options)
-            if api is pt:
-                assert isinstance(actual, torch.Tensor)
-                actual = actual.detach().numpy()
             assert isinstance(actual, np.ndarray)
             assert actual.dtype == dtype
             assert actual.shape == expected.shape

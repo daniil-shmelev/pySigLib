@@ -95,7 +95,7 @@ from .dtypes import (
     CUSIG_SIG_KERNEL_PATHS,
     DTYPES,
 )
-from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
+from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
 from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
 
 
@@ -384,7 +384,8 @@ def sig_kernel(
                 data.dimension, data.length[0], data.length[1],
                 dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
         else:
-            err_code = CUSIG_SIG_KERNEL_PATHS[data.dtype](
+            err_code = call_cuda(
+                CUSIG_SIG_KERNEL_PATHS[data.dtype], data.torch_device,
                 data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
                 data.batch_size, data.batch_size, False, False,
                 data.dimension, data.length[0], data.length[1],
@@ -410,7 +411,8 @@ def sig_kernel(
                 gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
                 data.length[0], data.length[1], order, return_grid, n_jobs)
         elif method == "polynomial":
-            err_code = CUSIG_SIG_KERNEL_POLY[data.dtype](
+            err_code = call_cuda(
+                CUSIG_SIG_KERNEL_POLY[data.dtype], data.torch_device,
                 gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
                 data.length[0], data.length[1], order, return_grid)
         elif data.device == "cpu":
@@ -419,7 +421,8 @@ def sig_kernel(
                 data.length[0], data.length[1],
                 dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
         else:
-            err_code = CUSIG_SIG_KERNEL[data.dtype](
+            err_code = call_cuda(
+                CUSIG_SIG_KERNEL[data.dtype], data.torch_device,
                 gram_ptr, result.data_ptr, data.batch_size, data.dimension,
                 data.length[0], data.length[1],
                 dyadic_order_1, dyadic_order_2, return_grid)
@@ -646,7 +649,8 @@ def sig_kernel_gram(
                         p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
                         do1, do2, k_type, k_param, n_jobs)
                 else:
-                    err_code = CUSIG_SIG_KERNEL_PATHS[data.dtype](
+                    err_code = call_cuda(
+                        CUSIG_SIG_KERNEL_PATHS[data.dtype], data.torch_device,
                         _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
                         _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
                         p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],

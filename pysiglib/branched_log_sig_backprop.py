@@ -26,7 +26,10 @@ from .dtypes import (
     CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP,
     CUSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP,
 )
-from .data_handlers import PathInputHandler, PathOutputHandler, SigInputHandler, SigOutputHandler
+from .data_handlers import (
+    PathInputHandler, PathOutputHandler, SigInputHandler, SigOutputHandler,
+    check_handlers_compatible, call_cuda,
+)
 from .sig_length import aug_dim
 from .branched_sig import (
     _infer_branched_scalar_term,
@@ -126,21 +129,9 @@ def branched_sig_to_log_sig_backprop(
     blogsig_len = (bsig_len if method == 0 else
                    branched_log_sig_length(aug_dimension, degree, planar=True))
     data = SigInputHandler(bsig, bsig_len, "bsig")
-    derivs_data = SigInputHandler(blogsig_derivs, blogsig_len, "blogsig_derivs")
-    if method != 0 and blogsig_derivs.shape[-1] != blogsig_len:
-        raise ValueError(
-            "blogsig_derivs is of incorrect length. Expected "
-            + str(blogsig_len) + ", got " + str(blogsig_derivs.shape[-1]))
-
-    if data.type_ != derivs_data.type_:
-        raise ValueError(
-            "bsig and blogsig_derivs must both be numpy arrays or both be torch tensors")
-    if data.dtype != derivs_data.dtype:
-        raise ValueError("bsig and blogsig_derivs must have the same dtype")
-    if data.batch_shape != derivs_data.batch_shape:
-        raise ValueError("bsig and blogsig_derivs have different batch shapes")
-    if data.device != derivs_data.device:
-        raise ValueError("bsig and blogsig_derivs must be on the same device")
+    derivs_data = SigInputHandler(
+        blogsig_derivs, blogsig_len, "blogsig_derivs", allow_scalar_strip=(method == 0))
+    check_handlers_compatible(data, derivs_data, "bsig and blogsig_derivs")
 
     result = SigOutputHandler(data, bsig_len)
 
@@ -152,7 +143,8 @@ def branched_sig_to_log_sig_backprop(
             data.data_ptr, derivs_data.data_ptr, result.data_ptr,
             data.batch_size, aug_dimension, degree, method, n_jobs, planar, scalar_term)
     else:
-        err_code = CUSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP[data.dtype], data.torch_device,
             data.data_ptr, derivs_data.data_ptr, result.data_ptr,
             data.batch_size, aug_dimension, degree, method, planar,
             scalar_term)
@@ -186,15 +178,7 @@ def _branched_log_sig_from_path_backprop(
     out_len = branched_log_sig_length(
         data.data_dimension, degree, planar=True)
     derivs_data = SigInputHandler(grad_output, out_len, "grad_output")
-    if data.type_ != derivs_data.type_:
-        raise ValueError(
-            "grad_output and path must both be numpy arrays or both be torch tensors")
-    if data.dtype != derivs_data.dtype:
-        raise ValueError("grad_output and path must have the same dtype")
-    if data.batch_shape != derivs_data.batch_shape:
-        raise ValueError("grad_output and path have different batch shapes")
-    if data.device != derivs_data.device:
-        raise ValueError("grad_output and path must be on the same device")
+    check_handlers_compatible(data, derivs_data, "grad_output and path")
 
     result = PathOutputHandler(data.data_length, data.data_dimension, data)
     if data.batch_size == 0:
@@ -205,7 +189,8 @@ def _branched_log_sig_from_path_backprop(
             data.batch_size, data.data_length, data.data_dimension, degree,
             n_jobs)
     else:
-        err_code = CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP[data.dtype], data.torch_device,
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
             data.batch_size, data.data_length, data.data_dimension, degree)
     if err_code:

@@ -20,7 +20,10 @@ import numpy as np
 import torch
 
 from .branched_sig_coef import _branched_coef_data
-from .data_handlers import CorrectionInputHandler, MultipleSigInputHandler, PathInputHandler, PathOutputHandler
+from .data_handlers import (
+    CorrectionInputHandler, MultipleSigInputHandler, PathInputHandler,
+    PathOutputHandler, check_handlers_compatible, call_cuda,
+)
 from .dtypes import CPSIG_BRANCHED_SIG_COEF_BACKPROP, CUSIG_BRANCHED_SIG_COEF_BACKPROP
 from .error_codes import err_msg
 from .param_checks import check_n_jobs, check_type
@@ -102,14 +105,7 @@ def branched_sig_coef_backprop(
         trees, path_data.dimension, planar)
     coef_data = MultipleSigInputHandler(
         [coefs, derivs], len(basis_elements), ["coefs", "derivs"])
-    if coef_data.type_ != path_data.type_:
-        raise ValueError("coefs, derivs, and path must have the same array type")
-    if coef_data.dtype != path_data.dtype:
-        raise ValueError("coefs, derivs, and path must have the same dtype")
-    if coef_data.device != path_data.device:
-        raise ValueError("coefs, derivs, and path must be on the same device")
-    if coef_data.batch_shape != path_data.batch_shape:
-        raise ValueError("coefs and derivs must have the same batch shape as path")
+    check_handlers_compatible(path_data, coef_data, "coefs, derivs and path")
     correction_data = CorrectionInputHandler(correction, path_data, degree)
     tree_data_tensor = torch.tensor(tree_data, dtype=torch.uint64)
     tree_data_ptr = cast(tree_data_tensor.data_ptr(), POINTER(c_uint64))
@@ -130,7 +126,8 @@ def branched_sig_coef_backprop(
             correction_data.batch_stride, correction_data.segment_stride,
         )
     else:
-        err_code = CUSIG_BRANCHED_SIG_COEF_BACKPROP[path_data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_COEF_BACKPROP[path_data.dtype], path_data.torch_device,
             path_data.data_ptr, result.data_ptr, coef_data.data[0].data_ptr,
             coef_data.data[1].data_ptr, tree_data_ptr, len(tree_data),
             path_data.batch_size, path_data.data_dimension,

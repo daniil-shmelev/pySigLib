@@ -21,8 +21,11 @@ import torch
 from .param_checks import check_word_or_word_list, check_type, check_n_jobs
 from .error_codes import err_msg
 from .dtypes import CPSIG_SIG_COEF_BACKPROP, CUSIG_SIG_COEF_BACKPROP
-from .sig_coef import _check_coef_method, _pack_words, _call_cuda_sig_coef
-from .data_handlers import PathInputHandler, MultipleSigInputHandler, PathOutputHandler
+from .sig_coef import _check_coef_method, _pack_words
+from .data_handlers import (
+    PathInputHandler, MultipleSigInputHandler, PathOutputHandler,
+    check_handlers_compatible, call_cuda,
+)
 
 
 def sig_coef_backprop(
@@ -133,11 +136,7 @@ def sig_coef_backprop(
         raise ValueError("Expected coefs.shape[-1] == " + str(coefs_len) + ". Please make sure coefs was generated using prefixes=True.")
 
     deriv_data = MultipleSigInputHandler([coefs, derivs], coefs_len, ["coef", "deriv"])
-    for item in deriv_data.data:
-        if item.batch_shape != data.batch_shape or item.dtype != data.dtype or item.device != data.device:
-            raise ValueError("path, coefs and derivs must have matching batch shape, dtype and device")
-        if data.device == "cuda" and item.sig.device != data.path.device:
-            raise ValueError("path, coefs and derivs must be on the same CUDA device")
+    check_handlers_compatible(data, deriv_data, "path, coefs and derivs")
 
     result = PathOutputHandler(data.data_length, data.data_dimension, data)
 
@@ -154,12 +153,13 @@ def sig_coef_backprop(
             data.batch_size, data.data_dimension, data.data_length,
             data.time_aug, data.lead_lag, data.end_time, n_jobs, method_code)
     else:
-        args = (data.data_ptr, result.data_ptr,
-                saved, deriv_data.data[1].data_ptr,
-                multi_indices_ptr, num_multi_indices, degrees_ptr,
-                data.batch_size, data.data_dimension, data.data_length,
-                data.time_aug, data.lead_lag, data.end_time, method_code)
-        err_code = _call_cuda_sig_coef(CUSIG_SIG_COEF_BACKPROP[data.dtype], data.path.device, args)
+        err_code = call_cuda(
+            CUSIG_SIG_COEF_BACKPROP[data.dtype], data.torch_device,
+            data.data_ptr, result.data_ptr,
+            saved, deriv_data.data[1].data_ptr,
+            multi_indices_ptr, num_multi_indices, degrees_ptr,
+            data.batch_size, data.data_dimension, data.data_length,
+            data.time_aug, data.lead_lag, data.end_time, method_code)
     del degrees_arr, multi_indices_arr
     if err_code:
         raise Exception(

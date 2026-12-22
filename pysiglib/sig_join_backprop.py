@@ -22,7 +22,9 @@ from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
 from .dtypes import CPSIG_SIG_JOIN_BACKPROP, CUSIG_SIG_JOIN_BACKPROP
 from .sig_length import sig_length, _infer_scalar_term
-from .data_handlers import SigInputHandler, SigOutputHandler
+from .data_handlers import (
+    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
+)
 
 
 def sig_join_backprop(
@@ -95,18 +97,12 @@ def sig_join_backprop(
     scalar_term = _infer_scalar_term(sig, dimension, degree)
     sig_len = sig_length(dimension, degree, scalar_term=scalar_term)
 
-    d_out_data = SigInputHandler(d_out, sig_len, "d_out")
+    d_out_data = SigInputHandler(d_out, sig_len, "d_out", allow_scalar_strip=True)
     sig_data = SigInputHandler(sig, sig_len, "sig")
     disp_data = SigInputHandler(displacement, dimension, "displacement")
 
-    if d_out_data.type_ != sig_data.type_ or sig_data.type_ != disp_data.type_:
-        raise ValueError("d_out, sig and displacement must all be numpy arrays or all torch tensors")
-    if d_out_data.dtype != sig_data.dtype or sig_data.dtype != disp_data.dtype:
-        raise ValueError("d_out, sig and displacement must have the same dtype")
-    if not (d_out_data.batch_shape == sig_data.batch_shape == disp_data.batch_shape):
-        raise ValueError("d_out, sig and displacement must have the same batch shape")
-    if d_out_data.device != sig_data.device or sig_data.device != disp_data.device:
-        raise ValueError("d_out, sig and displacement must be on the same device")
+    check_handlers_compatible(d_out_data, sig_data, "d_out and sig")
+    check_handlers_compatible(sig_data, disp_data, "sig and displacement")
 
     d_sig = SigOutputHandler(d_out_data, sig_len)
     d_disp = SigOutputHandler(d_out_data, dimension)
@@ -120,7 +116,8 @@ def sig_join_backprop(
             sig_data.data_ptr, disp_data.data_ptr,
             d_out_data.batch_size, dimension, degree, prepend, scalar_term, n_jobs)
     else:
-        err_code = CUSIG_SIG_JOIN_BACKPROP[d_out_data.dtype](
+        err_code = call_cuda(
+            CUSIG_SIG_JOIN_BACKPROP[d_out_data.dtype], d_out_data.torch_device,
             d_out_data.data_ptr, d_sig.data_ptr, d_disp.data_ptr,
             sig_data.data_ptr, disp_data.data_ptr,
             d_out_data.batch_size, dimension, degree, prepend, scalar_term)

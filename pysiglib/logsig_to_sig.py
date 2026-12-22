@@ -23,7 +23,7 @@ from .error_codes import err_msg
 from .dtypes import (CPSIG_LOGSIG_TO_SIG,
                      CUSIG_LOGSIG_TO_SIG)
 from .sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
-from .data_handlers import SigOutputHandler, SigInputHandler
+from .data_handlers import SigOutputHandler, SigInputHandler, call_cuda
 
 
 def logsig_to_sig(
@@ -116,7 +116,8 @@ def logsig_to_sig(
             data.data_ptr, result.data_ptr, data.batch_size,
             dimension, degree, time_aug, lead_lag, method, scalar_term, n_jobs)
     else:
-        err_code = CUSIG_LOGSIG_TO_SIG[data.dtype](
+        err_code = call_cuda(
+            CUSIG_LOGSIG_TO_SIG[data.dtype], data.torch_device,
             data.data_ptr, result.data_ptr, data.batch_size,
             aug_dimension, degree, method, scalar_term)
     if err_code:

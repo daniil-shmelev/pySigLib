@@ -22,7 +22,9 @@ from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
 from .dtypes import CPSIG_LOG_SIG_JOIN, CUSIG_LOG_SIG_JOIN
 from .sig_length import log_sig_length
-from .data_handlers import SigInputHandler, SigOutputHandler
+from .data_handlers import (
+    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
+)
 
 
 def log_sig_join(
@@ -95,14 +97,7 @@ def log_sig_join(
     logsig_data = SigInputHandler(log_sig, ls_len, "log_sig")
     disp_data = SigInputHandler(displacement, dimension, "displacement")
 
-    if logsig_data.type_ != disp_data.type_:
-        raise ValueError("log_sig and displacement must both be numpy arrays or both torch tensors")
-    if logsig_data.dtype != disp_data.dtype:
-        raise ValueError("log_sig and displacement must have the same dtype")
-    if logsig_data.batch_shape != disp_data.batch_shape:
-        raise ValueError("log_sig and displacement must have the same batch shape")
-    if logsig_data.device != disp_data.device:
-        raise ValueError("log_sig and displacement must be on the same device")
+    check_handlers_compatible(logsig_data, disp_data, "log_sig and displacement")
 
     result = SigOutputHandler(logsig_data, ls_len)
 
@@ -114,7 +109,8 @@ def log_sig_join(
             logsig_data.data_ptr, disp_data.data_ptr, result.data_ptr,
             logsig_data.batch_size, dimension, degree, n_jobs)
     else:
-        err_code = CUSIG_LOG_SIG_JOIN[logsig_data.dtype](
+        err_code = call_cuda(
+            CUSIG_LOG_SIG_JOIN[logsig_data.dtype], logsig_data.torch_device,
             logsig_data.data_ptr, disp_data.data_ptr, result.data_ptr,
             logsig_data.batch_size, dimension, degree)
     if err_code:

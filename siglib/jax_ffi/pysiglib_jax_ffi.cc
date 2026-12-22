@@ -1977,7 +1977,7 @@ ffi::Error SigKernelPdeCpu(
     bool return_grid, std::int64_t n_jobs,
     ffi::AnyBuffer gram, ffi::Result<ffi::AnyBuffer> out
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPdeCpuImpl<T>(dimension, dyadic_order_1, dyadic_order_2, return_grid, n_jobs, gram, out);
     });
@@ -1989,7 +1989,9 @@ ffi::Error SigKernelPdeBackpropCpu(
     ffi::AnyBuffer gram, ffi::AnyBuffer derivs, ffi::AnyBuffer k_grid,
     ffi::Result<ffi::AnyBuffer> out
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "k_grid", k_grid); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPdeBackpropCpuImpl<T>(dimension, dyadic_order_1, dyadic_order_2, return_grid, n_jobs, gram, derivs, k_grid, out);
     });
@@ -2000,7 +2002,8 @@ ffi::Error SigKernelPolyPdeCpu(
     std::int64_t n_jobs, ffi::AnyBuffer gram,
     ffi::Result<ffi::AnyBuffer> out, ffi::Result<ffi::AnyBuffer> state
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPolyPdeCpuImpl<T>(
             dimension, order, return_grid, n_jobs, gram, out, state);
@@ -2011,7 +2014,8 @@ ffi::Error BranchedSigKernelPolyPdeCpu(
     std::int64_t n_jobs, ffi::AnyBuffer gram,
     ffi::Result<ffi::AnyBuffer> out, ffi::Result<ffi::AnyBuffer> state
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPolyPdeCpuImpl<T>(
             dimension, depth, order, return_grid, n_jobs, gram, out, state);
@@ -2025,6 +2029,7 @@ ffi::Error SigKernelPolyPdeBackpropCpu(
 ) {
     if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty()) return InvalidArgument(msg);
     if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPolyPdeBackpropCpuImpl<T>(
             dimension, order, return_grid, n_jobs, gram, derivs, state, out);
@@ -2037,6 +2042,7 @@ ffi::Error BranchedSigKernelPolyPdeBackpropCpu(
 ) {
     if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty()) return InvalidArgument(msg);
     if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPolyPdeBackpropCpuImpl<T>(
             dimension, depth, order, return_grid, n_jobs, gram, derivs, state, out);
@@ -2049,7 +2055,7 @@ ffi::Error BranchedSigKernelPdeCpu(
     bool return_grid, std::int64_t n_jobs,
     ffi::AnyBuffer gram, ffi::Result<ffi::AnyBuffer> out
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPdeCpuImpl<T>(
             dimension, depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs, gram, out);
@@ -2065,6 +2071,7 @@ ffi::Error BranchedSigKernelPdeBackpropCpu(
 ) {
     if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty()) return InvalidArgument(msg);
     if (auto msg = ValidateSameFloatDtype("gram", gram, "k_stack", k_stack); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPdeBackpropCpuImpl<T>(
             dimension, depth, dyadic_order_1, dyadic_order_2,
@@ -2248,7 +2255,7 @@ ffi::Error SigKernelPdeCuda(cudaStream_t stream, std::int64_t dimension,
     std::int64_t dyadic_order_1, std::int64_t dyadic_order_2, bool return_grid,
     std::int64_t /*n_jobs*/,
     ffi::AnyBuffer gram, ffi::Result<ffi::AnyBuffer> out) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPdeCudaImpl<T>(stream, dimension, dyadic_order_1, dyadic_order_2, return_grid, gram, out);
     });
@@ -2259,7 +2266,9 @@ ffi::Error SigKernelPdeBackpropCuda(cudaStream_t stream, std::int64_t dimension,
     std::int64_t /*n_jobs*/,
     ffi::AnyBuffer gram, ffi::AnyBuffer derivs, ffi::AnyBuffer k_grid,
     ffi::Result<ffi::AnyBuffer> out) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "k_grid", k_grid); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPdeBackpropCudaImpl<T>(stream, dimension, dyadic_order_1, dyadic_order_2, return_grid, gram, derivs, k_grid, out);
     });
@@ -2270,7 +2279,9 @@ ffi::Error SigKernelPolyPdeCuda(
     bool return_grid, std::int64_t /*n_jobs*/, ffi::AnyBuffer gram,
     ffi::Result<ffi::AnyBuffer> out, ffi::Result<ffi::AnyBuffer> state
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty())
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty())
         return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPolyPdeCudaImpl<T>(
@@ -2282,7 +2293,9 @@ ffi::Error BranchedSigKernelPolyPdeCuda(
     bool return_grid, std::int64_t /*n_jobs*/, ffi::AnyBuffer gram,
     ffi::Result<ffi::AnyBuffer> out, ffi::Result<ffi::AnyBuffer> state
 ) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty())
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty())
         return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPolyPdeCudaImpl<T>(
@@ -2300,6 +2313,8 @@ ffi::Error SigKernelPolyPdeBackpropCuda(
         return InvalidArgument(msg);
     if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty())
         return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty())
+        return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return SigKernelPolyPdeBackpropCudaImpl<T>(
             stream, dimension, order, return_grid, gram, derivs, state, out);
@@ -2315,6 +2330,8 @@ ffi::Error BranchedSigKernelPolyPdeBackpropCuda(
         return InvalidArgument(msg);
     if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty())
         return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty())
+        return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPolyPdeBackpropCudaImpl<T>(
             stream, dimension, depth, order, return_grid, gram, derivs, state, out);
@@ -2325,7 +2342,7 @@ ffi::Error BranchedSigKernelPdeCuda(cudaStream_t stream, std::int64_t dimension,
     std::int64_t depth, std::int64_t dyadic_order_1, std::int64_t dyadic_order_2,
     bool return_grid, std::int64_t /*n_jobs*/,
     ffi::AnyBuffer gram, ffi::Result<ffi::AnyBuffer> out) {
-    if (auto msg = ValidateFloatBuffer("gram", gram); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPdeCudaImpl<T>(
             stream, dimension, depth, dyadic_order_1, dyadic_order_2, return_grid, gram, out);
@@ -2339,6 +2356,7 @@ ffi::Error BranchedSigKernelPdeBackpropCuda(cudaStream_t stream, std::int64_t di
     ffi::Result<ffi::AnyBuffer> out) {
     if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty()) return InvalidArgument(msg);
     if (auto msg = ValidateSameFloatDtype("gram", gram, "k_stack", k_stack); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         return BranchedSigKernelPdeBackpropCudaImpl<T>(
             stream, dimension, depth, dyadic_order_1, dyadic_order_2,
@@ -3926,7 +3944,7 @@ ffi::Error LogSigToSigCpu(
     std::int64_t dimension, std::int64_t degree, std::int64_t method, std::int64_t n_jobs,
     ffi::AnyBuffer log_sig, ffi::Result<ffi::AnyBuffer> out
 ) {
-    if (auto msg = ValidateFloatBuffer("log_sig", log_sig); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(log_sig), [&]<typename T>() -> ffi::Error {
         return LogSigToSigCpuImpl<T>(dimension, degree, method, n_jobs, log_sig, out);
     });
@@ -3936,7 +3954,8 @@ ffi::Error LogSigToSigBackpropCpu(
     std::int64_t dimension, std::int64_t degree, std::int64_t method, std::int64_t n_jobs,
     ffi::AnyBuffer log_sig, ffi::AnyBuffer cotangent, ffi::Result<ffi::AnyBuffer> out
 ) {
-    if (auto msg = ValidateFloatBuffer("log_sig", log_sig); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "cotangent", cotangent); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(log_sig), [&]<typename T>() -> ffi::Error {
         return LogSigToSigBackpropCpuImpl<T>(dimension, degree, method, n_jobs, log_sig, cotangent, out);
     });
@@ -3984,7 +4003,7 @@ ffi::Error LogSigToSigBackpropCudaImpl(
 ffi::Error LogSigToSigCuda(cudaStream_t stream, std::int64_t dimension, std::int64_t degree, std::int64_t method,
     std::int64_t /*n_jobs*/,
     ffi::AnyBuffer log_sig, ffi::Result<ffi::AnyBuffer> out) {
-    if (auto msg = ValidateFloatBuffer("log_sig", log_sig); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(log_sig), [&]<typename T>() -> ffi::Error {
         return LogSigToSigCudaImpl<T>(stream, dimension, degree, method, log_sig, out);
     });
@@ -3993,7 +4012,8 @@ ffi::Error LogSigToSigCuda(cudaStream_t stream, std::int64_t dimension, std::int
 ffi::Error LogSigToSigBackpropCuda(cudaStream_t stream, std::int64_t dimension, std::int64_t degree, std::int64_t method,
     std::int64_t /*n_jobs*/,
     ffi::AnyBuffer log_sig, ffi::AnyBuffer cotangent, ffi::Result<ffi::AnyBuffer> out) {
-    if (auto msg = ValidateFloatBuffer("log_sig", log_sig); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "cotangent", cotangent); !msg.empty()) return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "out", out); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(log_sig), [&]<typename T>() -> ffi::Error {
         return LogSigToSigBackpropCudaImpl<T>(stream, dimension, degree, method, log_sig, cotangent, out);
     });

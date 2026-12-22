@@ -157,6 +157,8 @@ def sig_combine(
         lead_lag: bool = False,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(sig1, torch.Tensor) or not isinstance(sig2, torch.Tensor):
+        return sig_combine_forward(sig1, sig2, dimension, degree, time_aug=time_aug, lead_lag=lead_lag, n_jobs=n_jobs)
     return SigCombine.apply(sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
 
@@ -211,6 +213,9 @@ def sig_coef(
         method = "ps",
         n_jobs: int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path, torch.Tensor):
+        return sig_coef_forward(path, words, time_aug=time_aug, lead_lag=lead_lag,
+                                end_time=end_time, prefixes=prefixes, method=method, n_jobs=n_jobs)
     save_prefixes = prefixes or method != "ps"
     coefs_ = SigCoef.apply(path, words, time_aug, lead_lag, end_time, n_jobs, method, save_prefixes)
     return _get_coef_from_prefixes(words, coefs_, prefixes) if save_prefixes else coefs_
@@ -242,6 +247,8 @@ def transform_path(
     end_time : float = 1.,
     n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path, torch.Tensor):
+        return transform_path_forward(path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
     return TransformPath.apply(path, time_aug, lead_lag, end_time, n_jobs)
 
 transform_path.__doc__ = transform_path_forward.__doc__
@@ -277,6 +284,8 @@ def sig_to_log_sig(
         method : int = 1,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(sig, torch.Tensor):
+        return sig_to_log_sig_forward(sig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag, method=method, n_jobs=n_jobs)
     return SigToLogSig.apply(sig, dimension, degree, time_aug, lead_lag, method, n_jobs)
 
 
@@ -455,6 +464,11 @@ def sig_kernel(
         return_grid: bool = False,
         normalize : bool = False
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path1, torch.Tensor) or not isinstance(path2, torch.Tensor):
+        return sig_kernel_forward(
+            path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     k = SigKernel.apply(path1, path2, dyadic_order, method, order, static_kernel,
@@ -530,6 +544,12 @@ def sig_kernel_gram(
         return_grid: bool = False,
         normalize : bool = False
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path1, torch.Tensor) or not isinstance(path2, torch.Tensor):
+        return sig_kernel_gram_forward(
+            path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
+            return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     gram = SigKernelGram.apply(path1, path2, dyadic_order, method, order,
@@ -609,6 +629,11 @@ def branched_sig_kernel(
         return_grid: bool = False,
         normalize: bool = False
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path1, torch.Tensor) or not isinstance(path2, torch.Tensor):
+        return branched_sig_kernel_forward(
+            path1, path2, depth, dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     k = BranchedSigKernel.apply(path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, return_grid)
@@ -684,6 +709,12 @@ def branched_sig_kernel_gram(
         return_grid: bool = False,
         normalize: bool = False
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path1, torch.Tensor) or not isinstance(path2, torch.Tensor):
+        return branched_sig_kernel_gram_forward(
+            path1, path2, depth, dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
+            return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     gram = BranchedSigKernelGram.apply(
@@ -715,8 +746,11 @@ def sig_score(
         n_jobs : int = 1,
         max_batch : int = -1
 ) -> Union[np.ndarray, torch.Tensor]:
-    check_type(sample, "sample", torch.Tensor)
-    check_type(y, "y", torch.Tensor)
+    if not isinstance(sample, torch.Tensor) or not isinstance(y, torch.Tensor):
+        return sig_score_forward(
+            sample, y, dyadic_order=dyadic_order, method=method, order=order, lam=lam,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
 
     batch_shape_y = tuple(y.shape[:-2])
     sample = _ensure_3d(sample)
@@ -754,6 +788,11 @@ def expected_sig_score(
         n_jobs : int = 1,
         max_batch : int = -1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
+        return expected_sig_score_forward(
+            sample1, sample2, dyadic_order=dyadic_order, method=method, order=order, lam=lam,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
     res = sig_score(sample1, sample2, dyadic_order=dyadic_order, method=method, order=order, lam=lam, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
     return res.mean().reshape(1)
 
@@ -773,6 +812,11 @@ def sig_mmd(
         n_jobs : int = 1,
         max_batch : int = -1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
+        return sig_mmd_forward(
+            sample1, sample2, dyadic_order=dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
     sample1 = _ensure_3d(sample1)
     sample2 = _ensure_3d(sample2)
 
@@ -803,6 +847,11 @@ def branched_sig_score(
     static_kernel=None, time_aug=False, lead_lag=False, end_time=1.0,
     n_jobs=1, max_batch=-1,
 ):
+    if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
+        return branched_sig_score_forward(
+            sample1, sample2, depth, dyadic_order=dyadic_order, method=method, order=order,
+            lam=lam, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
     return _branched_sig_score(
         branched_sig_kernel_gram, _as_tensor_safe, sample1, sample2, depth,
         dyadic_order=dyadic_order, method=method, order=order, lam=lam,
@@ -820,6 +869,11 @@ def expected_branched_sig_score(
     static_kernel=None, time_aug=False, lead_lag=False, end_time=1.0,
     n_jobs=1, max_batch=-1,
 ):
+    if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
+        return expected_branched_sig_score_forward(
+            sample1, sample2, depth, dyadic_order=dyadic_order, method=method, order=order,
+            lam=lam, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
     return branched_sig_score(
         sample1, sample2, depth, dyadic_order, method=method, order=order, lam=lam,
         static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
@@ -835,6 +889,11 @@ def branched_sig_mmd(
     static_kernel=None, time_aug=False, lead_lag=False, end_time=1.0,
     n_jobs=1, max_batch=-1,
 ):
+    if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
+        return branched_sig_mmd_forward(
+            sample1, sample2, depth, dyadic_order=dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
     return _branched_sig_mmd(
         branched_sig_kernel_gram, _as_tensor_safe, sample1, sample2, depth,
         dyadic_order=dyadic_order, method=method, order=order,
@@ -875,6 +934,9 @@ def log_sig_combine(
         lead_lag: bool = False,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(log_sig1, torch.Tensor) or not isinstance(log_sig2, torch.Tensor):
+        return log_sig_combine_forward(
+            log_sig1, log_sig2, dimension, degree, time_aug=time_aug, lead_lag=lead_lag, n_jobs=n_jobs)
     return LogSigCombine.apply(log_sig1, log_sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
 log_sig_combine.__doc__ = log_sig_combine_forward.__doc__
@@ -985,6 +1047,11 @@ def branched_sig(
         correction = None,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(path, torch.Tensor):
+        return branched_sig_forward(
+            path, degree, scalar_term=scalar_term, n_jobs=n_jobs,
+            time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
+            planar=planar, correction=correction)
     return BranchedSig.apply(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, n_jobs)
 
 branched_sig.__doc__ = branched_sig_forward.__doc__
@@ -1020,6 +1087,9 @@ def branched_sig_combine(
         planar: bool = False,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(bsig1, torch.Tensor) or not isinstance(bsig2, torch.Tensor):
+        return branched_sig_combine_forward(
+            bsig1, bsig2, dimension, degree, planar=planar, n_jobs=n_jobs)
     return BranchedSigCombine.apply(bsig1, bsig2, dimension, degree, planar, n_jobs)
 
 branched_sig_combine.__doc__ = branched_sig_combine_forward.__doc__
@@ -1062,6 +1132,10 @@ def branched_sig_to_log_sig(
         method: Optional[int] = None,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(bsig, torch.Tensor):
+        return branched_sig_to_log_sig_forward(
+            bsig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag,
+            planar=planar, method=method, n_jobs=n_jobs)
     method = _resolve_branched_log_sig_method(method, planar)
     if method == 3:
         raise ValueError(
@@ -1180,6 +1254,10 @@ def logsig_to_sig(
         scalar_term : bool = False,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(log_sig, torch.Tensor):
+        return logsig_to_sig_forward(
+            log_sig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag,
+            method=method, scalar_term=scalar_term, n_jobs=n_jobs)
     return LogSigToSig.apply(log_sig, dimension, degree, time_aug, lead_lag, method, scalar_term, n_jobs)
 
 logsig_to_sig.__doc__ = logsig_to_sig_forward.__doc__
@@ -1193,20 +1271,14 @@ def linear_sig(
         scalar_term : bool = False,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(displacement, torch.Tensor):
+        return linear_sig_forward(displacement, dimension, degree, scalar_term=scalar_term, n_jobs=n_jobs)
     # Delegate to sig() on a 2-point path [0, v] to reuse Sig's autograd.
-    if isinstance(displacement, torch.Tensor):
-        if displacement.shape[-1] != dimension:
-            raise ValueError(
-                f"displacement last-dim ({displacement.shape[-1]}) does not match dimension ({dimension})")
-        zeros = torch.zeros_like(displacement)
-        path = torch.stack([zeros, displacement], dim=-2)
-    else:
-        displacement = np.asarray(displacement)
-        if displacement.shape[-1] != dimension:
-            raise ValueError(
-                f"displacement last-dim ({displacement.shape[-1]}) does not match dimension ({dimension})")
-        zeros = np.zeros_like(displacement)
-        path = np.stack([zeros, displacement], axis=-2)
+    if displacement.shape[-1] != dimension:
+        raise ValueError(
+            f"displacement last-dim ({displacement.shape[-1]}) does not match dimension ({dimension})")
+    zeros = torch.zeros_like(displacement)
+    path = torch.stack([zeros, displacement], dim=-2)
     return sig(path, degree, scalar_term=scalar_term, n_jobs=n_jobs)
 
 linear_sig.__doc__ = linear_sig_forward.__doc__
@@ -1239,7 +1311,9 @@ def sig_join(
         prepend : bool = False,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
-    return SigJoin.apply(sig, displacement, dimension, degree, int(prepend), n_jobs)
+    if not isinstance(sig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
+        return sig_join_forward(sig, displacement, dimension, degree, prepend=prepend, n_jobs=n_jobs)
+    return SigJoin.apply(sig, displacement, dimension, degree, prepend, n_jobs)
 
 sig_join.__doc__ = sig_join_forward.__doc__
 
@@ -1269,6 +1343,8 @@ def log_sig_join(
         *,
         n_jobs : int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(log_sig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
+        return log_sig_join_forward(log_sig, displacement, dimension, degree, n_jobs=n_jobs)
     return LogSigJoin.apply(log_sig, displacement, dimension, degree, n_jobs)
 
 log_sig_join.__doc__ = log_sig_join_forward.__doc__
@@ -1307,7 +1383,7 @@ linear_branched_log_sig.__doc__ = linear_branched_log_sig_forward.__doc__
 
 def branched_sig_join(bsig, displacement, dimension: int, degree: int, *,
                       planar: bool = False, prepend: bool = False, n_jobs: int = 1):
-    if not isinstance(bsig, torch.Tensor):
+    if not isinstance(bsig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
         return branched_sig_join_forward(bsig, displacement, dimension, degree, planar=planar, prepend=prepend, n_jobs=n_jobs)
     check_type(prepend, "prepend", bool)
     scalar_term = _branched_join_scalar_term(bsig, displacement, dimension, degree, planar)
@@ -1340,7 +1416,7 @@ class BranchedLogSigJoin(torch.autograd.Function):
 
 def branched_log_sig_join(blogsig, displacement, dimension: int, degree: int, *,
                           prepend: bool = False, n_jobs: int = 1):
-    if not isinstance(blogsig, torch.Tensor):
+    if not isinstance(blogsig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
         return branched_log_sig_join_forward(blogsig, displacement, dimension, degree, prepend=prepend, n_jobs=n_jobs)
     return BranchedLogSigJoin.apply(blogsig, displacement, dimension, degree, prepend, n_jobs)
 

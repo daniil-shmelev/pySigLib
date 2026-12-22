@@ -24,7 +24,7 @@ from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
 from .dtypes import CPSIG_SIGNATURE, CPSIG_SIG_COMBINE, CUSIG_SIGNATURE, CUSIG_SIG_COMBINE
 from .sig_length import sig_length, aug_dim, _infer_scalar_term
-from .data_handlers import PathInputHandler, MultipleSigInputHandler, SigOutputHandler, CorrectionInputHandler
+from .data_handlers import PathInputHandler, MultipleSigInputHandler, SigOutputHandler, CorrectionInputHandler, call_cuda
 
 def sig_combine(
         sig1 : Union[np.ndarray, torch.Tensor],
@@ -117,7 +117,8 @@ def sig_combine(
             data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
             data.batch_size, aug_dimension, degree, scalar_term, n_jobs)
     else:
-        err_code = CUSIG_SIG_COMBINE[data.dtype](
+        err_code = call_cuda(
+            CUSIG_SIG_COMBINE[data.dtype], data.torch_device,
             data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
             data.batch_size, aug_dimension, degree, scalar_term)
     if err_code:
@@ -310,14 +311,13 @@ def sig(
             correction_data.data_ptr, correction_data.length,
             correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
     else:
-        with torch.cuda.device(data.path.device):
-            torch.cuda.current_stream(data.path.device).synchronize()
-            err_code = CUSIG_SIGNATURE[data.dtype](
-                data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_dimension, data.data_length, degree,
-                data.time_aug, data.lead_lag, data.end_time, scalar_term,
-                correction_data.data_ptr, correction_data.length,
-                correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
+        err_code = call_cuda(
+            CUSIG_SIGNATURE[data.dtype], data.torch_device,
+            data.data_ptr, result.data_ptr, data.batch_size,
+            data.data_dimension, data.data_length, degree,
+            data.time_aug, data.lead_lag, data.end_time, scalar_term,
+            correction_data.data_ptr, correction_data.length,
+            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
     if err_code:
         raise Exception(
             "Error in pysiglib.sig: " + err_msg(err_code, result.device))

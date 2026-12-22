@@ -24,7 +24,10 @@ from .dtypes import (CPSIG_SIG_TO_LOG_SIG_BACKPROP,
                      CUSIG_SIG_TO_LOG_SIG_BACKPROP,
                      CPSIG_LOG_SIG_FROM_PATH_BACKPROP, CUSIG_LOG_SIG_FROM_PATH_BACKPROP)
 from .sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
-from .data_handlers import SigOutputHandler, SigInputHandler, PathInputHandler, PathOutputHandler
+from .data_handlers import (
+    SigOutputHandler, SigInputHandler, PathInputHandler, PathOutputHandler,
+    check_handlers_compatible, call_cuda,
+)
 
 
 def sig_to_log_sig_backprop(
@@ -103,16 +106,16 @@ def sig_to_log_sig_backprop(
     check_type(lead_lag, "lead_lag", bool)
     check_type(method, "method", int)
     check_log_sig_method(method)
+    if method == 3:
+        raise ValueError("method=3 is not supported in sig_to_log_sig_backprop. Use log_sig_backprop instead.")
 
     aug_dimension = aug_dim(dimension, time_aug, lead_lag)
 
     sig_len = sig_length(dimension, degree, time_aug=time_aug, lead_lag=lead_lag, scalar_term=scalar_term)
     log_sig_len = log_sig_length(dimension, degree, time_aug=time_aug, lead_lag=lead_lag) if method else sig_length(dimension, degree, time_aug=time_aug, lead_lag=lead_lag, scalar_term=scalar_term)
     data = SigInputHandler(sig, sig_len, "sig")
-    derivs_data = SigInputHandler(log_sig_derivs, log_sig_len, "log_sig_derivs")
-
-    if data.dtype != derivs_data.dtype:
-        raise ValueError("sig and log_sig_derivs must have the same dtype")
+    derivs_data = SigInputHandler(log_sig_derivs, log_sig_len, "log_sig_derivs", allow_scalar_strip=(method == 0))
+    check_handlers_compatible(data, derivs_data, "sig and log_sig_derivs")
 
     result = SigOutputHandler(data, sig_len)
 
@@ -126,7 +129,8 @@ def sig_to_log_sig_backprop(
             data.batch_size, dimension, degree,
             time_aug, lead_lag, method, scalar_term, n_jobs)
     else:
-        err_code = CUSIG_SIG_TO_LOG_SIG_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_SIG_TO_LOG_SIG_BACKPROP[data.dtype], data.torch_device,
             data.data_ptr, result.data_ptr, derivs_data.data_ptr,
             data.batch_size, aug_dimension, degree, method, scalar_term)
     if err_code:
@@ -151,9 +155,7 @@ def _log_sig_from_path_backprop(
     data = PathInputHandler(path, False, False, 1.0, "path")
     ls_len = log_sig_length(data.data_dimension, degree)
     derivs_data = SigInputHandler(grad_output, ls_len, "grad_output")
-
-    if data.dtype != derivs_data.dtype:
-        raise ValueError("grad_output and path must have the same dtype")
+    check_handlers_compatible(data, derivs_data, "path and grad_output")
 
     result = PathOutputHandler(data.data_length, data.data_dimension, data)
 
@@ -165,7 +167,8 @@ def _log_sig_from_path_backprop(
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
             data.batch_size, data.data_length, data.data_dimension, degree, n_jobs)
     else:
-        err_code = CUSIG_LOG_SIG_FROM_PATH_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_LOG_SIG_FROM_PATH_BACKPROP[data.dtype], data.torch_device,
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
             data.batch_size, data.data_length, data.data_dimension, degree)
     if err_code:

@@ -17,7 +17,9 @@ import numpy as np
 import torch
 
 from .param_checks import check_type, check_type_multiple, check_non_neg, check_n_jobs
-from .data_handlers import SigInputHandler, SigOutputHandler
+from .data_handlers import (
+    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
+)
 from .branched_log_sig import branched_log_sig_length
 from .dtypes import (
     CPSIG_BRANCHED_LOG_SIG_JOIN, CUSIG_BRANCHED_LOG_SIG_JOIN,
@@ -37,19 +39,9 @@ def _join_inputs(blogsig, displacement, dimension, degree, prepend, n_jobs, deri
     inputs = [(blogsig, "blogsig", length), (displacement, "displacement", dimension)]
     if derivs is not None:
         inputs.append((derivs, "derivs", length))
-    data = []
-    for value, name, width in inputs:
-        check_type_multiple(value, name, (np.ndarray, torch.Tensor))
-        if value.ndim < 1 or value.shape[-1] != width:
-            raise ValueError(name + " must have shape (..., " + str(width) + ")")
-        item = SigInputHandler(value, width, name)
-        if isinstance(value, torch.Tensor):
-            item.device = str(value.device)
-        data.append(item)
+    data = [SigInputHandler(value, width, name) for value, name, width in inputs]
     for item in data[1:]:
-        for field in ("type_", "dtype", "device", "batch_shape"):
-            if getattr(item, field) != getattr(data[0], field):
-                raise ValueError("join inputs must have the same " + field)
+        check_handlers_compatible(data[0], item, "join inputs")
     if data[0].device != "cpu" and degree > 20:
         raise NotImplementedError("CUDA MKW BCH method supports degree at most 20")
     return data
@@ -81,7 +73,7 @@ def branched_log_sig_join(blogsig, displacement, dimension: int, degree: int, *,
     if logsig_data.device == "cpu":
         err_code = CPSIG_BRANCHED_LOG_SIG_JOIN[logsig_data.dtype](*args, n_jobs)
     else:
-        err_code = CUSIG_BRANCHED_LOG_SIG_JOIN[logsig_data.dtype](*args)
+        err_code = call_cuda(CUSIG_BRANCHED_LOG_SIG_JOIN[logsig_data.dtype], logsig_data.torch_device, *args)
     if err_code:
         raise Exception("Error in pysiglib.branched_log_sig_join: " + err_msg(err_code, result.device))
     return result.data
@@ -113,7 +105,7 @@ def branched_log_sig_join_backprop(derivs, blogsig, displacement, dimension: int
     if logsig_data.device == "cpu":
         err_code = CPSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP[logsig_data.dtype](*args, n_jobs)
     else:
-        err_code = CUSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP[logsig_data.dtype](*args)
+        err_code = call_cuda(CUSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP[logsig_data.dtype], logsig_data.torch_device, *args)
     if err_code:
         raise Exception("Error in pysiglib.branched_log_sig_join_backprop: " + err_msg(err_code, d_logsig.device))
     return d_logsig.data, d_disp.data

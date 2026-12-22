@@ -1,0 +1,598 @@
+# Copyright 2026 Daniil Shmelev
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# =========================================================================
+
+import numpy as np
+import pytest
+import torch
+
+import pysiglib
+import pysiglib.torch_api as torch_api
+from pysiglib.data_handlers import (
+    PathInputHandler,
+    ScalarInputHandler,
+    SigInputHandler,
+    SigOutputHandler,
+)
+from pysiglib.error_codes import err_msg
+from pysiglib.log_sig_backprop import _log_sig_from_path_backprop
+from conftest import DEVICES, CUDA_AVAILABLE, check_close, skip_no_cuda
+
+
+# =========================================================================
+# data_handlers & error_codes
+# =========================================================================
+
+def test_non_sig_inputs_reject_plus_one_width():
+    """SigInputHandler must not strip +1 width on non-signature inputs."""
+    d, deg = 2, 3
+    pysiglib.prepare_log_sig(d, deg, method=2)
+    pysiglib.prepare_log_sig(d, deg, method=3)
+    ls_len = pysiglib.log_sig_length(d, deg)
+
+    with pytest.raises(ValueError):
+        pysiglib.linear_sig(np.zeros((d + 1,), dtype=np.float64), d, deg)
+
+    sig = pysiglib.sig(np.zeros((4, d), dtype=np.float64), deg)
+    with pytest.raises(ValueError):
+        pysiglib.sig_join(sig, np.zeros((d + 1,), dtype=np.float64), d, deg)
+
+    ls = np.zeros((ls_len,), dtype=np.float64)
+    ls_plus1 = np.zeros((ls_len + 1,), dtype=np.float64)
+    with pytest.raises(ValueError):
+        pysiglib.log_sig_combine(ls_plus1, ls_plus1, d, deg)
+    with pytest.raises(ValueError):
+        pysiglib.log_sig_join(ls_plus1, np.zeros((d,), dtype=np.float64), d, deg)
+    with pytest.raises(ValueError):
+        pysiglib.log_sig_join(ls, np.zeros((d + 1,), dtype=np.float64), d, deg)
+    with pytest.raises(ValueError):
+        pysiglib.logsig_to_sig(ls_plus1, d, deg, method=2)
+
+    path = np.zeros((4, d), dtype=np.float64)
+    words = [(0,), (1,)]
+    coefs = pysiglib.sig_coef(path, words, prefixes=True)
+    bad_coefs = np.zeros((coefs.shape[-1] + 1,), dtype=np.float64)
+    with pytest.raises(ValueError):
+        pysiglib.sig_coef_backprop(path, words, bad_coefs, bad_coefs)
+
+    trees = [(0,), ((0,), 1)]
+    pysiglib.prepare_branched_sig_coef(d, trees)
+    bcoefs = pysiglib.branched_sig_coef(path, trees)
+    bad_bcoefs = np.zeros((bcoefs.shape[-1] + 1,), dtype=np.float64)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_coef_backprop(path, trees, bad_bcoefs, bad_bcoefs)
+
+
+def test_scalar_input_handler_rejects_unsupported_device():
+    meta_scalar = torch.empty((2,), dtype=torch.float64, device="meta")
+    with pytest.raises(ValueError, match="Unsupported torch device"):
+        ScalarInputHandler(meta_scalar, is_batch=True, data_name="derivs")
+
+
+def test_error_codes_handles_cuda_index_string_and_unknown_code():
+    msg_unknown = err_msg(999, "cpu")
+    assert "Unknown error (999)" in msg_unknown
+    msg_cuda_str = err_msg(5, "cuda:0")
+    assert "Could not find prepared cache" in msg_cuda_str
+    assert "(5)" in msg_cuda_str
+    msg_cuda_dev = err_msg(5, torch.device("cuda", 0))
+    assert "Could not find prepared cache" in msg_cuda_dev
+    if CUDA_AVAILABLE:
+        pysiglib.clear_cache(device="cuda")
+        with pytest.raises(Exception):
+            pysiglib.branched_sig(torch.zeros((3, 2), dtype=torch.float64, device="cuda:0"), 3)
+        assert "device='cuda'" in err_msg(5, "cuda:0")
+        assert "device='cuda'" in err_msg(5, torch.device("cuda", 0))
+
+
+@skip_no_cuda
+def test_handlers_preserve_torch_device_and_non_default_stream():
+    rng = np.random.default_rng(7)
+    x_np = rng.normal(size=(4, 8, 2))
+    y_np = rng.normal(size=(4, 8, 2))
+    dev = torch.device("cuda", 0)
+
+    # Handler device preservation
+    p = torch.tensor(x_np, dtype=torch.float64, device=dev)
+    ph = PathInputHandler(p, False, False, 1.0, "path")
+    assert ph.device == "cuda"
+    assert ph.torch_device == dev
+    out_h = SigOutputHandler(ph, 6)
+    assert out_h.data.device == dev
+    assert out_h.torch_device == dev
+
+    # Non-default CUDA stream synchronization across CUSIG callers
+    stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(stream):
+        px = torch.tensor(x_np, dtype=torch.float64, device=dev)
+        py = torch.tensor(y_np, dtype=torch.float64, device=dev)
+        px = px * 1.5 + 0.25
+        py = py * 0.75 - 0.1
+        s1 = pysiglib.sig(px, 3)
+        s2 = pysiglib.sig(py, 3)
+        sc = pysiglib.sig_combine(s1, s2, 2, 3)
+        tp = pysiglib.transform_path(px, time_aug=True)
+        sk = pysiglib.sig_kernel(px, py, dyadic_order=1)
+    stream.synchronize()
+
+    x_ref = x_np * 1.5 + 0.25
+    y_ref = y_np * 0.75 - 0.1
+    check_close(sc, pysiglib.sig_combine(pysiglib.sig(x_ref, 3), pysiglib.sig(y_ref, 3), 2, 3))
+    check_close(tp, pysiglib.transform_path(x_ref, time_aug=True))
+    check_close(sk, pysiglib.sig_kernel(x_ref, y_ref, dyadic_order=1))
+
+
+# =========================================================================
+# Backprop cross-input validation & empty-batch kernel shapes
+# =========================================================================
+
+def test_backprop_cross_input_validation():
+    rng = np.random.default_rng(11)
+    d, deg = 2, 3
+    pysiglib.prepare_log_sig(d, deg, method=1)
+    pysiglib.prepare_log_sig(d, deg, method=3)
+    pysiglib.prepare_branched_sig(d, deg)
+
+    path_np = rng.normal(size=(3, 5, d))
+    path_t64 = torch.tensor(path_np, dtype=torch.float64)
+    path_t32 = torch.tensor(path_np, dtype=torch.float32)
+
+    sig_np = pysiglib.sig(path_np, deg)
+    sig_t64 = torch.tensor(sig_np, dtype=torch.float64)
+    sig_t32 = torch.tensor(sig_np, dtype=torch.float32)
+    ls_np = pysiglib.sig_to_log_sig(sig_np, d, deg, method=1)
+    ls_t64 = torch.tensor(ls_np, dtype=torch.float64)
+    ls_t32 = torch.tensor(ls_np, dtype=torch.float32)
+
+    # logsig_to_sig_backprop: type / dtype / batch_shape mismatches
+    with pytest.raises(ValueError):
+        pysiglib.logsig_to_sig_backprop(ls_np, sig_t64, d, deg, method=1)
+    with pytest.raises(ValueError):
+        pysiglib.logsig_to_sig_backprop(ls_t64, sig_t32, d, deg, method=1)
+    with pytest.raises(ValueError):
+        pysiglib.logsig_to_sig_backprop(ls_t64, sig_t64[:2], d, deg, method=1)
+
+    # sig_to_log_sig_backprop: method=3, type / batch_shape mismatches
+    with pytest.raises(ValueError):
+        pysiglib.sig_to_log_sig_backprop(sig_t64, ls_t64, d, deg, method=3)
+    with pytest.raises(ValueError):
+        pysiglib.sig_to_log_sig_backprop(sig_np, ls_t64, d, deg, method=1)
+    with pytest.raises(ValueError):
+        pysiglib.sig_to_log_sig_backprop(sig_t64, ls_t64[:2], d, deg, method=1)
+
+    # _log_sig_from_path_backprop: type / batch_shape mismatches
+    ls3_np = pysiglib.log_sig(path_np, deg, method=3)
+    ls3_t64 = torch.tensor(ls3_np, dtype=torch.float64)
+    with pytest.raises(ValueError):
+        _log_sig_from_path_backprop(ls3_np, path_t64, deg)
+    with pytest.raises(ValueError):
+        _log_sig_from_path_backprop(ls3_t64[:2], path_t64, deg)
+
+    # sig_backprop: batch_shape mismatch must raise even when path batch_size == 0
+    empty_path = np.empty((0, 5, d), dtype=np.float64)
+    with pytest.raises(ValueError):
+        pysiglib.sig_backprop(empty_path, sig_np, sig_np, deg)
+
+    # branched_sig_backprop: type / dtype / batch_shape mismatches (incl. empty batch)
+    bsig_np = pysiglib.branched_sig(path_np, deg)
+    bsig_t64 = torch.tensor(bsig_np, dtype=torch.float64)
+    bsig_t32 = torch.tensor(bsig_np, dtype=torch.float32)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_backprop(path_np, bsig_t64, bsig_t64, deg)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_backprop(path_t64, bsig_t32, bsig_t32, deg)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_backprop(path_t64, bsig_t64[:2], bsig_t64[:2], deg)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_backprop(empty_path, bsig_np, bsig_np, deg)
+
+    # sig_coef_backprop: numpy/torch mismatch
+    words = [(0,), (0, 1)]
+    coefs_np = pysiglib.sig_coef(path_np, words, prefixes=False)
+    with pytest.raises(ValueError):
+        pysiglib.sig_coef_backprop(path_t64, words, coefs_np, coefs_np)
+
+    # sig_kernel_backprop: dtype, return_grid shape, k_grid validation
+    y_t64 = torch.tensor(rng.normal(size=(3, 5, d)), dtype=torch.float64)
+    derivs_t32 = torch.ones((3,), dtype=torch.float32)
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel_backprop(derivs_t32, path_t64, y_t64, dyadic_order=1)
+    bad_grid_derivs = torch.ones((3, 4, 4), dtype=torch.float64)
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel_backprop(bad_grid_derivs, path_t64, y_t64, dyadic_order=1, return_grid=True)
+    good_k_grid = pysiglib.sig_kernel(path_t64, y_t64, dyadic_order=1, return_grid=True)
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel_backprop(
+            torch.ones((3,), dtype=torch.float64), path_t64, y_t64,
+            dyadic_order=1, k_grid=good_k_grid.to(torch.float32))
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel_backprop(
+            torch.ones((3,), dtype=torch.float64), path_t64, y_t64,
+            dyadic_order=1, k_grid=good_k_grid.numpy())
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel_backprop(
+            torch.ones((3,), dtype=torch.float64), path_t64, y_t64,
+            dyadic_order=1, k_grid=bad_grid_derivs)
+
+    # branched_sig_kernel_backprop: derivs dtype, k_stack dtype
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_kernel_backprop(derivs_t32, path_t64, y_t64, depth=2, dyadic_order=0)
+    bad_k_stack = torch.ones((3, 3, 5, 5), dtype=torch.float32)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_kernel_backprop(
+            torch.ones((3,), dtype=torch.float64), path_t64, y_t64,
+            depth=2, dyadic_order=0, k_stack=bad_k_stack)
+
+
+@skip_no_cuda
+def test_backprop_rejects_cpu_cuda_mismatch():
+    d, deg = 2, 3
+    pysiglib.prepare_log_sig(d, deg, method=1)
+    pysiglib.prepare_log_sig(d, deg, method=3)
+    pysiglib.prepare_branched_sig(d, deg)
+
+    path_cpu = torch.randn((2, 5, d), dtype=torch.float64, device="cpu")
+    sig_cpu = pysiglib.sig(path_cpu, deg)
+    ls_cpu = pysiglib.sig_to_log_sig(sig_cpu, d, deg, method=1)
+    bsig_cpu = pysiglib.branched_sig(path_cpu, deg)
+
+    with pytest.raises(ValueError):
+        pysiglib.logsig_to_sig_backprop(ls_cpu, sig_cpu.cuda(), d, deg, method=1)
+    with pytest.raises(ValueError):
+        pysiglib.sig_to_log_sig_backprop(sig_cpu, ls_cpu.cuda(), d, deg, method=1)
+    with pytest.raises(ValueError):
+        _log_sig_from_path_backprop(ls_cpu.cuda(), path_cpu, deg)
+    with pytest.raises(ValueError):
+        pysiglib.branched_sig_backprop(path_cpu, bsig_cpu.cuda(), bsig_cpu.cuda(), deg)
+
+
+@pytest.mark.parametrize("time_aug", [False, True])
+@pytest.mark.parametrize("lead_lag", [False, True])
+def test_empty_batch_kernel_backprop_preserves_original_path_shape(time_aug, lead_lag):
+    x = np.empty((0, 5, 2), dtype=np.float64)
+    y = np.empty((0, 6, 2), dtype=np.float64)
+    derivs = np.empty((0,), dtype=np.float64)
+
+    ld, rd = pysiglib.sig_kernel_backprop(
+        derivs, x, y, dyadic_order=0, time_aug=time_aug, lead_lag=lead_lag,
+        left_deriv=True, right_deriv=True,
+    )
+    assert ld.shape == (0, 5, 2)
+    assert rd.shape == (0, 6, 2)
+
+    bld, brd = pysiglib.branched_sig_kernel_backprop(
+        derivs, x, y, depth=2, dyadic_order=0, time_aug=time_aug, lead_lag=lead_lag,
+        left_deriv=True, right_deriv=True,
+    )
+    assert bld.shape == (0, 5, 2)
+    assert brd.shape == (0, 6, 2)
+
+
+# =========================================================================
+# branched_sig_kernel_gram asymmetric dyadic_order & stream index bounds
+# =========================================================================
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_branched_sig_kernel_gram_asymmetric_dyadic_order_not_mirrored(device):
+    rng = np.random.default_rng(19)
+    x_np = rng.normal(scale=0.3, size=(3, 6, 2))
+    x = torch.tensor(x_np, dtype=torch.float64, device=device)
+
+    gram_same_obj = pysiglib.branched_sig_kernel_gram(x, x, depth=2, dyadic_order=(0, 2))
+    gram_distinct = pysiglib.branched_sig_kernel_gram(x, x.clone(), depth=2, dyadic_order=(0, 2))
+    check_close(gram_same_obj, gram_distinct)
+
+
+def test_streams_reject_negative_relative_end_and_high_start_indices():
+    rng = np.random.default_rng(23)
+    d, deg = 2, 2
+    pysiglib.prepare_log_sig(d, deg, method=2)
+    pysiglib.prepare_log_sig(d, deg, method=3)
+    pysiglib.prepare_branched_sig(d, deg)
+
+    pts = rng.normal(size=(6, d))
+    streams = [
+        pysiglib.SigStream(d, deg),
+        pysiglib.LogSigStream(d, deg, method=2),
+        pysiglib.BranchedSigStream(d, deg),
+    ]
+    for st in streams:
+        for p in pts:
+            st.push(p)
+        st.pop_front()
+        st.pop_front()
+        # Valid retained absolute indices are now [2, 5]
+        with pytest.raises(IndexError):
+            st.sig(2, 1)  # ei == -1 (previously wrapped around!)
+        with pytest.raises(IndexError):
+            st.sig(2, 0)  # ei == -2
+        with pytest.raises(IndexError):
+            st.sig(6, 5)  # si >= len
+        with pytest.raises(IndexError):
+            st.sig(1, 5)  # si < 0
+        # Valid query still works
+        _ = st.sig(2, 5)
+
+
+# =========================================================================
+# torch_api NumPy preservation
+# =========================================================================
+
+def test_torch_api_preserves_numpy_outputs():
+    rng = np.random.default_rng(31)
+    d, deg = 2, 2
+    pysiglib.prepare_log_sig(d, deg, method=1)
+    pysiglib.prepare_log_sig(d, deg, method=2)
+    pysiglib.prepare_log_sig(d, deg, method=3)
+    pysiglib.prepare_branched_sig(d, deg)
+    pysiglib.prepare_branched_sig(d, deg, planar=True)
+    pysiglib.prepare_branched_log_sig(d, deg, method=0)
+    pysiglib.prepare_branched_log_sig(d, deg, method=3, planar=True)
+    trees = [(0,), ((0,), 1)]
+    pysiglib.prepare_branched_sig_coef(d, trees)
+
+    x = rng.normal(scale=0.3, size=(3, 5, d))
+    y = rng.normal(scale=0.3, size=(3, 5, d))
+    disp = rng.normal(scale=0.3, size=(3, d))
+
+    s1 = torch_api.sig(x, deg)
+    s2 = torch_api.sig(y, deg)
+    assert isinstance(s1, np.ndarray)
+    check_close(s1, pysiglib.sig(x, deg))
+
+    sc = torch_api.sig_combine(s1, s2, d, deg)
+    assert isinstance(sc, np.ndarray)
+    check_close(sc, pysiglib.sig_combine(s1, s2, d, deg))
+
+    coef = torch_api.sig_coef(x, [(0,), (0, 1)])
+    assert isinstance(coef, np.ndarray)
+    check_close(coef, pysiglib.sig_coef(x, [(0,), (0, 1)]))
+
+    tp = torch_api.transform_path(x, time_aug=True)
+    assert isinstance(tp, np.ndarray)
+    check_close(tp, pysiglib.transform_path(x, time_aug=True))
+
+    ls = torch_api.sig_to_log_sig(s1, d, deg, method=2)
+    ls2 = torch_api.sig_to_log_sig(s2, d, deg, method=2)
+    assert isinstance(ls, np.ndarray)
+    check_close(ls, pysiglib.sig_to_log_sig(s1, d, deg, method=2))
+
+    for m in (0, 1, 2, 3):
+        ls_m = torch_api.log_sig(x, deg, method=m)
+        assert isinstance(ls_m, np.ndarray)
+        check_close(ls_m, pysiglib.log_sig(x, deg, method=m))
+
+    lsc = torch_api.log_sig_combine(ls, ls2, d, deg)
+    assert isinstance(lsc, np.ndarray)
+    check_close(lsc, pysiglib.log_sig_combine(ls, ls2, d, deg))
+
+    s_rec = torch_api.logsig_to_sig(ls, d, deg, method=2)
+    assert isinstance(s_rec, np.ndarray)
+    check_close(s_rec, pysiglib.logsig_to_sig(ls, d, deg, method=2))
+
+    lin_s = torch_api.linear_sig(disp, d, deg)
+    assert isinstance(lin_s, np.ndarray)
+    check_close(lin_s, pysiglib.linear_sig(disp, d, deg))
+
+    for prepend in (False, True):
+        sj = torch_api.sig_join(s1, disp, d, deg, prepend=prepend)
+        assert isinstance(sj, np.ndarray)
+        check_close(sj, pysiglib.sig_join(s1, disp, d, deg, prepend=prepend))
+
+    lsj = torch_api.log_sig_join(ls, disp, d, deg)
+    assert isinstance(lsj, np.ndarray)
+    check_close(lsj, pysiglib.log_sig_join(ls, disp, d, deg))
+
+    sk = torch_api.sig_kernel(x, y, dyadic_order=0)
+    assert isinstance(sk, np.ndarray)
+    check_close(sk, pysiglib.sig_kernel(x, y, dyadic_order=0))
+
+    skg = torch_api.sig_kernel_gram(x, y, dyadic_order=0)
+    assert isinstance(skg, np.ndarray)
+    check_close(skg, pysiglib.sig_kernel_gram(x, y, dyadic_order=0))
+
+    ss = torch_api.sig_score(x, y, dyadic_order=0)
+    assert isinstance(ss, np.ndarray)
+    check_close(ss, pysiglib.sig_score(x, y, dyadic_order=0))
+
+    ess = torch_api.expected_sig_score(x, y, dyadic_order=0)
+    assert isinstance(ess, np.ndarray)
+    check_close(ess, pysiglib.expected_sig_score(x, y, dyadic_order=0))
+
+    mmd = torch_api.sig_mmd(x, y, dyadic_order=0)
+    assert isinstance(mmd, np.ndarray)
+    check_close(mmd, pysiglib.sig_mmd(x, y, dyadic_order=0))
+
+    bs1 = torch_api.branched_sig(x, deg)
+    bs2 = torch_api.branched_sig(y, deg)
+    assert isinstance(bs1, np.ndarray)
+    check_close(bs1, pysiglib.branched_sig(x, deg))
+
+    bsc = torch_api.branched_sig_combine(bs1, bs2, d, deg)
+    assert isinstance(bsc, np.ndarray)
+    check_close(bsc, pysiglib.branched_sig_combine(bs1, bs2, d, deg))
+
+    bcoef = torch_api.branched_sig_coef(x, trees)
+    assert isinstance(bcoef, np.ndarray)
+    check_close(bcoef, pysiglib.branched_sig_coef(x, trees))
+
+    bls = torch_api.branched_sig_to_log_sig(bs1, d, deg, method=0)
+    assert isinstance(bls, np.ndarray)
+    check_close(bls, pysiglib.branched_sig_to_log_sig(bs1, d, deg, method=0))
+
+    bls3 = torch_api.branched_log_sig(x, deg, planar=True, method=3)
+    assert isinstance(bls3, np.ndarray)
+    check_close(bls3, pysiglib.branched_log_sig(x, deg, planar=True, method=3))
+
+    bsk = torch_api.branched_sig_kernel(x, y, depth=2, dyadic_order=0)
+    assert isinstance(bsk, np.ndarray)
+    check_close(bsk, pysiglib.branched_sig_kernel(x, y, depth=2, dyadic_order=0))
+
+    bskg = torch_api.branched_sig_kernel_gram(x, y, depth=2, dyadic_order=0)
+    assert isinstance(bskg, np.ndarray)
+    check_close(bskg, pysiglib.branched_sig_kernel_gram(x, y, depth=2, dyadic_order=0))
+
+    bss = torch_api.branched_sig_score(x, y, depth=2, dyadic_order=0)
+    assert isinstance(bss, np.ndarray)
+    check_close(bss, pysiglib.branched_sig_score(x, y, depth=2, dyadic_order=0))
+
+    ebss = torch_api.expected_branched_sig_score(x, y, depth=2, dyadic_order=0)
+    assert isinstance(ebss, np.ndarray)
+    check_close(ebss, pysiglib.expected_branched_sig_score(x, y, depth=2, dyadic_order=0))
+
+    bmmd = torch_api.branched_sig_mmd(x, y, depth=2, dyadic_order=0)
+    assert isinstance(bmmd, np.ndarray)
+    check_close(bmmd, pysiglib.branched_sig_mmd(x, y, depth=2, dyadic_order=0))
+
+    # Mixed numpy + torch must raise ValueError cleanly
+    with pytest.raises(ValueError):
+        torch_api.sig_combine(torch.tensor(s1), s2, d, deg)
+    with pytest.raises(ValueError):
+        torch_api.sig_join(torch.tensor(s1), disp, d, deg)
+    with pytest.raises(ValueError):
+        torch_api.branched_sig_join(torch.tensor(bs1), disp, d, deg)
+
+
+# =========================================================================
+# JAX static kernels, StaticKernel contract, 4D+ batches, branched vmap
+# =========================================================================
+
+@pytest.mark.skipif(not pysiglib.BUILT_WITH_JAX_FFI, reason="pysiglib built without JAX FFI")
+def test_jax_static_kernels_contract_validation_and_4d_batches():
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    import pysiglib.jax_api as jax_api
+
+    # Constructor validation
+    with pytest.raises(ValueError):
+        jax_api.ScaledLinearKernel(scale=-1.0)
+    with pytest.raises(ValueError):
+        jax_api.RBFKernel(sigma=0.0)
+    with pytest.raises(ValueError):
+        jax_api.PolynomialKernel(degree=-1.0)
+    with pytest.raises(ValueError):
+        jax_api.PolynomialKernel(scale=-0.5)
+    with pytest.raises(ValueError):
+        jax_api.Matern12Kernel(sigma=-1.0)
+    with pytest.raises(ValueError):
+        jax_api.Matern32Kernel(sigma=0.0)
+    with pytest.raises(ValueError):
+        jax_api.Matern52Kernel(sigma=0.0)
+    with pytest.raises(ValueError):
+        jax_api.RationalQuadraticKernel(sigma=0.0, alpha=1.0)
+    with pytest.raises(ValueError):
+        jax_api.RationalQuadraticKernel(sigma=1.0, alpha=0.0)
+
+    kernels = [
+        jax_api.LinearKernel(),
+        jax_api.ScaledLinearKernel(scale=1.5),
+        jax_api.RBFKernel(sigma=1.2),
+        jax_api.PolynomialKernel(degree=2.0, gamma=1.0, scale=0.5),
+        jax_api.Matern12Kernel(sigma=1.0),
+        jax_api.Matern32Kernel(sigma=1.0),
+        jax_api.Matern52Kernel(sigma=1.0),
+        jax_api.RationalQuadraticKernel(sigma=1.0, alpha=2.0),
+    ]
+    for k in kernels:
+        assert isinstance(k, jax_api.StaticKernel)
+
+    rng = np.random.default_rng(41)
+    x4d = jnp.asarray(rng.normal(scale=0.3, size=(2, 3, 5, 2)), dtype=jnp.float32)
+    y4d = jnp.asarray(rng.normal(scale=0.3, size=(2, 3, 6, 2)), dtype=jnp.float32)
+    x3d = x4d.reshape((6, 5, 2))
+    y3d = y4d.reshape((6, 6, 2))
+
+    # Direct kernel evaluation on 4D matches reshaped 3D
+    for k in kernels:
+        g4 = k(x4d, y4d)
+        g3 = k(x3d, y3d).reshape((2, 3, 4, 5))
+        np.testing.assert_allclose(np.asarray(g4), np.asarray(g3), atol=1e-5, rtol=1e-5)
+
+    # Non-integer PolynomialKernel with negative base values produces finite values & grads
+    poly_frac = jax_api.PolynomialKernel(degree=2.5, gamma=-5.0, scale=1.0)
+    val_poly, grad_poly = jax.value_and_grad(
+        lambda a: jnp.sum(poly_frac(a, y3d))
+    )(x3d)
+    assert np.isfinite(np.asarray(val_poly))
+    assert np.all(np.isfinite(np.asarray(grad_poly)))
+
+    # sig_kernel & branched_sig_kernel on 4D batches (forward + grad)
+    rbf = jax_api.RBFKernel(sigma=1.0)
+    k4 = jax_api.sig_kernel(x4d, y4d, dyadic_order=0, static_kernel=rbf)
+    k3 = jax_api.sig_kernel(x3d, y3d, dyadic_order=0, static_kernel=rbf).reshape((2, 3))
+    np.testing.assert_allclose(np.asarray(k4), np.asarray(k3), atol=1e-5, rtol=1e-5)
+
+    g4 = jax.grad(lambda a: jnp.sum(jax_api.sig_kernel(a, y4d, dyadic_order=0, static_kernel=rbf)))(x4d)
+    g3 = jax.grad(lambda a: jnp.sum(jax_api.sig_kernel(a, y3d, dyadic_order=0, static_kernel=rbf)))(x3d).reshape(x4d.shape)
+    np.testing.assert_allclose(np.asarray(g4), np.asarray(g3), atol=1e-4, rtol=1e-4)
+
+    bk4 = jax_api.branched_sig_kernel(x4d, y4d, depth=2, dyadic_order=0, static_kernel=rbf)
+    bk3 = jax_api.branched_sig_kernel(x3d, y3d, depth=2, dyadic_order=0, static_kernel=rbf).reshape((2, 3))
+    np.testing.assert_allclose(np.asarray(bk4), np.asarray(bk3), atol=1e-5, rtol=1e-5)
+
+    # Custom subclass of jax_api.StaticKernel works with jit and grad
+    class ScaledDotKernel(jax_api.StaticKernel):
+        def __call__(self, x, y):
+            dx = jnp.diff(x, axis=-2)
+            dy = jnp.diff(y, axis=-2)
+            return 2.0 * jnp.matmul(dx, jnp.swapaxes(dy, -2, -1))
+
+    custom_k = ScaledDotKernel()
+    val_custom = jax.jit(lambda a, b: jax_api.sig_kernel(a, b, dyadic_order=0, static_kernel=custom_k))(x4d, y4d)
+    ref_custom = jax_api.sig_kernel(x4d, y4d, dyadic_order=0, static_kernel=jax_api.ScaledLinearKernel(scale=np.sqrt(2.0)))
+    np.testing.assert_allclose(np.asarray(val_custom), np.asarray(ref_custom), atol=1e-5, rtol=1e-5)
+    grad_custom = jax.grad(lambda a: jnp.sum(jax_api.sig_kernel(a, y4d, dyadic_order=0, static_kernel=custom_k)))(x4d)
+    assert grad_custom.shape == x4d.shape
+    assert np.all(np.isfinite(np.asarray(grad_custom)))
+
+    # Passing PyTorch pysiglib.StaticKernel to jax_api raises helpful TypeError
+    with pytest.raises(TypeError, match="PyTorch"):
+        jax_api.sig_kernel(x3d, y3d, dyadic_order=0, static_kernel=pysiglib.RBFKernel(sigma=1.0))
+    with pytest.raises(TypeError, match="PyTorch"):
+        jax_api.branched_sig_kernel(x3d, y3d, depth=2, dyadic_order=0, static_kernel=pysiglib.RBFKernel(sigma=1.0))
+
+
+@pytest.mark.skipif(not pysiglib.BUILT_WITH_JAX_FFI, reason="pysiglib built without JAX FFI")
+def test_jax_vmap_branched_sig_and_coef_with_correction():
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    import pysiglib.jax_api as jax_api
+
+    d, deg = 2, 3
+    trees = [(0,), ((0,), 1), (((0,), 0), 1)]
+    device = "cuda" if jax.default_backend() == "gpu" else "cpu"
+    pysiglib.prepare_branched_sig(d, deg, device=device)
+    pysiglib.prepare_branched_sig_coef(d, trees, device=device)
+
+    rng = np.random.default_rng(53)
+    paths = jnp.asarray(rng.normal(scale=0.3, size=(4, 6, d)), dtype=jnp.float32)
+    corr = jnp.asarray(rng.normal(scale=0.1, size=(d * d,)), dtype=jnp.float32)
+
+    # branched_sig: vmap over batch with broadcast correction (forward + grad)
+    vmapped = jax.vmap(lambda p: jax_api.branched_sig(p, deg, correction=corr))(paths)
+    batched = jax_api.branched_sig(paths, deg, correction=corr)
+    np.testing.assert_allclose(np.asarray(vmapped), np.asarray(batched), atol=1e-4, rtol=1e-4)
+
+    g_vmap = jax.grad(lambda ps: jnp.sum(jax.vmap(lambda p: jax_api.branched_sig(p, deg, correction=corr))(ps)))(paths)
+    g_batch = jax.grad(lambda ps: jnp.sum(jax_api.branched_sig(ps, deg, correction=corr)))(paths)
+    np.testing.assert_allclose(np.asarray(g_vmap), np.asarray(g_batch), atol=1e-4, rtol=1e-4)
+
+    # branched_sig_coef: vmap over batch with broadcast correction (forward + grad)
+    c_vmapped = jax.vmap(lambda p: jax_api.branched_sig_coef(p, trees, correction=corr))(paths)
+    c_batched = jax_api.branched_sig_coef(paths, trees, correction=corr)
+    np.testing.assert_allclose(np.asarray(c_vmapped), np.asarray(c_batched), atol=1e-4, rtol=1e-4)
+
+    cg_vmap = jax.grad(lambda ps: jnp.sum(jax.vmap(lambda p: jax_api.branched_sig_coef(p, trees, correction=corr))(ps)))(paths)
+    cg_batch = jax.grad(lambda ps: jnp.sum(jax_api.branched_sig_coef(ps, trees, correction=corr)))(paths)
+    np.testing.assert_allclose(np.asarray(cg_vmap), np.asarray(cg_batch), atol=1e-4, rtol=1e-4)

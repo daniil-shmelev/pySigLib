@@ -23,7 +23,10 @@ from .error_codes import err_msg
 from .dtypes import (CPSIG_LOGSIG_TO_SIG_BACKPROP,
                      CUSIG_LOGSIG_TO_SIG_BACKPROP)
 from .sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
-from .data_handlers import SigOutputHandler, SigInputHandler
+from .data_handlers import (
+    SigOutputHandler, SigInputHandler,
+    check_handlers_compatible, call_cuda,
+)
 
 
 def logsig_to_sig_backprop(
@@ -91,7 +94,8 @@ def logsig_to_sig_backprop(
         input_len = log_sig_length(aug_dimension, degree)
     sig_len = sig_length(aug_dimension, degree, scalar_term=scalar_term)
     data = SigInputHandler(log_sig, input_len, "log_sig")
-    derivs_data = SigInputHandler(sig_derivs, sig_len, "sig_derivs")
+    derivs_data = SigInputHandler(sig_derivs, sig_len, "sig_derivs", allow_scalar_strip=True)
+    check_handlers_compatible(data, derivs_data, "log_sig and sig_derivs")
     result = SigOutputHandler(data, input_len)
 
     if data.batch_size == 0:
@@ -104,7 +108,8 @@ def logsig_to_sig_backprop(
             data.batch_size, dimension, degree,
             time_aug, lead_lag, method, scalar_term, n_jobs)
     else:
-        err_code = CUSIG_LOGSIG_TO_SIG_BACKPROP[data.dtype](
+        err_code = call_cuda(
+            CUSIG_LOGSIG_TO_SIG_BACKPROP[data.dtype], data.torch_device,
             data.data_ptr, result.data_ptr, derivs_data.data_ptr,
             data.batch_size, aug_dimension, degree, method, scalar_term)
     if err_code:

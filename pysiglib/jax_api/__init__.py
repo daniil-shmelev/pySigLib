@@ -50,9 +50,10 @@ from ..branched_log_sig import branched_log_sig_length, prepare_branched_log_sig
 from ..branched_sig_coef import extract_branched_sig_coef, prepare_branched_sig_coef
 from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX, BUILT_WITH_JAX_FFI
 
-# ``Context`` / ``StaticKernel`` are shared with the base API - users writing
-# custom kernels inherit from the same ABC in both environments.
-from ..static_kernels import Context, StaticKernel
+# ``Context`` is shared with the base API for API parity; ``StaticKernel`` is
+# JAX-native (``__call__(self, x, y) -> gram``; autodiff handles gradients).
+from ..static_kernels import Context
+from .static_kernels_jax import StaticKernel
 
 from ..streams import (
     SigStream as _SigStream,

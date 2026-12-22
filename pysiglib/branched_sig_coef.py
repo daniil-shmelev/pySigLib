@@ -19,7 +19,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .data_handlers import CorrectionInputHandler, PathInputHandler, SigInputHandler, SigOutputHandler
+from .data_handlers import CorrectionInputHandler, PathInputHandler, SigInputHandler, SigOutputHandler, call_cuda
 from .dtypes import CPSIG_BRANCHED_SIG_COEF, CUSIG_BRANCHED_SIG_COEF
 from .error_codes import err_msg
 from .load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
@@ -323,7 +323,8 @@ def branched_sig_coef(
             correction_data.batch_stride, correction_data.segment_stride,
         )
     else:
-        err_code = CUSIG_BRANCHED_SIG_COEF[data.dtype](
+        err_code = call_cuda(
+            CUSIG_BRANCHED_SIG_COEF[data.dtype], data.torch_device,
             data.data_ptr, result.data_ptr, tree_data_ptr, len(tree_data),
             data.batch_size, data.data_dimension, data.data_length, degree,
             data.time_aug, data.lead_lag, data.end_time, planar,
