@@ -1,10 +1,14 @@
-# CPU-only JAX FFI shared library. Built from the shared source
-# pysiglib_jax_ffi.cc with PYSIGLIB_JAX_WITH_CUDA undefined so the existing
-# #ifdef guards exclude all CUDA handlers. The CUDA counterpart is built by
-# plugins/cuda/CMakeLists.txt from the same source file with the macro set.
+# CPU-only JAX FFI shared library. Built from the shared ffi_*.cc sources
+# with PYSIGLIB_JAX_WITH_CPU defined (and PYSIGLIB_JAX_WITH_CUDA undefined) so
+# only CPU handlers are compiled and exported. The CUDA counterpart is built by
+# plugins/cuda/CMakeLists.txt with PYSIGLIB_JAX_WITH_CUDA defined instead.
 add_library(pysiglib_jax_ffi_cpu SHARED
-    pysiglib_jax_ffi.cc
+    ffi_signature.cc
+    ffi_log_sig.cc
+    ffi_kernels.cc
+    ffi_branched.cc
 )
+target_compile_definitions(pysiglib_jax_ffi_cpu PRIVATE PYSIGLIB_JAX_WITH_CPU)
 
 set_target_properties(pysiglib_jax_ffi_cpu PROPERTIES
     CXX_STANDARD 20
