@@ -37,9 +37,7 @@ from ..logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
 from ..log_sig import log_sig as log_sig_forward
 from ..log_sig_combine import log_sig_combine as log_sig_combine_forward
 from ..sig_join import sig_join as sig_join_forward
-from ..sig_join_backprop import sig_join_backprop
 from ..log_sig_join import log_sig_join as log_sig_join_forward
-from ..log_sig_join_backprop import log_sig_join_backprop
 from ..linear_sig import linear_sig as linear_sig_forward
 from ..linear_log_sig import linear_log_sig as linear_log_sig_forward, _linear_log_sig_length
 from ..linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
@@ -94,12 +92,16 @@ from ._ffi import (
     sig_coef_backprop_ffi_call,
     sig_combine_ffi_call,
     sig_combine_backprop_ffi_call,
+    sig_join_ffi_call,
+    sig_join_backprop_ffi_call,
     transform_path_ffi_call,
     transform_path_backprop_ffi_call,
     sig_to_log_sig_ffi_call,
     sig_to_log_sig_backprop_ffi_call,
     log_sig_combine_ffi_call,
     log_sig_combine_backprop_ffi_call,
+    log_sig_join_ffi_call,
+    log_sig_join_backprop_ffi_call,
     sig_kernel_pde_ffi_call,
     sig_kernel_pde_backprop_ffi_call,
     sig_kernel_poly_pde_ffi_call,
@@ -125,15 +127,6 @@ from ._ffi import (
     branched_log_sig_from_path_ffi_call,
     branched_log_sig_from_path_backprop_ffi_call,
 )
-
-
-# `jax.pure_callback` requires an explicit vmap strategy; without it
-# `jax.vmap` raises NotImplementedError. ``broadcast_all`` passes the
-# vmapped batch dim straight through to the numpy callback, which uses
-# the native batched path - much faster than ``sequential``. The numpy
-# functions only accept 1D or 2D inputs, so callbacks below flatten any
-# additional leading dims (e.g. from nested vmap) before calling them.
-_CALLBACK_VMAP_METHOD = "broadcast_all"
 
 
 def _prepend_scalar_one(arr):
@@ -177,23 +170,6 @@ def _infer_branched_scalar_term_jax(arr, dimension: int, degree: int, planar: bo
         ", degree=" + str(degree) + ", planar=" + str(planar) +
         " (expected " + str(full_len) + " or " + str(full_len - 1) + ")."
     )
-
-
-def _flatten_leading(arr, feature_ndim=1):
-    """Collapse all dims except the trailing ``feature_ndim`` into a single
-    batch dim. Returns the flattened array and the original leading shape
-    (for restoring via ``_unflatten_leading``)."""
-    leading = arr.shape[:-feature_ndim]
-    if len(leading) <= 1:
-        return arr, leading
-    feature = arr.shape[-feature_ndim:]
-    return arr.reshape((-1,) + feature), leading
-
-
-def _unflatten_leading(arr, leading):
-    if len(leading) <= 1:
-        return arr
-    return arr.reshape(leading + arr.shape[1:])
 
 
 def _validate_shape(path) -> None:
@@ -662,53 +638,21 @@ log_sig_combine.__doc__ = log_sig_combine_forward.__doc__
 # sig_join
 # ---------------------------------------------------------------------------
 
-def _sig_join_callback(s, d, dimension, degree, prepend, n_jobs):
-    s = np.asarray(s)
-    d = np.asarray(d)
-    s_flat, leading = _flatten_leading(s)
-    d_flat, _ = _flatten_leading(d)
-    out = sig_join_forward(s_flat, d_flat, dimension, degree, prepend=prepend, n_jobs=n_jobs)
-    return _unflatten_leading(out, leading)
-
-
-def _sig_join_bwd_callback(co, s, d, dimension, degree, prepend, n_jobs):
-    co = np.asarray(co)
-    s = np.asarray(s)
-    d = np.asarray(d)
-    co_flat, leading = _flatten_leading(co)
-    s_flat, _ = _flatten_leading(s)
-    d_flat, _ = _flatten_leading(d)
-    g_s, g_d = sig_join_backprop(co_flat, s_flat, d_flat, dimension, degree, prepend=prepend, n_jobs=n_jobs)
-    return _unflatten_leading(g_s, leading), _unflatten_leading(g_d, leading)
-
-
 @partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5))
 def _sig_join(sig_arr, displacement, dimension, degree, prepend, n_jobs):
-    out_len = _sig_length(dimension, degree, scalar_term=True)
-    out_shape = (*sig_arr.shape[:-1], out_len)
-    out_type = jax.ShapeDtypeStruct(out_shape, sig_arr.dtype)
-    return jax.pure_callback(
-        lambda s, d: _sig_join_callback(s, d, dimension, degree, prepend, n_jobs),
-        out_type, sig_arr, displacement,
-        vmap_method=_CALLBACK_VMAP_METHOD,
-    )
+    return sig_join_ffi_call(sig_arr, displacement, dimension, degree, prepend, n_jobs)
 
 
 def _sig_join_fwd(sig_arr, displacement, dimension, degree, prepend, n_jobs):
-    result = _sig_join(sig_arr, displacement, dimension, degree, prepend, n_jobs)
+    result = sig_join_ffi_call(sig_arr, displacement, dimension, degree, prepend, n_jobs)
     return result, (sig_arr, displacement)
 
 
 def _sig_join_bwd(dimension, degree, prepend, n_jobs, residual, cotangent):
     sig_arr, displacement = residual
-    out_sig_type = jax.ShapeDtypeStruct(sig_arr.shape, sig_arr.dtype)
-    out_disp_type = jax.ShapeDtypeStruct(displacement.shape, displacement.dtype)
-    grad_sig, grad_disp = jax.pure_callback(
-        lambda co, s, d: _sig_join_bwd_callback(co, s, d, dimension, degree, prepend, n_jobs),
-        (out_sig_type, out_disp_type), cotangent, sig_arr, displacement,
-        vmap_method=_CALLBACK_VMAP_METHOD,
+    return sig_join_backprop_ffi_call(
+        cotangent, sig_arr, displacement, dimension, degree, prepend, n_jobs
     )
-    return (grad_sig, grad_disp)
 
 
 _sig_join.defvjp(_sig_join_fwd, _sig_join_bwd)
@@ -723,19 +667,26 @@ def sig_join(
     prepend: bool = False,
     n_jobs: int = 1,
 ):
-    ensure_registered()
-
-    sig = jnp.asarray(sig)
-    displacement = jnp.asarray(displacement)
-    _validate_sig_shape(sig, "sig")
-
     check_type(dimension, "dimension", int)
     check_non_neg(dimension, "dimension")
     check_type(degree, "degree", int)
     check_non_neg(degree, "degree")
+    check_type(prepend, "prepend", bool)
     check_n_jobs(n_jobs)
 
+    sig = jnp.asarray(sig)
+    displacement = jnp.asarray(displacement)
+    _validate_sig_shape(sig, "sig")
+    _validate_sig_shape(displacement, "displacement")
+    if displacement.shape[-1] != dimension:
+        raise ValueError(
+            f"displacement last-dim ({displacement.shape[-1]}) does not match dimension ({dimension})"
+        )
+    if sig.shape[:-1] != displacement.shape[:-1]:
+        raise ValueError("sig and displacement must have the same batch shape")
+
     scalar_term = _infer_scalar_term_jax(sig, dimension, degree)
+    ensure_registered()
     if not scalar_term:
         sig = _prepend_scalar_one(sig)
     result = _sig_join(sig, displacement, dimension, degree, prepend, n_jobs)
@@ -751,53 +702,21 @@ sig_join.__doc__ = sig_join_forward.__doc__
 # log_sig_join
 # ---------------------------------------------------------------------------
 
-def _log_sig_join_callback(ls, d, dimension, degree, n_jobs):
-    ls = np.asarray(ls)
-    d = np.asarray(d)
-    ls_flat, leading = _flatten_leading(ls)
-    d_flat, _ = _flatten_leading(d)
-    out = log_sig_join_forward(ls_flat, d_flat, dimension, degree, n_jobs=n_jobs)
-    return _unflatten_leading(out, leading)
-
-
-def _log_sig_join_bwd_callback(co, ls, d, dimension, degree, n_jobs):
-    co = np.asarray(co)
-    ls = np.asarray(ls)
-    d = np.asarray(d)
-    co_flat, leading = _flatten_leading(co)
-    ls_flat, _ = _flatten_leading(ls)
-    d_flat, _ = _flatten_leading(d)
-    g_ls, g_d = log_sig_join_backprop(co_flat, ls_flat, d_flat, dimension, degree, n_jobs=n_jobs)
-    return _unflatten_leading(g_ls, leading), _unflatten_leading(g_d, leading)
-
-
 @partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4))
 def _log_sig_join(log_sig_arr, displacement, dimension, degree, n_jobs):
-    out_len = _log_sig_length(dimension, degree)
-    out_shape = (*log_sig_arr.shape[:-1], out_len)
-    out_type = jax.ShapeDtypeStruct(out_shape, log_sig_arr.dtype)
-    return jax.pure_callback(
-        lambda ls, d: _log_sig_join_callback(ls, d, dimension, degree, n_jobs),
-        out_type, log_sig_arr, displacement,
-        vmap_method=_CALLBACK_VMAP_METHOD,
-    )
+    return log_sig_join_ffi_call(log_sig_arr, displacement, dimension, degree, n_jobs)
 
 
 def _log_sig_join_fwd(log_sig_arr, displacement, dimension, degree, n_jobs):
-    result = _log_sig_join(log_sig_arr, displacement, dimension, degree, n_jobs)
+    result = log_sig_join_ffi_call(log_sig_arr, displacement, dimension, degree, n_jobs)
     return result, (log_sig_arr, displacement)
 
 
 def _log_sig_join_bwd(dimension, degree, n_jobs, residual, cotangent):
     log_sig_arr, displacement = residual
-    out_ls_type = jax.ShapeDtypeStruct(log_sig_arr.shape, log_sig_arr.dtype)
-    out_disp_type = jax.ShapeDtypeStruct(displacement.shape, displacement.dtype)
-    grad_ls, grad_disp = jax.pure_callback(
-        lambda co, ls, d: _log_sig_join_bwd_callback(co, ls, d, dimension, degree, n_jobs),
-        (out_ls_type, out_disp_type), cotangent, log_sig_arr, displacement,
-        vmap_method=_CALLBACK_VMAP_METHOD,
+    return log_sig_join_backprop_ffi_call(
+        cotangent, log_sig_arr, displacement, dimension, degree, n_jobs
     )
-    return (grad_ls, grad_disp)
 
 
 _log_sig_join.defvjp(_log_sig_join_fwd, _log_sig_join_bwd)
@@ -811,18 +730,23 @@ def log_sig_join(
     *,
     n_jobs: int = 1,
 ):
-    ensure_registered()
-
-    log_sig = jnp.asarray(log_sig)
-    displacement = jnp.asarray(displacement)
-    _validate_sig_shape(log_sig, "log_sig")
-
     check_type(dimension, "dimension", int)
     check_non_neg(dimension, "dimension")
     check_type(degree, "degree", int)
     check_non_neg(degree, "degree")
     check_n_jobs(n_jobs)
 
+    log_sig = jnp.asarray(log_sig)
+    displacement = jnp.asarray(displacement)
+    _validate_sig_shape(log_sig, "log_sig")
+    _validate_sig_shape(displacement, "displacement")
+    ls_len = _log_sig_length(dimension, degree)
+    if log_sig.shape[-1] != ls_len or displacement.shape[-1] != dimension:
+        raise ValueError("incorrect log_sig or displacement length")
+    if log_sig.shape[:-1] != displacement.shape[:-1]:
+        raise ValueError("log_sig and displacement must have the same batch shape")
+
+    ensure_registered()
     return _log_sig_join(log_sig, displacement, dimension, degree, n_jobs)
 
 

@@ -95,6 +95,14 @@ _TARGETS = {
         "cpu": ("pysiglib_sig_combine_backprop_cpu", "PySigLibSigCombineBackpropCpu"),
         "cuda": ("pysiglib_sig_combine_backprop_cuda", "PySigLibSigCombineBackpropCuda"),
     },
+    "sig_join": {
+        "cpu": ("pysiglib_sig_join_cpu", "PySigLibSigJoinCpu"),
+        "cuda": ("pysiglib_sig_join_cuda", "PySigLibSigJoinCuda"),
+    },
+    "sig_join_backprop": {
+        "cpu": ("pysiglib_sig_join_backprop_cpu", "PySigLibSigJoinBackpropCpu"),
+        "cuda": ("pysiglib_sig_join_backprop_cuda", "PySigLibSigJoinBackpropCuda"),
+    },
     "transform_path": {
         "cpu": ("pysiglib_transform_path_cpu", "PySigLibTransformPathCpu"),
         "cuda": ("pysiglib_transform_path_cuda", "PySigLibTransformPathCuda"),
@@ -118,6 +126,14 @@ _TARGETS = {
     "log_sig_combine_backprop": {
         "cpu": ("pysiglib_log_sig_combine_backprop_cpu", "PySigLibLogSigCombineBackpropCpu"),
         "cuda": ("pysiglib_log_sig_combine_backprop_cuda", "PySigLibLogSigCombineBackpropCuda"),
+    },
+    "log_sig_join": {
+        "cpu": ("pysiglib_log_sig_join_cpu", "PySigLibLogSigJoinCpu"),
+        "cuda": ("pysiglib_log_sig_join_cuda", "PySigLibLogSigJoinCuda"),
+    },
+    "log_sig_join_backprop": {
+        "cpu": ("pysiglib_log_sig_join_backprop_cpu", "PySigLibLogSigJoinBackpropCpu"),
+        "cuda": ("pysiglib_log_sig_join_backprop_cuda", "PySigLibLogSigJoinBackpropCuda"),
     },
     "sig_kernel_pde": {
         "cpu": ("pysiglib_sig_kernel_pde_cpu", "PySigLibSigKernelPdeCpu"),
@@ -321,10 +337,6 @@ def _load_cuda_ffi_library():
         return None
 
     if SYSTEM == "Windows":
-        try:
-            _preload_windows_dll(_find_native_lib(native_lib_filename("cpsig")))
-        except OSError:
-            pass
         cusig_path = os.path.join(PYSIGLIB_CUDA_DIR, native_lib_filename("cusig"))
         if os.path.exists(cusig_path):
             _preload_windows_dll(cusig_path)
@@ -490,6 +502,33 @@ def sig_combine_backprop_ffi_call(cotangent, sig1, sig2, dimension, degree, n_jo
 
 
 # ---------------------------------------------------------------------------
+# sig_join
+# ---------------------------------------------------------------------------
+
+def sig_join_ffi_call(sig_arr, displacement, dimension, degree, prepend, n_jobs):
+    _check_same_dtype(sig_arr, displacement)
+    out_type = jax.ShapeDtypeStruct(sig_arr.shape, sig_arr.dtype)
+    call_kwargs = dict(
+        dimension=np.int64(dimension), degree=np.int64(degree),
+        prepend=np.bool_(prepend), n_jobs=np.int64(n_jobs),
+    )
+    return _make_ffi_call("sig_join", (sig_arr, displacement), out_type, call_kwargs)
+
+
+def sig_join_backprop_ffi_call(cotangent, sig_arr, displacement, dimension, degree, prepend, n_jobs):
+    _check_same_dtype(cotangent, sig_arr, displacement)
+    grad_sig = jax.ShapeDtypeStruct(sig_arr.shape, sig_arr.dtype)
+    grad_disp = jax.ShapeDtypeStruct(displacement.shape, displacement.dtype)
+    call_kwargs = dict(
+        dimension=np.int64(dimension), degree=np.int64(degree),
+        prepend=np.bool_(prepend), n_jobs=np.int64(n_jobs),
+    )
+    return _make_ffi_call(
+        "sig_join_backprop", (cotangent, sig_arr, displacement), (grad_sig, grad_disp), call_kwargs
+    )
+
+
+# ---------------------------------------------------------------------------
 # transform_path
 # ---------------------------------------------------------------------------
 
@@ -559,6 +598,31 @@ def log_sig_combine_backprop_ffi_call(cotangent, ls1, ls2, dimension, degree, n_
     out_type = (grad_type, grad_type)
     call_kwargs = dict(dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs))
     return _make_ffi_call("log_sig_combine_backprop", (cotangent, ls1, ls2), out_type, call_kwargs)
+
+
+# ---------------------------------------------------------------------------
+# log_sig_join
+# ---------------------------------------------------------------------------
+
+def log_sig_join_ffi_call(log_sig_arr, displacement, dimension, degree, n_jobs):
+    _check_same_dtype(log_sig_arr, displacement)
+    out_type = jax.ShapeDtypeStruct(log_sig_arr.shape, log_sig_arr.dtype)
+    call_kwargs = dict(
+        dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs),
+    )
+    return _make_ffi_call("log_sig_join", (log_sig_arr, displacement), out_type, call_kwargs)
+
+
+def log_sig_join_backprop_ffi_call(cotangent, log_sig_arr, displacement, dimension, degree, n_jobs):
+    _check_same_dtype(cotangent, log_sig_arr, displacement)
+    grad_ls = jax.ShapeDtypeStruct(log_sig_arr.shape, log_sig_arr.dtype)
+    grad_disp = jax.ShapeDtypeStruct(displacement.shape, displacement.dtype)
+    call_kwargs = dict(
+        dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs),
+    )
+    return _make_ffi_call(
+        "log_sig_join_backprop", (cotangent, log_sig_arr, displacement), (grad_ls, grad_disp), call_kwargs
+    )
 
 
 # ---------------------------------------------------------------------------

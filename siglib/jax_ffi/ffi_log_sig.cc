@@ -29,6 +29,8 @@ struct LogSigCpuFns<float> {
     static constexpr auto sig_to_log_sig_backprop = sig_to_log_sig_backprop_f;
     static constexpr auto log_sig_combine = log_sig_combine_f;
     static constexpr auto log_sig_combine_backprop = log_sig_combine_backprop_f;
+    static constexpr auto log_sig_join = log_sig_join_f;
+    static constexpr auto log_sig_join_backprop = log_sig_join_backprop_f;
     static constexpr auto log_sig_from_path = log_sig_from_path_f;
     static constexpr auto log_sig_from_path_backprop = log_sig_from_path_backprop_f;
     static constexpr auto logsig_to_sig = logsig_to_sig_f;
@@ -41,6 +43,8 @@ struct LogSigCpuFns<double> {
     static constexpr auto sig_to_log_sig_backprop = sig_to_log_sig_backprop_d;
     static constexpr auto log_sig_combine = log_sig_combine_d;
     static constexpr auto log_sig_combine_backprop = log_sig_combine_backprop_d;
+    static constexpr auto log_sig_join = log_sig_join_d;
+    static constexpr auto log_sig_join_backprop = log_sig_join_backprop_d;
     static constexpr auto log_sig_from_path = log_sig_from_path_d;
     static constexpr auto log_sig_from_path_backprop = log_sig_from_path_backprop_d;
     static constexpr auto logsig_to_sig = logsig_to_sig_d;
@@ -58,6 +62,8 @@ struct LogSigCudaFns<float> {
     static constexpr auto sig_to_log_sig_backprop = sig_to_log_sig_backprop_cuda_f;
     static constexpr auto log_sig_combine = log_sig_combine_cuda_f;
     static constexpr auto log_sig_combine_backprop = log_sig_combine_backprop_cuda_f;
+    static constexpr auto log_sig_join = log_sig_join_cuda_f;
+    static constexpr auto log_sig_join_backprop = log_sig_join_backprop_cuda_f;
     static constexpr auto log_sig_from_path = log_sig_from_path_cuda_f;
     static constexpr auto log_sig_from_path_backprop = log_sig_from_path_backprop_cuda_f;
     static constexpr auto logsig_to_sig = logsig_to_sig_cuda_f;
@@ -70,6 +76,8 @@ struct LogSigCudaFns<double> {
     static constexpr auto sig_to_log_sig_backprop = sig_to_log_sig_backprop_cuda_d;
     static constexpr auto log_sig_combine = log_sig_combine_cuda_d;
     static constexpr auto log_sig_combine_backprop = log_sig_combine_backprop_cuda_d;
+    static constexpr auto log_sig_join = log_sig_join_cuda_d;
+    static constexpr auto log_sig_join_backprop = log_sig_join_backprop_cuda_d;
     static constexpr auto log_sig_from_path = log_sig_from_path_cuda_d;
     static constexpr auto log_sig_from_path_backprop = log_sig_from_path_backprop_cuda_d;
     static constexpr auto logsig_to_sig = logsig_to_sig_cuda_d;
@@ -278,6 +286,148 @@ ffi::Error LogSigCombineBackpropImpl(
                 static_cast<int>(n_jobs)
             );
             return err_code ? NativeCallErrorCpu("log_sig_combine_backprop", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CPU FFI support is not enabled");
+#endif
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// log_sig_join
+// ---------------------------------------------------------------------------
+
+template <bool Cuda>
+ffi::Error LogSigJoinImpl(
+    [[maybe_unused]] void* stream,
+    std::int64_t dimension,
+    std::int64_t degree,
+    [[maybe_unused]] std::int64_t n_jobs,
+    ffi::AnyBuffer& log_sig,
+    ffi::AnyBuffer& displacement,
+    ffi::Result<ffi::AnyBuffer>& out
+) {
+    if (dimension < 0 || degree < 0)
+        return InvalidArgument("dimension and degree must be non-negative");
+    if (n_jobs == 0)
+        return InvalidArgument("n_jobs cannot be 0");
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "displacement", displacement); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "out", out); !msg.empty())
+        return InvalidArgument(msg);
+
+    SigSpec ls_spec;
+    if (auto msg = GetSigSpec(log_sig, ls_spec); !msg.empty()) return InvalidArgument(msg);
+    SigSpec disp_spec;
+    if (auto msg = GetSigSpec(displacement, disp_spec); !msg.empty()) return InvalidArgument(msg);
+    if (disp_spec.sig_len != static_cast<std::uint64_t>(dimension))
+        return InvalidArgument("displacement length does not match dimension");
+
+    const std::uint64_t batch = ls_spec.is_batch ? ls_spec.batch_size : 1;
+    const std::uint64_t disp_batch = disp_spec.is_batch ? disp_spec.batch_size : 1;
+    if (batch != disp_batch)
+        return InvalidArgument("log_sig and displacement batch sizes do not match");
+    if (batch == 0) return ffi::Error::Success();
+
+    return DispatchFloatDtype(BufferElementType(log_sig), [&]<typename T>() -> ffi::Error {
+        if constexpr (Cuda) {
+#ifdef PYSIGLIB_JAX_WITH_CUDA
+            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            const int err_code = LogSigCudaFns<T>::log_sig_join(
+                BufferData<T>(log_sig), BufferData<T>(displacement), BufferData<T>(out),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree)
+            );
+            return err_code ? NativeCallErrorCuda("log_sig_join_cuda", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CUDA FFI support is not enabled");
+#endif
+        } else {
+#ifdef PYSIGLIB_JAX_WITH_CPU
+            const int err_code = LogSigCpuFns<T>::log_sig_join(
+                BufferData<T>(log_sig), BufferData<T>(displacement), BufferData<T>(out),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree),
+                static_cast<int>(n_jobs)
+            );
+            return err_code ? NativeCallErrorCpu("log_sig_join", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CPU FFI support is not enabled");
+#endif
+        }
+    });
+}
+
+template <bool Cuda>
+ffi::Error LogSigJoinBackpropImpl(
+    [[maybe_unused]] void* stream,
+    std::int64_t dimension,
+    std::int64_t degree,
+    [[maybe_unused]] std::int64_t n_jobs,
+    ffi::AnyBuffer& cotangent,
+    ffi::AnyBuffer& log_sig,
+    ffi::AnyBuffer& displacement,
+    ffi::Result<ffi::AnyBuffer>& grad_log_sig,
+    ffi::Result<ffi::AnyBuffer>& grad_disp
+) {
+    if (dimension < 0 || degree < 0)
+        return InvalidArgument("dimension and degree must be non-negative");
+    if (n_jobs == 0)
+        return InvalidArgument("n_jobs cannot be 0");
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "displacement", displacement); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "cotangent", cotangent); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "grad_log_sig", grad_log_sig); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("log_sig", log_sig, "grad_disp", grad_disp); !msg.empty())
+        return InvalidArgument(msg);
+
+    SigSpec ls_spec;
+    if (auto msg = GetSigSpec(log_sig, ls_spec); !msg.empty()) return InvalidArgument(msg);
+    SigSpec disp_spec;
+    if (auto msg = GetSigSpec(displacement, disp_spec); !msg.empty()) return InvalidArgument(msg);
+    if (disp_spec.sig_len != static_cast<std::uint64_t>(dimension))
+        return InvalidArgument("displacement length does not match dimension");
+
+    const std::uint64_t batch = ls_spec.is_batch ? ls_spec.batch_size : 1;
+    const std::uint64_t disp_batch = disp_spec.is_batch ? disp_spec.batch_size : 1;
+    if (batch != disp_batch)
+        return InvalidArgument("log_sig and displacement batch sizes do not match");
+    if (batch == 0) return ffi::Error::Success();
+
+    return DispatchFloatDtype(BufferElementType(log_sig), [&]<typename T>() -> ffi::Error {
+        if constexpr (Cuda) {
+#ifdef PYSIGLIB_JAX_WITH_CUDA
+            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            const int err_code = LogSigCudaFns<T>::log_sig_join_backprop(
+                BufferData<T>(cotangent), BufferData<T>(grad_log_sig), BufferData<T>(grad_disp),
+                BufferData<T>(log_sig), BufferData<T>(displacement),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree)
+            );
+            return err_code ? NativeCallErrorCuda("log_sig_join_backprop_cuda", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CUDA FFI support is not enabled");
+#endif
+        } else {
+#ifdef PYSIGLIB_JAX_WITH_CPU
+            const int err_code = LogSigCpuFns<T>::log_sig_join_backprop(
+                BufferData<T>(cotangent), BufferData<T>(grad_log_sig), BufferData<T>(grad_disp),
+                BufferData<T>(log_sig), BufferData<T>(displacement),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree),
+                static_cast<int>(n_jobs)
+            );
+            return err_code ? NativeCallErrorCpu("log_sig_join_backprop", err_code)
                             : ffi::Error::Success();
 #else
             return InternalError("CPU FFI support is not enabled");
@@ -532,6 +682,26 @@ ffi::Error LogSigCombineBackpropCpu(
     );
 }
 
+ffi::Error LogSigJoinCpu(
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    ffi::AnyBuffer log_sig, ffi::AnyBuffer displacement, ffi::Result<ffi::AnyBuffer> out
+) {
+    return LogSigJoinImpl<false>(
+        nullptr, dimension, degree, n_jobs, log_sig, displacement, out
+    );
+}
+
+ffi::Error LogSigJoinBackpropCpu(
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    ffi::AnyBuffer cotangent, ffi::AnyBuffer log_sig, ffi::AnyBuffer displacement,
+    ffi::Result<ffi::AnyBuffer> grad_log_sig, ffi::Result<ffi::AnyBuffer> grad_disp
+) {
+    return LogSigJoinBackpropImpl<false>(
+        nullptr, dimension, degree, n_jobs,
+        cotangent, log_sig, displacement, grad_log_sig, grad_disp
+    );
+}
+
 ffi::Error LogSigFromPathCpu(
     std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
     ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
@@ -600,6 +770,28 @@ ffi::Error LogSigCombineBackpropCuda(
 ) {
     return LogSigCombineBackpropImpl<true>(
         stream, dimension, degree, n_jobs, cotangent, ls1, ls2, grad1, grad2
+    );
+}
+
+ffi::Error LogSigJoinCuda(
+    cudaStream_t stream,
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    ffi::AnyBuffer log_sig, ffi::AnyBuffer displacement, ffi::Result<ffi::AnyBuffer> out
+) {
+    return LogSigJoinImpl<true>(
+        stream, dimension, degree, n_jobs, log_sig, displacement, out
+    );
+}
+
+ffi::Error LogSigJoinBackpropCuda(
+    cudaStream_t stream,
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    ffi::AnyBuffer cotangent, ffi::AnyBuffer log_sig, ffi::AnyBuffer displacement,
+    ffi::Result<ffi::AnyBuffer> grad_log_sig, ffi::Result<ffi::AnyBuffer> grad_disp
+) {
+    return LogSigJoinBackpropImpl<true>(
+        stream, dimension, degree, n_jobs,
+        cotangent, log_sig, displacement, grad_log_sig, grad_disp
     );
 }
 
@@ -685,6 +877,32 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     PySigLibLogSigCombineBackpropCpu,
     LogSigCombineBackpropCpu,
+    ffi::Ffi::Bind()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibLogSigJoinCpu,
+    LogSigJoinCpu,
+    ffi::Ffi::Bind()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibLogSigJoinBackpropCpu,
+    LogSigJoinBackpropCpu,
     ffi::Ffi::Bind()
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
@@ -789,6 +1007,34 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     PySigLibLogSigCombineBackpropCuda,
     LogSigCombineBackpropCuda,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibLogSigJoinCuda,
+    LogSigJoinCuda,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibLogSigJoinBackpropCuda,
+    LogSigJoinBackpropCuda,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Attr<std::int64_t>("dimension")
