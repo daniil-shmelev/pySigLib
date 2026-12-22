@@ -17,7 +17,6 @@
 
 #include "../../errors.h"
 #include "bch_cache.h"
-#include "bch_data.h"
 #include "../cache_io.h"
 #include "lyndon_words.h"
 

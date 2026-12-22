@@ -30,7 +30,7 @@
             std::vector<double> path = { 0. };
             std::vector<double> true_sig = { 1., 1., 1., 1., 1. };
             std::vector<double> gram = {};
-            check_result(f, gram, true_sig, batch_size, dimension, length, length, 0, 0, 1, false);
+            check_result(f, gram, true_sig, batch_size, dimension, length, length, 0, 0, false, 1);
         }
         TEST(sigKernelTest, LinearPathTest) {
             auto f = sig_kernel_d;

@@ -16,18 +16,9 @@
 // test_app.cpp : This file contains the 'main' function. Program execution begins and ends there.
 //
 
-#if defined(_WIN32)
-    #include <Windows.h>
-    #include <strsafe.h>
-#else
-    #include <stdlib.h>
-    #include <stdio.h>
-    #include <dlfcn.h>
-    #include <float.h>
-#endif
-
-#include "dll_funcs.h"
 #include "tests.h"
+
+#include <string>
 
 
 int main(int argc, char* argv[])
@@ -40,12 +31,6 @@ int main(int argc, char* argv[])
 
     if (argc >= 3 && std::string(argv[2]) == "--coefficient")
         return run_coefficient_profile(argc, argv, dir_path);
-
-    load_cpsig(dir_path);
-    get_cpsig_fn_ptrs();
-
-    load_cusig(dir_path);
-    get_cusig_fn_ptrs();
 
     //example_batch_signature_d(1000, 6, 100, 6, false, false, -1, 10);
     //example_batch_signature_cuda_d(1000, 6, 100, 6, false, false, 10); // Min run time: 156ms
@@ -86,6 +71,5 @@ int main(int argc, char* argv[])
     //example_batch_branched_sig_d(1, 3, 1000, 4, 1, 50);
     //example_batch_branched_sig_d(100, 3, 100, 4, -1, 50);
 
-    unload_cpsig();
-    unload_cusig();
+    return 0;
 }

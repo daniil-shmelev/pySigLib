@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+inline constexpr uint64_t BCH_MAX_HARDCODED_DEGREE = 20;
+
 using SparseVec = std::vector<std::pair<uint64_t, int>>;
 using TensorElem = std::unordered_map<uint64_t, int>;
 

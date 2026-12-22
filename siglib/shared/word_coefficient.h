@@ -23,6 +23,9 @@
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -66,7 +69,7 @@ inline uint64_t environment_option(const char* name, uint64_t fallback) {
 #else
     const char* value = std::getenv(name);
 #endif
-    if (!value) return fallback;
+    if (!value || !*value) return fallback;
     uint64_t bytes = 0;
     for (const char* digit = value; *digit; ++digit) {
         if (*digit < '0' || *digit > '9') throw std::invalid_argument("Coefficient environment option must be an unsigned integer");

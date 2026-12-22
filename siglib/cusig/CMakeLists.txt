@@ -122,12 +122,15 @@ target_include_directories(cusig PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
 )
-target_compile_definitions(cusig PRIVATE CUSIG_EXPORTS NDEBUG)
+target_compile_definitions(cusig PRIVATE
+    CUSIG_EXPORTS
+    $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+)
 
-# nvcc flags: optional device line info and the device optimizer.
+# nvcc flags: optional device line info and the device optimizer (non-Debug).
 target_compile_options(cusig PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${PYSIGLIB_CUDA_LINEINFO}>>:-lineinfo>
-    $<$<COMPILE_LANGUAGE:CUDA>:--dopt=on>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:--dopt=on>
 )
 
 if(NOT PYSIGLIB_CUDA_SPLIT_COMPILE STREQUAL "1")

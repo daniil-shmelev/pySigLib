@@ -98,21 +98,31 @@ void check_result(FN f, std::vector<T>& path, std::vector<T>& true_, Args... arg
     out.resize(true_.size() + 1); //+1 at the end just to check we don't write more than expected
     out[true_.size()] = -1.;
 
-    if constexpr (std::is_invocable_v<FN, T*, T*, Args...>) {
-        f(path.data(), out.data(), args...);
-    }
-    else if constexpr (std::is_invocable_v<FN, T*, T*, Args..., const T*, uint64_t>) {
-        f(path.data(), out.data(), args..., static_cast<const T*>(nullptr), static_cast<uint64_t>(0));
+    auto invoke = [&]() {
+        if constexpr (std::is_invocable_v<FN, T*, T*, Args...>) {
+            return f(path.data(), out.data(), args...);
+        }
+        else if constexpr (std::is_invocable_v<FN, T*, T*, Args..., const T*, uint64_t>) {
+            return f(path.data(), out.data(), args..., static_cast<const T*>(nullptr), static_cast<uint64_t>(0));
+        }
+        else {
+            return f(path.data(), out.data(), args..., static_cast<const T*>(nullptr),
+                static_cast<uint64_t>(0), static_cast<uint64_t>(0), static_cast<uint64_t>(0), 0, 0);
+        }
+    };
+
+    if constexpr (std::is_void_v<decltype(invoke())>) {
+        invoke();
     }
     else {
-        f(path.data(), out.data(), args..., static_cast<const T*>(nullptr),
-            static_cast<uint64_t>(0), static_cast<uint64_t>(0), static_cast<uint64_t>(0), 0, 0);
+        int err = invoke();
+        EXPECT_EQ(0, err) << "Native function returned non-zero error code";
     }
 
     for (uint64_t i = 0; i < true_.size(); ++i)
         EXPECT_LT(abs(true_[i] - out[i]), EPSILON);
 
-    EXPECT_LT(abs( - 1. - out[true_.size()]), EPSILON);
+    EXPECT_LT(abs(-1. - out[true_.size()]), EPSILON);
 }
 
 template<typename FN, std::floating_point T, typename... Args>
@@ -121,7 +131,13 @@ void check_result_2(FN f, std::vector<T>& path1, std::vector<T>& path2, std::vec
     out.resize(true_.size() + 1); //+1 at the end just to check we don't write more than expected
     out[true_.size()] = -1.;
 
-    f(path1.data(), path2.data(), out.data(), args...);
+    if constexpr (std::is_void_v<decltype(f(path1.data(), path2.data(), out.data(), args...))>) {
+        f(path1.data(), path2.data(), out.data(), args...);
+    }
+    else {
+        int err = f(path1.data(), path2.data(), out.data(), args...);
+        EXPECT_EQ(0, err) << "Native function returned non-zero error code";
+    }
 
     for (uint64_t i = 0; i < true_.size(); ++i)
         EXPECT_LT(abs(true_[i] - out[i]), EPSILON);

@@ -15,7 +15,7 @@
 
 #include "branched_log_sig_cache.h"
 
-#include "../log_sig/bch_data.h"
+#include "../log_sig/bch_cache.h"
 #include "../log_sig/lyndon_words.h"
 #include "../../branched_log_horner.h"
 #include "../../errors.h"

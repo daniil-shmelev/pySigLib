@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #pragma once
-#include "cppch.h"
+#include <cstdint>
 
 #if defined(CPSIG_EXPORTS)
 	#if defined (_MSC_VER)

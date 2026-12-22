@@ -15,19 +15,13 @@
 
 #pragma once
 
-#if defined(_WIN32)
-#include <Windows.h>
-#include <strsafe.h>
-#else
-#include <stdlib.h>
-#include <stdio.h>
-#include <dlfcn.h>
-#include <float.h>
-#endif
-
-#include <iostream>
-#include <vector>
+#include <cfloat>
 #include <chrono>
+#include <concepts>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
 
 #include "cuda_runtime.h"
 
@@ -37,19 +31,23 @@ void check_result(FN f, std::vector<T>& path, std::vector<double>& true_, Args..
     out.resize(true_.size() + 1); //+1 at the end just to check we don't write more than expected
     out[true_.size()] = -1.;
 
-    T* d_a;
-    double* d_out;
-    cudaMalloc(&d_a, sizeof(T) * path.size());
+    T* d_a = nullptr;
+    double* d_out = nullptr;
+    if (!path.empty())
+        cudaMalloc(&d_a, sizeof(T) * path.size());
     cudaMalloc(&d_out, sizeof(double) * out.size());
 
-    // Copy data from the host to the device (CPU -> GPU)
-    cudaMemcpy(d_a, path.data(), sizeof(T) * path.size(), cudaMemcpyHostToDevice);
+    // Copy sentinel and input from the host to the device (CPU -> GPU)
+    cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice);
+    if (!path.empty())
+        cudaMemcpy(d_a, path.data(), sizeof(T) * path.size(), cudaMemcpyHostToDevice);
 
     f(d_a, d_out, args...);
+    cudaDeviceSynchronize();
 
-    cudaMemcpy(out.data(), d_out, sizeof(double) * true_.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
 
-    cudaFree(d_a);
+    if (d_a) cudaFree(d_a);
     cudaFree(d_out);
 
     for (uint64_t i = 0; i < true_.size(); ++i)
@@ -58,7 +56,7 @@ void check_result(FN f, std::vector<T>& path, std::vector<double>& true_, Args..
     std::cout << -1. << " " << out[true_.size()] << std::endl;
 }
 
-double dot_product_(double* a, double* b, int n);
+double dot_product_(double* a, double* b, uint64_t n);
 
 void gram_(
     double* path1,

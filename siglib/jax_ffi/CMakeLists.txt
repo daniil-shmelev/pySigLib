@@ -11,12 +11,15 @@ set_target_properties(pysiglib_jax_ffi_cpu PROPERTIES
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
     WINDOWS_EXPORT_ALL_SYMBOLS ON
-    # Resolve libcpsig next to this DLL. Needed by auditwheel on Linux and
-    # for the wheel to be importable without setting LD_LIBRARY_PATH.
-    INSTALL_RPATH "$ORIGIN"
+    # Resolve libcpsig next to this library without setting LD_LIBRARY_PATH / DYLD_LIBRARY_PATH.
     BUILD_WITH_INSTALL_RPATH TRUE
     MACOSX_RPATH TRUE
 )
+if(APPLE)
+    set_target_properties(pysiglib_jax_ffi_cpu PROPERTIES INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+    set_target_properties(pysiglib_jax_ffi_cpu PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
 
 target_include_directories(pysiglib_jax_ffi_cpu PRIVATE
     "${JAXLIB_INCLUDE_DIR}"
@@ -29,5 +32,4 @@ target_link_libraries(pysiglib_jax_ffi_cpu PRIVATE cpsig)
 install(TARGETS pysiglib_jax_ffi_cpu
     LIBRARY DESTINATION pysiglib
     RUNTIME DESTINATION pysiglib
-    ARCHIVE DESTINATION pysiglib
 )

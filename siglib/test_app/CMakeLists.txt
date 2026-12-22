@@ -1,7 +1,6 @@
 find_package(CUDAToolkit REQUIRED)
 
 add_executable(test_app
-    dll_funcs.cpp
     test_app.cpp
     tests.cpp
     utils.cpp
@@ -13,8 +12,11 @@ if(WIN32)
 endif()
 target_include_directories(test_app PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../cpsig"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../cusig"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
 )
-target_link_libraries(test_app PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+target_link_libraries(test_app PRIVATE cpsig cusig CUDA::cudart)
 
 if(TARGET cpsig)
     add_dependencies(test_app cpsig)
