@@ -26,7 +26,6 @@ add_library(cpsig SHARED
     cp_sig_combine.cpp
     cp_sig_join.cpp
     cpsig.cpp
-    cache_lifecycle/cp_bch_cache.cpp
     cache_lifecycle/cp_poly_cache.cpp
     cache_lifecycle/log_sig_cache.cpp
 )

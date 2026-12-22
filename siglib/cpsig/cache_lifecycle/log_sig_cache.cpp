@@ -13,36 +13,35 @@
  * limitations under the License.
  * ========================================================================= */
 
-#pragma once
 #include "cppch.h"
 #include "cpsig.h"
 #include "macros.h"
 #include "log_sig_cache.h"
 #include "disk_cache.h"
-#include "cp_bch_cache.h"
+#include "locked_cache_registry.h"
 #include "cp_branched_cache.h"
 #include "cp_branched_log_cache.h"
 #include "cp_branched_sig_coef_cache.h"
+#include "preparation/log_sig/bch_cache.h"
+#include "preparation/log_sig/lyndon_words.h"
 
 void clear_sig_poly_table_cache();
 void clear_branched_poly_table_cache();
 
-const char* version = "v2";
 const char* cache_folder_name = "pysiglib_cache";
 
 namespace {
-struct LogSigCacheRegistry {
-	std::unordered_map<std::pair<uint64_t, uint64_t>, std::unique_ptr<LogSigCache>, PairHash> map;
-	std::shared_mutex mu;
-};
+using LogSigCacheRegistry = LockedCacheRegistry<
+	std::pair<uint64_t, uint64_t>,
+	LogSigCache,
+	PairHash>;
+
 LogSigCacheRegistry& log_sig_cache_registry() {
 	static LogSigCacheRegistry r;
 	return r;
 }
 void clear_log_sig_cache() {
-	auto& reg = log_sig_cache_registry();
-	std::unique_lock lk(reg.mu);
-	reg.map.clear();
+	log_sig_cache_registry().clear();
 }
 }  // anonymous namespace
 
@@ -75,30 +74,29 @@ void set_cache_dir_(const char* dir) {
 
 void set_default_cache_dir() {
 #ifdef _WIN32
-	char* dir = nullptr;
-	size_t len;
+	char* raw_dir = nullptr;
+	size_t len = 0;
 
-	const errno_t err = _dupenv_s(&dir, &len, "LOCALAPPDATA");
+	const errno_t err = _dupenv_s(&raw_dir, &len, "LOCALAPPDATA");
+	std::unique_ptr<char, decltype(&std::free)> dir_guard(raw_dir, &std::free);
 
-	if (err || !dir) {
+	if (err || !dir_guard) {
 		throw default_cache_dir_error("Failed to get default cache directory.");
 	}
 
+	std::filesystem::path dir_path = dir_guard.get();
 #elif __APPLE__
 	const char* home = std::getenv("HOME");
 	if (!home)
 		throw default_cache_dir_error("$HOME is not set; cannot determine default cache directory.");
-	std::string dir_str = std::string(home) + "/Library/Caches";
-	const char* dir = dir_str.c_str();
+	std::filesystem::path dir_path = std::string(home) + "/Library/Caches";
 #else
 	const char* home = std::getenv("HOME");
 	if (!home)
 		throw default_cache_dir_error("$HOME is not set; cannot determine default cache directory.");
-	std::string dir_str = std::string(home) + "/.cache";
-	const char* dir = dir_str.c_str();
+	std::filesystem::path dir_path = std::string(home) + "/.cache";
 #endif
 
-	std::filesystem::path dir_path = dir;
 	std::filesystem::path pysiglib_cache_path = dir_path / cache_folder_name;
 	if (!std::filesystem::exists(pysiglib_cache_path)) {
 		std::filesystem::create_directories(pysiglib_cache_path);
@@ -110,10 +108,6 @@ void set_default_cache_dir() {
 		if (cache_dir.empty())
 			cache_dir = dir_path;
 	}
-
-#ifdef _WIN32
-	free(dir);
-#endif
 }
 
 void prepare_basis_cache(uint64_t dimension, uint64_t degree, LogSigMethod method, bool use_disk) {
@@ -121,81 +115,73 @@ void prepare_basis_cache(uint64_t dimension, uint64_t degree, LogSigMethod metho
 		return;
 	const std::pair<uint64_t, uint64_t> key(dimension, degree);
 	auto& reg = log_sig_cache_registry();
-	{
-		std::shared_lock rlock(reg.mu);
-		auto it = reg.map.find(key);
-		if (it != reg.map.end() && it->second->supports(method))
-			return;
-	}
+	if (reg.find_if(key, [method](const LogSigCache& cache) { return cache.supports(method); }))
+		return;
+
 	const auto cache_directory = use_disk
 		? get_cache_dir() / cache_folder_name
 		: std::filesystem::path{};
-	std::unique_lock wlock(reg.mu);
-	auto found = reg.map.find(key);
-	if (found == reg.map.end()) {
-		reg.map.try_emplace(
-			key,
-			std::make_unique<LogSigCache>(
-				dimension, degree, method, cache_directory, use_disk));
-	}
-	else if (!found->second->supports(method))
-		found->second->upgrade(method, cache_directory, use_disk);
+	auto built = std::make_shared<LogSigCache>(
+		dimension, degree, method, cache_directory, use_disk);
+	reg.insert_or_replace_if(
+		key,
+		std::move(built),
+		[method](const LogSigCache& existing) { return !existing.supports(method); });
 }
 
-const LogSigCache& get_log_sig_cache(
+std::shared_ptr<const LogSigCache> get_log_sig_cache(
 	uint64_t dimension,
 	uint64_t degree,
 	LogSigMethod method
 ) {
 	const std::pair<uint64_t, uint64_t> key(dimension, degree);
 	auto& reg = log_sig_cache_registry();
-	{
-		std::shared_lock rlock(reg.mu);
-		auto it = reg.map.find(key);
-		if (it != reg.map.end() && it->second->supports(method))
-			return *(it->second);
-	}
+	if (auto cached = reg.find_if(
+		key,
+		[method](const LogSigCache& cache) { return cache.supports(method); }))
+		return cached;
+
+	if (method == LogSigMethod::DirectBCH)
+		throw cache_not_found_error("Could not find BCH cache");
 
 	BasisCache disk_basis;
 	const auto cache_directory = get_cache_dir() / cache_folder_name;
 	if (!read_log_sig_basis_cache(
 		cache_directory, dimension, degree, disk_basis)
-		|| !disk_basis.supports((std::min)(method, LogSigMethod::LyndonBasis)))
+		|| !disk_basis.supports(method))
 		throw cache_not_found_error("Could not find basis cache");
-	auto cache = std::make_unique<LogSigCache>(
-		dimension, degree, disk_basis.method, cache_directory, true);
-	std::unique_lock wlock(reg.mu);
-	auto p = reg.map.insert_or_assign(key, std::move(cache));
-	return *(p.first->second);
+	const LogSigMethod loaded_method = disk_basis.method;
+	auto cache = std::make_shared<LogSigCache>(
+		dimension, degree, loaded_method, cache_directory, true);
+	return reg.insert_or_replace_if(
+		key,
+		std::move(cache),
+		[loaded_method](const LogSigCache& existing) {
+			return !existing.supports(loaded_method);
+		});
 }
 
-LogSigCache& get_log_sig_cache_mutable(
+std::shared_ptr<const BasisCache> get_basis_cache(
 	uint64_t dimension,
 	uint64_t degree,
 	LogSigMethod method
 ) {
-	const std::pair<uint64_t, uint64_t> key(dimension, degree);
-	auto& reg = log_sig_cache_registry();
-	std::shared_lock lock(reg.mu);
-	const auto found = reg.map.find(key);
-	const LogSigMethod basis_method = (std::min)(method, LogSigMethod::LyndonBasis);
-	if (found == reg.map.end()
-		|| !found->second->supports(basis_method))
-		throw cache_not_found_error("Could not find basis cache");
-	return *found->second;
+	auto log_cache = get_log_sig_cache(dimension, degree, method);
+	const BasisCache& basis = log_cache->basis(method);
+	return std::shared_ptr<const BasisCache>(std::move(log_cache), &basis);
 }
 
-const BasisCache& get_basis_cache(
+std::shared_ptr<const BchCache> get_bch_cache(
 	uint64_t dimension,
-	uint64_t degree,
-	LogSigMethod method
+	uint64_t degree
 ) {
-	return get_log_sig_cache(dimension, degree, method).basis(method);
+	auto log_cache = get_log_sig_cache(dimension, degree, LogSigMethod::DirectBCH);
+	const BchCache& bch = log_cache->bch();
+	return std::shared_ptr<const BchCache>(std::move(log_cache), &bch);
 }
 
 void clear_cache_(bool use_disk) {
 	clear_log_sig_cache();
-	clear_bch_cache();
 	clear_branched_sig_coef_cache();
 	clear_branched_log_sig_cache();
 	clear_branched_sig_cache();
@@ -220,10 +206,7 @@ extern "C" {
 	CPSIG_API int prepare_log_sig(uint64_t dimension, uint64_t degree, int method, bool use_disk) noexcept {
 		SAFE_CALL(
 			const LogSigMethod parsed = parse_log_sig_method(method);
-			if (parsed != LogSigMethod::DirectBCH)
-				prepare_basis_cache(dimension, degree, parsed, use_disk);
-			if (parsed == LogSigMethod::DirectBCH)
-				prepare_bch_cache(dimension, degree, use_disk)
+			prepare_basis_cache(dimension, degree, parsed, use_disk);
 		);
 	}
 
@@ -233,7 +216,6 @@ extern "C" {
 
 	CPSIG_API void cpsig_shutdown() noexcept {
 		try { clear_log_sig_cache();                                     } catch (...) {}
-		try { clear_bch_cache();                                         } catch (...) {}
 		try { clear_branched_sig_coef_cache();                            } catch (...) {}
 		try { clear_branched_log_sig_cache();                             } catch (...) {}
 		try { clear_branched_sig_cache();                                } catch (...) {}

@@ -17,6 +17,8 @@
 #include "cppch.h"
 #include "preparation/branched_sig/branched_sig_coef_cache.h"
 
+#include <memory>
+
 void prepare_branched_sig_coef_cache(
 	const uint64_t* tree_data,
 	uint64_t tree_data_len,
@@ -27,7 +29,7 @@ void prepare_branched_sig_coef_cache(
 	bool use_disk = false
 );
 
-const BranchedSigCoefCache& get_branched_sig_coef_cache(
+std::shared_ptr<const BranchedSigCoefCache> get_branched_sig_coef_cache(
 	const uint64_t* tree_data,
 	uint64_t tree_data_len,
 	uint64_t data_dimension,

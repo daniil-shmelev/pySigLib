@@ -612,12 +612,13 @@ void branched_sig_to_log_sig_(
 	int n_jobs,
 	bool planar
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t stride = ScalarTerm ? total_len : total_len - 1;
 
-	const auto& log_cache = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::Expanded);
-	const auto& plan = log_cache.horner_plan();
+	const auto log_cache_ptr = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::Expanded);
+	const auto& plan = log_cache_ptr->horner_plan();
 	auto work_range = [&](uint64_t start, uint64_t end) {
 		branched_sig_to_log_sig_horner_range_<T, ScalarTerm>(
 			bsig, out, start, end, stride, cache, plan);
@@ -641,12 +642,13 @@ void branched_sig_to_log_sig_backprop_(
 	int n_jobs,
 	bool planar
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t stride = ScalarTerm ? total_len : total_len - 1;
 
-	const auto& log_cache = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::Expanded);
-	const auto& plan = log_cache.horner_plan();
+	const auto log_cache_ptr = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::Expanded);
+	const auto& plan = log_cache_ptr->horner_plan();
 	auto work_range = [&](uint64_t start, uint64_t end) {
 		branched_sig_to_log_sig_backprop_horner_range_<T, ScalarTerm>(
 			bsig, derivs, out, start, end, stride, cache, plan);
@@ -669,13 +671,14 @@ void branched_sig_to_log_sig_compressed_(
 	BranchedLogSigMethod method,
 	int n_jobs
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, true);
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, true);
+	const auto& cache = *cache_ptr;
 	const uint64_t input_stride = ScalarTerm
 		? cache.total_length
 		: cache.total_length - 1;
-	const auto& log_cache = get_branched_log_sig_cache_(cache, method);
-	const auto& plan = log_cache.horner_plan();
-	const auto& basis_cache = log_cache.basis_cache(method);
+	const auto log_cache_ptr = get_branched_log_sig_cache_(cache, method);
+	const auto& plan = log_cache_ptr->horner_plan();
+	const auto& basis_cache = log_cache_ptr->basis_cache(method);
 	const uint64_t output_stride = basis_cache.lyndon_idx.size();
 	if (output_stride == 0)
 		return;
@@ -719,13 +722,14 @@ void branched_sig_to_log_sig_backprop_compressed_(
 	BranchedLogSigMethod method,
 	int n_jobs
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, true);
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, true);
+	const auto& cache = *cache_ptr;
 	const uint64_t input_stride = ScalarTerm
 		? cache.total_length
 		: cache.total_length - 1;
-	const auto& log_cache = get_branched_log_sig_cache_(cache, method);
-	const auto& plan = log_cache.horner_plan();
-	const auto& basis_cache = log_cache.basis_cache(method);
+	const auto log_cache_ptr = get_branched_log_sig_cache_(cache, method);
+	const auto& plan = log_cache_ptr->horner_plan();
+	const auto& basis_cache = log_cache_ptr->basis_cache(method);
 	const uint64_t deriv_stride = basis_cache.lyndon_idx.size();
 	if (input_stride == 0)
 		return;
@@ -832,10 +836,11 @@ void branched_log_sig_from_path_(
 ) {
 	if (length == 0)
 		throw std::invalid_argument("branched_log_sig method 3 received an empty path");
-	const BranchedSigCache& branched_cache = get_branched_sig_cache(
+	const auto branched_cache_ptr = get_branched_sig_cache(
 		dimension, max_nodes, true);
-	const auto& log_cache = get_branched_log_sig_cache_(branched_cache, BranchedLogSigMethod::DirectBCH);
-	const BranchedBchCache& branched_bch = log_cache.bch_cache();
+	const BranchedSigCache& branched_cache = *branched_cache_ptr;
+	const auto log_cache_ptr = get_branched_log_sig_cache_(branched_cache, BranchedLogSigMethod::DirectBCH);
+	const BranchedBchCache& branched_bch = log_cache_ptr->bch_cache();
 	const BchCache& bch = branched_bch.bch;
 	if (bch.m == 0)
 		return;
@@ -879,8 +884,10 @@ void branched_log_sig_join_(
 	const T* derivs, uint64_t batch_size, uint64_t dimension,
 	uint64_t max_nodes, bool prepend, int n_jobs
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, true);
-	const auto& branched_bch = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::DirectBCH).bch_cache();
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, true);
+	const auto& cache = *cache_ptr;
+	const auto log_cache_ptr = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::DirectBCH);
+	const auto& branched_bch = log_cache_ptr->bch_cache();
 	const auto& bch = branched_bch.bch;
 	if (batch_size == 0) return;
 	if (bch.m == 0) {
@@ -940,10 +947,11 @@ void branched_log_sig_from_path_backprop_(
 ) {
 	if (length == 0)
 		throw std::invalid_argument("branched_log_sig method 3 received an empty path");
-	const BranchedSigCache& branched_cache = get_branched_sig_cache(
+	const auto branched_cache_ptr = get_branched_sig_cache(
 		dimension, max_nodes, true);
-	const auto& log_cache = get_branched_log_sig_cache_(branched_cache, BranchedLogSigMethod::DirectBCH);
-	const BranchedBchCache& branched_bch = log_cache.bch_cache();
+	const BranchedSigCache& branched_cache = *branched_cache_ptr;
+	const auto log_cache_ptr = get_branched_log_sig_cache_(branched_cache, BranchedLogSigMethod::DirectBCH);
+	const BranchedBchCache& branched_bch = log_cache_ptr->bch_cache();
 	const BchCache& bch = branched_bch.bch;
 	const uint64_t path_stride = length * dimension;
 	if (bch.m == 0) {

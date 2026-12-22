@@ -26,6 +26,16 @@
 #include <cstdint>
 #include <mutex>
 
+std::filesystem::path& cuda_cache_dir_storage_() {
+	static std::filesystem::path dir;
+	return dir;
+}
+
+std::shared_mutex& cuda_cache_dir_mu_() {
+	static std::shared_mutex mu;
+	return mu;
+}
+
 std::unordered_map<
 	CuLogSigCacheKey, CUDALogSigCache, CuLogSigCacheKeyHash
 >& get_cuda_log_sig_cache_map_() {
@@ -38,6 +48,13 @@ std::unordered_map<
 std::mutex& get_cuda_log_sig_cache_mu_() {
 	static std::mutex mu;
 	return mu;
+}
+
+void release_log_sig_cache_state() {
+	std::lock_guard<std::mutex> lock(get_cuda_log_sig_cache_mu_());
+	cuda_sync_and_clear_device_map(
+		get_cuda_log_sig_cache_map_(),
+		[](const CuLogSigCacheKey& key) { return key.device; });
 }
 
 // =========================================================================

@@ -237,11 +237,11 @@ std::unordered_map<
 >& get_cuda_log_sig_cache_map_();
 std::mutex& get_cuda_log_sig_cache_mu_();
 
-inline void upload_csr_to_gpu_(
+inline void upload_csr_to_bufs_(
 	const SparseIntMatrix& matrix,
-	int*& d_values,
-	uint64_t*& d_columns,
-	uint64_t*& d_row_offsets
+	CudaBuf<int>& value_buffer,
+	CudaBuf<uint64_t>& column_buffer,
+	CudaBuf<uint64_t>& offset_buffer
 ) {
 	uint64_t nnz = 0;
 	for (const auto& row : matrix.rows)
@@ -260,26 +260,26 @@ inline void upload_csr_to_gpu_(
 	}
 	row_offsets[matrix.n] = entry_index;
 
-	CudaBuf<int> value_buffer;
-	CudaBuf<uint64_t> column_buffer;
+	CudaBuf<int> staged_values;
+	CudaBuf<uint64_t> staged_columns;
 	if (nnz != 0) {
-		value_buffer = CudaBuf<int>(nnz * sizeof(int));
-		column_buffer = CudaBuf<uint64_t>(nnz * sizeof(uint64_t));
+		staged_values = CudaBuf<int>(nnz * sizeof(int));
+		staged_columns = CudaBuf<uint64_t>(nnz * sizeof(uint64_t));
 		CUDA_CHECK(cudaMemcpy(
-			value_buffer.get(), values.data(), nnz * sizeof(int),
+			staged_values.get(), values.data(), nnz * sizeof(int),
 			cudaMemcpyHostToDevice));
 		CUDA_CHECK(cudaMemcpy(
-			column_buffer.get(), columns.data(), nnz * sizeof(uint64_t),
+			staged_columns.get(), columns.data(), nnz * sizeof(uint64_t),
 			cudaMemcpyHostToDevice));
 	}
-	CudaBuf<uint64_t> offset_buffer(
+	CudaBuf<uint64_t> staged_offsets(
 		(matrix.n + 1) * sizeof(uint64_t));
 	CUDA_CHECK(cudaMemcpy(
-		offset_buffer.get(), row_offsets.data(),
+		staged_offsets.get(), row_offsets.data(),
 		(matrix.n + 1) * sizeof(uint64_t), cudaMemcpyHostToDevice));
-	d_values = value_buffer.release();
-	d_columns = column_buffer.release();
-	d_row_offsets = offset_buffer.release();
+	value_buffer = std::move(staged_values);
+	column_buffer = std::move(staged_columns);
+	offset_buffer = std::move(staged_offsets);
 }
 
 inline void upload_log_sig_basis_(
@@ -288,45 +288,56 @@ inline void upload_log_sig_basis_(
 	uint64_t dimension,
 	uint64_t degree
 ) {
-	if (device_cache.d_lyndon_idx == nullptr) {
-		device_cache.log_sig_len = host_cache.lyndon_idx.size();
+	if (device_cache.method < LogSigMethod::LyndonWords) {
+		CudaBuf<uint64_t> lyndon_buf;
 		if (!host_cache.lyndon_idx.empty()) {
-			CUDA_CHECK(cudaMalloc(
-				&device_cache.d_lyndon_idx,
-				host_cache.lyndon_idx.size() * sizeof(uint64_t)));
+			lyndon_buf = CudaBuf<uint64_t>(
+				host_cache.lyndon_idx.size() * sizeof(uint64_t));
 			CUDA_CHECK(cudaMemcpy(
-				device_cache.d_lyndon_idx, host_cache.lyndon_idx.data(),
+				lyndon_buf.get(), host_cache.lyndon_idx.data(),
 				host_cache.lyndon_idx.size() * sizeof(uint64_t),
 				cudaMemcpyHostToDevice));
 		}
 		auto level_index = std::make_unique<uint64_t[]>(degree + 2);
 		host_populate_level_index(level_index.get(), dimension, degree + 2);
-		CUDA_CHECK(cudaMalloc(
-			&device_cache.d_level_index,
-			(degree + 2) * sizeof(uint64_t)));
+		CudaBuf<uint64_t> level_buf((degree + 2) * sizeof(uint64_t));
 		CUDA_CHECK(cudaMemcpy(
-			device_cache.d_level_index, level_index.get(),
+			level_buf.get(), level_index.get(),
 			(degree + 2) * sizeof(uint64_t), cudaMemcpyHostToDevice));
-		device_cache.sig_len = host_sig_length(dimension, degree);
-		device_cache.buff1_len = degree >= 2
+
+		const uint64_t sig_len = host_sig_length(dimension, degree);
+		const uint64_t buff1_len = degree >= 2
 			? host_sig_length(dimension, degree - 1) : 1;
 		const uint64_t max_level_size =
 			level_index[degree + 1] - level_index[degree];
-		device_cache.threads_per_block =
+		const unsigned int threads_per_block =
 			host_choose_threads_per_block(max_level_size);
+
+		// Commit only after every device allocation and transfer has succeeded.
+		device_cache.log_sig_len = host_cache.lyndon_idx.size();
+		device_cache.d_lyndon_idx = lyndon_buf.release();
+		device_cache.d_level_index = level_buf.release();
+		device_cache.sig_len = sig_len;
+		device_cache.buff1_len = buff1_len;
+		device_cache.threads_per_block = threads_per_block;
 		device_cache.method = LogSigMethod::LyndonWords;
 	}
 	if (host_cache.method >= LogSigMethod::LyndonBasis && device_cache.method < LogSigMethod::LyndonBasis) {
-		upload_csr_to_gpu_(
-			host_cache.inv_proj_mat,
-			device_cache.d_sparse_vals,
-			device_cache.d_sparse_cols,
-			device_cache.d_sparse_row_ptr);
-		upload_csr_to_gpu_(
-			host_cache.inv_proj_mat_transpose,
-			device_cache.d_sparse_vals_t,
-			device_cache.d_sparse_cols_t,
-			device_cache.d_sparse_row_ptr_t);
+		CudaBuf<int> vals;
+		CudaBuf<uint64_t> cols;
+		CudaBuf<uint64_t> row_ptr;
+		CudaBuf<int> vals_t;
+		CudaBuf<uint64_t> cols_t;
+		CudaBuf<uint64_t> row_ptr_t;
+		upload_csr_to_bufs_(host_cache.inv_proj_mat, vals, cols, row_ptr);
+		upload_csr_to_bufs_(host_cache.inv_proj_mat_transpose, vals_t, cols_t, row_ptr_t);
+
+		device_cache.d_sparse_vals = vals.release();
+		device_cache.d_sparse_cols = cols.release();
+		device_cache.d_sparse_row_ptr = row_ptr.release();
+		device_cache.d_sparse_vals_t = vals_t.release();
+		device_cache.d_sparse_cols_t = cols_t.release();
+		device_cache.d_sparse_row_ptr_t = row_ptr_t.release();
 		device_cache.method = LogSigMethod::LyndonBasis;
 	}
 }
@@ -352,10 +363,17 @@ inline void prepare_log_sig_cuda_(
 	LogSigCache host_cache(
 		dimension, degree, basis_method, cache_directory, use_disk);
 	std::lock_guard<std::mutex> lock(get_cuda_log_sig_cache_mu_());
-	auto [found, inserted] = get_cuda_log_sig_cache_map_().try_emplace(key);
-	if (found->second.method < basis_method)
-		upload_log_sig_basis_(
-			found->second, host_cache.basis(basis_method), dimension, degree);
+	auto& cache_map = get_cuda_log_sig_cache_map_();
+	auto [found, inserted] = cache_map.try_emplace(key);
+	try {
+		if (found->second.method < basis_method)
+			upload_log_sig_basis_(
+				found->second, host_cache.basis(basis_method), dimension, degree);
+	} catch (...) {
+		if (inserted)
+			cache_map.erase(found);
+		throw;
+	}
 }
 
 inline const CUDALogSigCache& get_cuda_log_sig_cache(
@@ -374,16 +392,18 @@ inline const CUDALogSigCache& get_cuda_log_sig_cache(
 	return found->second;
 }
 
+void release_log_sig_cache_state();
 void clear_cuda_branched_sig_gpu_cache_();
 void clear_cuda_branched_log_sig_gpu_cache_();
+void release_sig_kernel_poly_state();
+void release_branched_sig_kernel_poly_state();
 
 inline void clear_cache_cuda_(bool use_disk) {
-	{
-		std::lock_guard<std::mutex> lock(get_cuda_log_sig_cache_mu_());
-		get_cuda_log_sig_cache_map_().clear();
-	}
+	release_log_sig_cache_state();
 	clear_cuda_branched_sig_gpu_cache_();
 	clear_cuda_branched_log_sig_gpu_cache_();
+	release_sig_kernel_poly_state();
+	release_branched_sig_kernel_poly_state();
 	if (use_disk) {
 		ensure_cuda_cache_dir_();
 		std::filesystem::remove_all(

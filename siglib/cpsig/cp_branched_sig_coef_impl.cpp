@@ -546,8 +546,9 @@ void branched_sig_coef_(
 
 	const bool has_correction = correction_len != 0;
 	const uint64_t aug_dimension = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
-	const auto& cache = get_branched_sig_coef_cache(tree_data, tree_data_len, dimension,
+	const auto cache_ptr = get_branched_sig_coef_cache(tree_data, tree_data_len, dimension,
 		aug_dimension, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	const uint64_t num_indices = cache.target_indices.size();
 	const uint64_t cache_size = cache.inv_tree_factorial.size();
 	const uint64_t flat_path_length = length * dimension;
@@ -613,8 +614,9 @@ void branched_sig_coef_backprop_(
 
 	const bool has_correction = correction_len != 0;
 	const uint64_t aug_dimension = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
-	const auto& cache = get_branched_sig_coef_cache(tree_data, tree_data_len, dimension,
+	const auto cache_ptr = get_branched_sig_coef_cache(tree_data, tree_data_len, dimension,
 		aug_dimension, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	const uint64_t num_indices = cache.target_indices.size();
 	const uint64_t cache_size = cache.inv_tree_factorial.size();
 	const uint64_t flat_path_length = length * dimension;

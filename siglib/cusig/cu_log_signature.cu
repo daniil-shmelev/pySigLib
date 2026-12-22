@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 // =========================================================================
 // Scratch buffer workspace - cached across calls to avoid per-call
@@ -62,15 +63,21 @@ struct CUDALogSigWorkspace {
 		if (d_buff2) { cudaFree(d_buff2); d_buff2 = nullptr; buff2_bytes = 0; }
 	}
 
+	CUDALogSigWorkspace() = default;
+	CUDALogSigWorkspace(const CUDALogSigWorkspace&) = delete;
+	CUDALogSigWorkspace& operator=(const CUDALogSigWorkspace&) = delete;
+
 	~CUDALogSigWorkspace() { free(); }
 };
 
-static CUDALogSigWorkspace g_workspace;
+static std::unordered_map<int, CUDALogSigWorkspace> g_workspaces;
 static std::mutex g_workspace_mu;
 
 void free_cuda_log_sig_workspace_() {
 	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	g_workspace.free();
+	cuda_sync_and_clear_device_map(
+		g_workspaces,
+		[](int device) { return device; });
 }
 
 // =========================================================================
@@ -207,8 +214,11 @@ void sig_to_log_sig_cuda_core_(
 	// Allocate scratch buffers via workspace cache
 	const uint64_t buff1_len = degree >= 2 ? host_sig_length(dimension, degree - 1) : 1;
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	g_workspace.ensure(0, sizeof(T) * batch_size * buff1_len, sizeof(T) * batch_size * sig_len);
+	auto& ws = g_workspaces[device];
+	ws.ensure(0, sizeof(T) * batch_size * buff1_len, sizeof(T) * batch_size * sig_len);
 
 	// Choose threads per block based on largest level size
 	uint64_t max_level_size = level_index_host[degree + 1] - level_index_host[degree];
@@ -224,8 +234,8 @@ void sig_to_log_sig_cuda_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_kernel<T><<<
 			batch_chunk.grid, threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(g_workspace.d_buff1),
-				static_cast<T*>(g_workspace.d_buff2),
+				sig, out, static_cast<T*>(ws.d_buff1),
+				static_cast<T*>(ws.d_buff2),
 				d_level_index.get(), degree, sig_len, buff1_len,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -389,8 +399,11 @@ void sig_to_log_sig_cuda_m1_core_(
 	const uint64_t buff1_len = cache.buff1_len;
 	const uint64_t log_sig_len = cache.log_sig_len;
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	g_workspace.ensure(
+	auto& ws = g_workspaces[device];
+	ws.ensure(
 		sizeof(T) * batch_size * sig_len,
 		sizeof(T) * batch_size * buff1_len,
 		sizeof(T) * batch_size * sig_len
@@ -405,9 +418,9 @@ void sig_to_log_sig_cuda_m1_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_m1_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(g_workspace.d_temp),
-				static_cast<T*>(g_workspace.d_buff1),
-				static_cast<T*>(g_workspace.d_buff2),
+				sig, out, static_cast<T*>(ws.d_temp),
+				static_cast<T*>(ws.d_buff1),
+				static_cast<T*>(ws.d_buff2),
 				cache.d_level_index, cache.d_lyndon_idx,
 				degree, sig_len, buff1_len, log_sig_len,
 				batch_chunk.offset, batch_chunk.size
@@ -435,8 +448,11 @@ void sig_to_log_sig_cuda_m2_core_(
 	const uint64_t buff1_len = cache.buff1_len;
 	const uint64_t log_sig_len = cache.log_sig_len;
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_workspace_mu);
-	g_workspace.ensure(
+	auto& ws = g_workspaces[device];
+	ws.ensure(
 		sizeof(T) * batch_size * sig_len,
 		sizeof(T) * batch_size * buff1_len,
 		sizeof(T) * batch_size * sig_len
@@ -451,9 +467,9 @@ void sig_to_log_sig_cuda_m2_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_m2_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(g_workspace.d_temp),
-				static_cast<T*>(g_workspace.d_buff1),
-				static_cast<T*>(g_workspace.d_buff2),
+				sig, out, static_cast<T*>(ws.d_temp),
+				static_cast<T*>(ws.d_buff1),
+				static_cast<T*>(ws.d_buff2),
 				cache.d_level_index, cache.d_lyndon_idx,
 				cache.d_sparse_vals, cache.d_sparse_cols, cache.d_sparse_row_ptr,
 				degree, sig_len, buff1_len, log_sig_len,
@@ -493,15 +509,21 @@ struct CUDALogSigBackpropWorkspace {
 		if (d_derivs) { cudaFree(d_derivs); d_derivs = nullptr; derivs_bytes = 0; }
 	}
 
+	CUDALogSigBackpropWorkspace() = default;
+	CUDALogSigBackpropWorkspace(const CUDALogSigBackpropWorkspace&) = delete;
+	CUDALogSigBackpropWorkspace& operator=(const CUDALogSigBackpropWorkspace&) = delete;
+
 	~CUDALogSigBackpropWorkspace() { free(); }
 };
 
-static CUDALogSigBackpropWorkspace g_bp_workspace;
+static std::unordered_map<int, CUDALogSigBackpropWorkspace> g_bp_workspaces;
 static std::mutex g_bp_workspace_mu;
 
 void free_cuda_log_sig_backprop_workspace_() {
 	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	g_bp_workspace.free();
+	cuda_sync_and_clear_device_map(
+		g_bp_workspaces,
+		[](int device) { return device; });
 }
 
 void release_log_sig_state() {
@@ -608,10 +630,13 @@ void sig_to_log_sig_backprop_cuda_core_(
 
 	const size_t derivs_size = sizeof(T) * batch_size * sig_len;
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	g_bp_workspace.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
+	auto& ws = g_bp_workspaces[device];
+	ws.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
 
-	CUDA_CHECK(cudaMemcpy(g_bp_workspace.d_derivs, log_sig_derivs, derivs_size, cudaMemcpyDeviceToDevice));
+	CUDA_CHECK(cudaMemcpy(ws.d_derivs, log_sig_derivs, derivs_size, cudaMemcpyDeviceToDevice));
 
 	uint64_t max_level_size = level_index_host[degree + 1] - level_index_host[degree];
 	unsigned int threads_per_block = host_choose_threads_per_block(max_level_size);
@@ -625,8 +650,8 @@ void sig_to_log_sig_backprop_cuda_core_(
 			1, batch_size, batch_offset);
 		sig_to_log_sig_backprop_kernel<T><<<
 			batch_chunk.grid, threads_per_block, smem_size>>>(
-				sig, out, static_cast<T*>(g_bp_workspace.d_derivs),
-				static_cast<T*>(g_bp_workspace.d_buf), d_level_index.get(),
+				sig, out, static_cast<T*>(ws.d_derivs),
+				static_cast<T*>(ws.d_buf), d_level_index.get(),
 				dimension, degree, sig_len, buff1_len, scratch_per_element,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -728,8 +753,11 @@ void sig_to_log_sig_backprop_cuda_m1_core_(
 
 	const size_t derivs_size = sizeof(T) * batch_size * sig_len;
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	g_bp_workspace.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
+	auto& ws = g_bp_workspaces[device];
+	ws.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
 
 	size_t smem_size = (degree + 2) * sizeof(uint64_t) + cache.threads_per_block * sizeof(T);
 
@@ -742,8 +770,8 @@ void sig_to_log_sig_backprop_cuda_m1_core_(
 		sig_to_log_sig_backprop_m1_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
 				sig, out, log_sig_derivs,
-				static_cast<T*>(g_bp_workspace.d_derivs),
-				static_cast<T*>(g_bp_workspace.d_buf),
+				static_cast<T*>(ws.d_derivs),
+				static_cast<T*>(ws.d_buf),
 				cache.d_level_index, cache.d_lyndon_idx,
 				dimension, degree, sig_len, buff1_len, log_sig_len,
 				scratch_per_element, batch_chunk.offset, batch_chunk.size
@@ -860,8 +888,11 @@ void sig_to_log_sig_backprop_cuda_m2_core_(
 
 	const size_t derivs_size = sizeof(T) * batch_size * sig_len;
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_bp_workspace_mu);
-	g_bp_workspace.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
+	auto& ws = g_bp_workspaces[device];
+	ws.ensure(sizeof(T) * batch_size * scratch_per_element, derivs_size);
 
 	size_t smem_size = (degree + 2) * sizeof(uint64_t) + cache.threads_per_block * sizeof(T);
 
@@ -874,8 +905,8 @@ void sig_to_log_sig_backprop_cuda_m2_core_(
 		sig_to_log_sig_backprop_m2_kernel<T><<<
 			batch_chunk.grid, cache.threads_per_block, smem_size>>>(
 				sig, out, log_sig_derivs,
-				static_cast<T*>(g_bp_workspace.d_derivs),
-				static_cast<T*>(g_bp_workspace.d_buf),
+				static_cast<T*>(ws.d_derivs),
+				static_cast<T*>(ws.d_buf),
 				cache.d_level_index, cache.d_lyndon_idx,
 				cache.d_sparse_vals_t, cache.d_sparse_cols_t,
 				cache.d_sparse_row_ptr_t,

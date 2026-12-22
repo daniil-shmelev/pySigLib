@@ -190,11 +190,15 @@ static std::mutex s_gpu_coef_cache_map_mu;
 void release_branched_sig_gpu_state() {
 	{
 		std::lock_guard<std::mutex> lock(s_gpu_cache_map_mu);
-		s_gpu_cache_map.clear();
+		cuda_sync_and_clear_device_map(
+			s_gpu_cache_map,
+			[](const BranchedSigCacheKey& key) { return key.device; });
 	}
 	{
 		std::lock_guard<std::mutex> lock(s_gpu_coef_cache_map_mu);
-		s_gpu_coef_cache_map.clear();
+		cuda_sync_and_clear_device_map(
+			s_gpu_coef_cache_map,
+			[](const BranchedSigCoefCacheKey& key) { return key.device; });
 	}
 }
 

@@ -15,6 +15,9 @@
 
 #include "cp_test_helpers.h"
 
+#include <atomic>
+#include <thread>
+
         TEST(lyndonWordsTest, AllLyndonWordsTest1) {
             uint64_t dimension = 2, degree = 3;
             std::vector<word> result = all_lyndon_words(dimension, degree);
@@ -1004,4 +1007,73 @@ TEST(logSigPathBackpropTest, FusedTileTailDirectionalDerivative) {
     ASSERT_EQ(log_sig_from_path_d(path.data(), minus.data(), 1, length, dimension, degree, 1), 0);
     for (uint64_t i = 0; i < m; ++i) numerical += weight[i] * (plus[i] - minus[i]) / (2 * eps);
     EXPECT_NEAR(derivative, numerical, 1e-8);
+}
+
+TEST(logSigCacheConcurrencyTest, ConcurrentPrepareUpgradeAndClear) {
+    constexpr uint64_t dimension = 3, degree = 4;
+    const uint64_t slen = sig_length(dimension, degree);
+    const uint64_t m = log_sig_length(dimension, degree);
+
+    ASSERT_EQ(clear_cache(false), 0);
+    ASSERT_EQ(prepare_log_sig(dimension, degree, 2, false), 0);
+    ASSERT_EQ(prepare_log_sig(dimension, degree, 3, false), 0);
+
+    std::vector<double> sig(slen, 0.0);
+    sig[0] = 1.0;
+    for (uint64_t i = 1; i <= dimension; ++i)
+        sig[i] = 0.1 * static_cast<double>(i);
+
+    std::vector<double> ls1(m, 0.05), ls2(m, -0.03);
+    std::atomic<bool> failed{ false };
+    std::atomic<bool> done{ false };
+
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            std::vector<double> out_basis(m);
+            std::vector<double> out_bch(m);
+            for (int iter = 0; iter < 40; ++iter) {
+                const int method = 1 + ((iter + t) % 3);
+                const int prep_rc = prepare_log_sig(dimension, degree, method, false);
+                if (prep_rc != 0) {
+                    failed.store(true);
+                    return;
+                }
+                const int ls_rc = sig_to_log_sig_d(
+                    sig.data(), out_basis.data(), 1, dimension, degree,
+                    false, false, 2, true, 1);
+                if (ls_rc != 0 && ls_rc != 5) {
+                    failed.store(true);
+                    return;
+                }
+                const int bch_rc = log_sig_combine_d(
+                    ls1.data(), ls2.data(), out_bch.data(), 1, dimension, degree, 1);
+                if (bch_rc != 0 && bch_rc != 5) {
+                    failed.store(true);
+                    return;
+                }
+            }
+        });
+    }
+
+    std::thread clearer([&]() {
+        while (!done.load()) {
+            if (clear_cache(false) != 0) {
+                failed.store(true);
+                return;
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    for (auto& w : workers)
+        w.join();
+    done.store(true);
+    clearer.join();
+
+    EXPECT_FALSE(failed.load());
+    ASSERT_EQ(prepare_log_sig(dimension, degree, 3, false), 0);
+    std::vector<double> out(m);
+    EXPECT_EQ(log_sig_combine_d(ls1.data(), ls2.data(), out.data(), 1, dimension, degree, 1), 0);
 }

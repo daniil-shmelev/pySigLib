@@ -23,6 +23,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 
 // =========================================================================
 // tensor_exp: exp(x) = 1 + P_1 + ... + P_N, P_1=x, P_n=x \otimes P_{n-1}/n
@@ -451,15 +452,21 @@ struct CUDAExpSigWorkspace {
 		f(d_expand_mat, expand_mat_bytes);
 	}
 
+	CUDAExpSigWorkspace() = default;
+	CUDAExpSigWorkspace(const CUDAExpSigWorkspace&) = delete;
+	CUDAExpSigWorkspace& operator=(const CUDAExpSigWorkspace&) = delete;
+
 	~CUDAExpSigWorkspace() { free(); }
 };
 
-static CUDAExpSigWorkspace g_exp_workspace;
+static std::unordered_map<int, CUDAExpSigWorkspace> g_exp_workspaces;
 static std::mutex g_exp_workspace_mu;
 
 void release_exp_sig_state() {
 	std::lock_guard<std::mutex> lock(g_exp_workspace_mu);
-	g_exp_workspace.free();
+	cuda_sync_and_clear_device_map(
+		g_exp_workspaces,
+		[](int device) { return device; });
 }
 
 // =========================================================================
@@ -676,10 +683,13 @@ void logsig_to_sig_cuda_core_(
 			build_expansion_matrix_d(h_expand.get(), sig_len, m, dimension, degree, method);
 	}
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_exp_workspace_mu);
+	auto& ws = g_exp_workspaces[device];
 
 	if (method == LogSigMethod::Expanded) {
-		g_exp_workspace.ensure_forward(sizeof(T) * batch_size * 2 * sig_len);
+		ws.ensure_forward(sizeof(T) * batch_size * 2 * sig_len);
 
 		configure_dynamic_smem(
 			logsig_to_sig_kernel<T>, smem_size, "CUDA log sig to sig");
@@ -687,7 +697,7 @@ void logsig_to_sig_cuda_core_(
 			const auto batch_chunk = make_cuda_batch_grid_chunk(
 				1, batch_size, batch_offset);
 			logsig_to_sig_kernel<T><<<batch_chunk.grid, threads, smem_size>>>(
-				log_sig, out, static_cast<T*>(g_exp_workspace.d_buff),
+				log_sig, out, static_cast<T*>(ws.d_buff),
 				d_level_index.get(), degree, sig_len,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -696,11 +706,11 @@ void logsig_to_sig_cuda_core_(
 	}
 	else {
 		size_t mat_bytes = sizeof(T) * sig_len * m;
-		g_exp_workspace.ensure_expand_mat(mat_bytes);
-		CUDA_CHECK(cudaMemcpy(g_exp_workspace.d_expand_mat, h_expand.get(), mat_bytes, cudaMemcpyHostToDevice));
+		ws.ensure_expand_mat(mat_bytes);
+		CUDA_CHECK(cudaMemcpy(ws.d_expand_mat, h_expand.get(), mat_bytes, cudaMemcpyHostToDevice));
 
-		g_exp_workspace.ensure_forward(sizeof(T) * batch_size * 2 * sig_len);
-		g_exp_workspace.ensure_expanded(sizeof(T) * batch_size * sig_len);
+		ws.ensure_forward(sizeof(T) * batch_size * 2 * sig_len);
+		ws.ensure_expanded(sizeof(T) * batch_size * sig_len);
 
 		configure_dynamic_smem(
 			logsig_to_sig_m12_kernel<T>, smem_size,
@@ -710,9 +720,9 @@ void logsig_to_sig_cuda_core_(
 				1, batch_size, batch_offset);
 			logsig_to_sig_m12_kernel<T><<<batch_chunk.grid, threads, smem_size>>>(
 				log_sig, out,
-				static_cast<T*>(g_exp_workspace.d_expanded),
-				static_cast<T*>(g_exp_workspace.d_buff),
-				static_cast<T*>(g_exp_workspace.d_expand_mat),
+				static_cast<T*>(ws.d_expanded),
+				static_cast<T*>(ws.d_buff),
+				static_cast<T*>(ws.d_expand_mat),
 				d_level_index.get(), degree, sig_len, m,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -768,10 +778,13 @@ void logsig_to_sig_backprop_cuda_core_(
 			build_expansion_matrix_d(h_expand.get(), sig_len, m, dimension, degree, method);
 	}
 
+	int device = 0;
+	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(g_exp_workspace_mu);
+	auto& ws = g_exp_workspaces[device];
 
 	if (method == LogSigMethod::Expanded) {
-		g_exp_workspace.ensure_backward(
+		ws.ensure_backward(
 			sizeof(T) * batch_size * degree * sig_len,   // P_all
 			sizeof(T) * batch_size * 2 * sig_len         // dP + dP_next
 		);
@@ -785,8 +798,8 @@ void logsig_to_sig_backprop_cuda_core_(
 			logsig_to_sig_backprop_kernel<T><<<
 				batch_chunk.grid, threads, smem_size>>>(
 					d_logsig, d_sig, log_sig,
-					static_cast<T*>(g_exp_workspace.d_intermediates),
-					static_cast<T*>(g_exp_workspace.d_dS),
+					static_cast<T*>(ws.d_intermediates),
+					static_cast<T*>(ws.d_dS),
 					d_level_index.get(), degree, sig_len,
 					batch_chunk.offset, batch_chunk.size
 				);
@@ -795,16 +808,16 @@ void logsig_to_sig_backprop_cuda_core_(
 	}
 	else {
 		size_t mat_bytes = sizeof(T) * sig_len * m;
-		g_exp_workspace.ensure_expand_mat(mat_bytes);
-		CUDA_CHECK(cudaMemcpy(g_exp_workspace.d_expand_mat, h_expand.get(), mat_bytes, cudaMemcpyHostToDevice));
+		ws.ensure_expand_mat(mat_bytes);
+		CUDA_CHECK(cudaMemcpy(ws.d_expand_mat, h_expand.get(), mat_bytes, cudaMemcpyHostToDevice));
 
-		g_exp_workspace.ensure_expanded(sizeof(T) * batch_size * sig_len);
-		g_exp_workspace.ensure_backward(
+		ws.ensure_expanded(sizeof(T) * batch_size * sig_len);
+		ws.ensure_backward(
 			sizeof(T) * batch_size * degree * sig_len,     // P_all
 			sizeof(T) * batch_size * 2 * sig_len           // dP + dP_next
 		);
 
-		g_exp_workspace.ensure_d_expanded(sizeof(T) * batch_size * sig_len);
+		ws.ensure_d_expanded(sizeof(T) * batch_size * sig_len);
 
 		configure_dynamic_smem(
 			logsig_to_sig_m12_backprop_kernel<T>, smem_size,
@@ -815,11 +828,11 @@ void logsig_to_sig_backprop_cuda_core_(
 			logsig_to_sig_m12_backprop_kernel<T><<<
 				batch_chunk.grid, threads, smem_size>>>(
 					d_logsig, d_sig, log_sig,
-					static_cast<T*>(g_exp_workspace.d_expand_mat),
-					static_cast<T*>(g_exp_workspace.d_expanded),
-					static_cast<T*>(g_exp_workspace.d_d_expanded),
-					static_cast<T*>(g_exp_workspace.d_intermediates),
-					static_cast<T*>(g_exp_workspace.d_dS),
+					static_cast<T*>(ws.d_expand_mat),
+					static_cast<T*>(ws.d_expanded),
+					static_cast<T*>(ws.d_d_expanded),
+					static_cast<T*>(ws.d_intermediates),
+					static_cast<T*>(ws.d_dS),
 					d_level_index.get(), degree, sig_len, m,
 					batch_chunk.offset, batch_chunk.size
 				);

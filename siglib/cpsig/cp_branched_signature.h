@@ -1051,7 +1051,8 @@ void branched_signature_(
 		throw std::invalid_argument("correction cannot be used with lead_lag=true");
 	const bool has_correction = correction_len != 0;
 	uint64_t aug_dim = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
-	const auto& cache = get_branched_sig_cache(aug_dim, max_nodes, planar);
+	const auto cache_ptr = get_branched_sig_cache(aug_dim, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t flat_path_length = length * dimension;
 	uint64_t out_stride = scalar_term ? total_len : total_len - 1;
@@ -1121,7 +1122,8 @@ void branched_sig_combine_(
 	bool planar = false,
 	bool scalar_term = true
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t stride = scalar_term ? total_len : total_len - 1;
 	auto work_range = [&](uint64_t start, uint64_t end) {
@@ -1180,7 +1182,8 @@ void branched_sig_combine_backprop_(
 	bool planar = false,
 	bool scalar_term = true
 ) {
-	const auto& cache = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t stride = scalar_term ? total_len : total_len - 1;
 
@@ -2248,7 +2251,8 @@ void branched_sig_backprop_(
 		throw std::invalid_argument("correction cannot be used with lead_lag=true");
 	const bool has_correction = correction_len != 0;
 	uint64_t aug_dim = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
-	const auto& cache = get_branched_sig_cache(aug_dim, max_nodes, planar);
+	const auto cache_ptr = get_branched_sig_cache(aug_dim, max_nodes, planar);
+	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t flat_path_length = length * dimension;
 	uint64_t in_stride = scalar_term ? total_len : total_len - 1;

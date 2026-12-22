@@ -22,15 +22,26 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 inline constexpr const char* cu_cache_folder_name = "pysiglib_cache";
 
-inline std::filesystem::path& get_cuda_cache_dir_() {
-	static std::filesystem::path dir;
-	return dir;
+std::filesystem::path& cuda_cache_dir_storage_();
+std::shared_mutex& cuda_cache_dir_mu_();
+
+inline std::filesystem::path get_cuda_cache_dir_() {
+	std::shared_lock<std::shared_mutex> lock(cuda_cache_dir_mu_());
+	return cuda_cache_dir_storage_();
+}
+
+inline void clear_cuda_cache_dir_() {
+	std::unique_lock<std::shared_mutex> lock(cuda_cache_dir_mu_());
+	cuda_cache_dir_storage_().clear();
 }
 
 inline void set_cache_dir_cuda_(const char* dir) {
@@ -40,43 +51,44 @@ inline void set_cache_dir_cuda_(const char* dir) {
 	std::filesystem::path cache_path = dir_path / cu_cache_folder_name;
 	if (!std::filesystem::exists(cache_path))
 		std::filesystem::create_directories(cache_path);
-	get_cuda_cache_dir_() = dir_path;
+	std::unique_lock<std::shared_mutex> lock(cuda_cache_dir_mu_());
+	cuda_cache_dir_storage_() = std::move(dir_path);
 }
 
 inline void set_default_cuda_cache_dir_() {
 #ifdef _WIN32
-	char* dir = nullptr;
-	size_t len;
-	const errno_t err = _dupenv_s(&dir, &len, "LOCALAPPDATA");
-	if (err || !dir)
+	char* raw_dir = nullptr;
+	size_t len = 0;
+	const errno_t err = _dupenv_s(&raw_dir, &len, "LOCALAPPDATA");
+	std::unique_ptr<char, decltype(&std::free)> dir_guard(raw_dir, &std::free);
+	if (err || !dir_guard)
 		throw default_cache_dir_error("Failed to get default cache directory.");
+	std::filesystem::path dir_path = dir_guard.get();
 #elif __APPLE__
 	const char* home = std::getenv("HOME");
 	if (!home)
 		throw default_cache_dir_error("$HOME is not set; cannot determine default cache directory.");
-	std::string dir_str = std::string(home) + "/Library/Caches";
-	const char* dir = dir_str.c_str();
+	std::filesystem::path dir_path = std::string(home) + "/Library/Caches";
 #else
 	const char* home = std::getenv("HOME");
 	if (!home)
 		throw default_cache_dir_error("$HOME is not set; cannot determine default cache directory.");
-	std::string dir_str = std::string(home) + "/.cache";
-	const char* dir = dir_str.c_str();
+	std::filesystem::path dir_path = std::string(home) + "/.cache";
 #endif
-	std::filesystem::path dir_path = dir;
 	std::filesystem::path cache_path = dir_path / cu_cache_folder_name;
 	if (!std::filesystem::exists(cache_path))
 		std::filesystem::create_directories(cache_path);
-	get_cuda_cache_dir_() = dir_path;
-#ifdef _WIN32
-	free(dir);
-#endif
+	std::unique_lock<std::shared_mutex> lock(cuda_cache_dir_mu_());
+	if (cuda_cache_dir_storage_().empty())
+		cuda_cache_dir_storage_() = std::move(dir_path);
 }
 
 inline void ensure_cuda_cache_dir_() {
-	auto& dir = get_cuda_cache_dir_();
-	if (dir.empty())
+	std::filesystem::path dir = get_cuda_cache_dir_();
+	if (dir.empty()) {
 		set_default_cuda_cache_dir_();
+		dir = get_cuda_cache_dir_();
+	}
 	auto cache_path = dir / cu_cache_folder_name;
 	if (!std::filesystem::exists(cache_path))
 		std::filesystem::create_directories(cache_path);

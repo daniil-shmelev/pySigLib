@@ -48,7 +48,9 @@ inline CudaPathWorkspaces& cuda_path_workspaces() {
 inline void release_cuda_path_workspaces() {
 	auto& workspaces = cuda_path_workspaces();
 	std::lock_guard lock(workspaces.mutex);
-	workspaces.devices.clear();
+	cuda_sync_and_clear_device_map(
+		workspaces.devices,
+		[](int device) { return device; });
 }
 
 #ifdef __CUDACC__

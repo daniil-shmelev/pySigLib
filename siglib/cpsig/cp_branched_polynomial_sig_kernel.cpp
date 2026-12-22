@@ -17,7 +17,6 @@
 #include "cpsig.h"
 #include "macros.h"
 #include "cp_dispatch.h"
-#include "cache_lifecycle/cp_bch_cache.h"
 #include "cache_lifecycle/cp_poly_cache.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "cache_lifecycle/cp_branched_log_cache.h"

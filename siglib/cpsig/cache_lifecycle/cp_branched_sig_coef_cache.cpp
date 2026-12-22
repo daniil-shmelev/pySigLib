@@ -17,6 +17,7 @@
 #include "cp_branched_sig_coef_cache.h"
 #include "disk_cache.h"
 #include "errors.h"
+#include "locked_cache_registry.h"
 
 namespace {
 struct BranchedSigCoefCacheKey {
@@ -50,14 +51,10 @@ struct BranchedSigCoefCacheKeyHash {
 	}
 };
 
-struct BranchedSigCoefCacheRegistry {
-	std::unordered_map<
-		BranchedSigCoefCacheKey,
-		BranchedSigCoefCache,
-		BranchedSigCoefCacheKeyHash
-	> map;
-	std::shared_mutex mu;
-};
+using BranchedSigCoefCacheRegistry = LockedCacheRegistry<
+	BranchedSigCoefCacheKey,
+	BranchedSigCoefCache,
+	BranchedSigCoefCacheKeyHash>;
 
 BranchedSigCoefCacheRegistry& branched_sig_coef_cache_registry() {
 	static BranchedSigCoefCacheRegistry registry;
@@ -99,39 +96,34 @@ void prepare_branched_sig_coef_cache(
 	auto key = make_branched_sig_coef_cache_key(tree_data, tree_data_len,
 		data_dimension, dimension, max_nodes, planar);
 	auto& registry = branched_sig_coef_cache_registry();
-	{
-		std::shared_lock rlock(registry.mu);
-		if (registry.map.find(key) != registry.map.end())
-			return;
-	}
+	if (registry.find(key))
+		return;
 
-	BranchedSigCoefCache cache;
+	auto cache = std::make_shared<BranchedSigCoefCache>();
 	std::filesystem::path cache_dir;
 	if (use_disk) {
 		cache_dir = get_cache_dir() / cache_folder_name;
 		std::filesystem::create_directories(cache_dir);
 		if (read_branched_sig_coef_cache(
 			cache_dir, data_dimension, dimension, max_nodes, planar,
-			key.tree_data, cache)) {
-			std::unique_lock wlock(registry.mu);
-			registry.map.try_emplace(std::move(key), std::move(cache));
+			key.tree_data, *cache)) {
+			registry.insert_if_absent(std::move(key), std::move(cache));
 			return;
 		}
 	}
 
-	cache = BranchedSigCoefCache(
+	*cache = BranchedSigCoefCache(
 		key.tree_data.data(), key.tree_data.size(), data_dimension, dimension,
 		max_nodes, planar);
 	if (use_disk)
 		write_branched_sig_coef_cache(
 			cache_dir, data_dimension, dimension, max_nodes, planar,
-			key.tree_data, cache);
+			key.tree_data, *cache);
 
-	std::unique_lock wlock(registry.mu);
-	registry.map.try_emplace(std::move(key), std::move(cache));
+	registry.insert_if_absent(std::move(key), std::move(cache));
 }
 
-const BranchedSigCoefCache& get_branched_sig_coef_cache(
+std::shared_ptr<const BranchedSigCoefCache> get_branched_sig_coef_cache(
 	const uint64_t* tree_data,
 	uint64_t tree_data_len,
 	uint64_t data_dimension,
@@ -141,17 +133,13 @@ const BranchedSigCoefCache& get_branched_sig_coef_cache(
 ) {
 	const auto key = make_branched_sig_coef_cache_key(tree_data, tree_data_len,
 		data_dimension, dimension, max_nodes, planar);
-	auto& registry = branched_sig_coef_cache_registry();
-	std::shared_lock rlock(registry.mu);
-	const auto it = registry.map.find(key);
-	if (it == registry.map.end())
+	auto cache = branched_sig_coef_cache_registry().find(key);
+	if (!cache)
 		throw cache_not_found_error(
 			"Branched signature coefficient cache not found - call prepare_branched_sig_coef first");
-	return it->second;
+	return cache;
 }
 
 void clear_branched_sig_coef_cache() {
-	auto& registry = branched_sig_coef_cache_registry();
-	std::unique_lock wlock(registry.mu);
-	registry.map.clear();
+	branched_sig_coef_cache_registry().clear();
 }
