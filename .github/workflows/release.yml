@@ -546,10 +546,7 @@ jobs:
             $wheel = $_.FullName
             Invoke-Checked { python -m pip install $wheel }
           }
-          Invoke-Checked { python -m pip install pytest }
-          $needs_jax = & python -c "import sys; print('yes' if sys.version_info >= (3,11) else 'no')"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($needs_jax.Trim() -eq 'yes') { Invoke-Checked { python -m pip install 'jax>=0.9.1' } }
+          Invoke-Checked { python -m pip install pytest 'jax>=0.9.1' }
       - name: Verify installed version matches input
         working-directory: ${{ runner.temp }}
         env:
@@ -1074,10 +1071,7 @@ jobs:
             Start-Sleep -Seconds 15
           }
           if (-not $installed) { Write-Error "TestPyPI install failed after 5 attempts"; exit 1 }
-          Invoke-Checked { python -m pip install pytest }
-          $needs_jax = & python -c "import sys; print('yes' if sys.version_info >= (3,11) else 'no')"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($needs_jax.Trim() -eq 'yes') { Invoke-Checked { python -m pip install 'jax>=0.9.1' } }
+          Invoke-Checked { python -m pip install pytest 'jax>=0.9.1' }
       - name: Verify installed version
         working-directory: ${{ runner.temp }}
         env:

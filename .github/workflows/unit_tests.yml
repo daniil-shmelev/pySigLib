@@ -43,12 +43,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install CPU PyTorch (Linux)
+        if: runner.os == 'Linux'
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
       - name: Install dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -r requirements.txt
-          python3 -m pip install pytest 'jax>=0.9.1'
-          python3 -m pip install kauri
+          python -m pip install -r requirements.txt
+          python -m pip install pytest 'jax>=0.9.1'
+          python -m pip install kauri
 
       - name: Install package (with C++ unit tests)
         if: matrix.python-version == '3.14'
