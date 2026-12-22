@@ -204,7 +204,7 @@ jobs:
   # ============================================================
   build-macos:
     name: Build macOS wheels
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
       - uses: pypa/cibuildwheel@v3.2
@@ -219,21 +219,16 @@ jobs:
   # Test jobs — install the built wheels in a fresh environment and
   # run the test suite. These validate both "the wheel installs cleanly"
   # and "the Python code continues to work end-to-end" across the minimum
-  # (3.9) and latest (3.13) Python versions we support.
+  # (3.11) and latest (3.14) Python versions we support.
   # ============================================================
 
   test-linux-cpu:
     name: Test Linux CPU wheel (py${{ matrix.python-version }})
     needs: build-linux-cpu
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
-        include:
-          # Python 3.9 is not available on Ubuntu 26.04 (ubuntu-latest).
-          - os: ubuntu-24.04
-            python-version: '3.9'
-          - os: ubuntu-latest
-            python-version: '3.13'
+        python-version: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -247,7 +242,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install dist/*.whl
-          pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          pip install pytest 'jax>=0.9.1'
       # Downstream steps use `working-directory: ${{ runner.temp }}` so `import
       # pysiglib` resolves to the installed wheel, not the checked-out source
       # tree (which lacks the generated _config.py and native libs).
@@ -261,7 +256,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: pytest ${{ github.workspace }}/tests/ -v
       - name: Run C++ CPU tests
-        if: matrix.python-version == '3.13'
+        if: matrix.python-version == '3.14'
         run: |
           cpsig_library=$(python -c "import importlib.metadata as m; print(m.distribution('pysiglib').locate_file('pysiglib/libcpsig.so'))")
           tbb_library=$(python -c "import importlib.metadata as m; d=m.distribution('pysiglib'); print(next(d.locate_file(f) for f in d.files if f.name.startswith('libtbb') and '.so' in f.name))")
@@ -277,8 +272,8 @@ jobs:
   # package managers) to catch glibc-edge and linker issues that
   # manylinux's static analysis cannot cover. Rocky 8 is particularly
   # important — its glibc 2.28 is the exact lower bound of the
-  # manylinux_2_28 tag the wheel claims. Rocky 8's default python3 is 3.6
-  # (below our >=3.9 requirement) so we install python39 as a fallback.
+  # manylinux_2_28 tag the wheel claims. Rocky 8/9 ship older system python3
+  # (below our >=3.11 requirement) so we install python3.11 as a fallback.
   test-linux-distros:
     name: Test Linux CPU wheel on ${{ matrix.distro }}
     needs: build-linux-cpu
@@ -287,7 +282,7 @@ jobs:
       fail-fast: false
       matrix:
         distro:
-          - ubuntu:22.04
+          - ubuntu:24.04
           - debian:13
           - rockylinux:8
           - rockylinux:9
@@ -309,7 +304,7 @@ jobs:
             ${{ matrix.distro }} \
             bash -c '
               set -e
-              # Install python >= 3.9 + pip via the distro package manager.
+              # Install python >= 3.11 + pip via the distro package manager.
               if [ -f /etc/debian_version ]; then
                 apt-get update -qq
                 apt-get install -y -qq --no-install-recommends \
@@ -318,13 +313,13 @@ jobs:
                 PY=/tmp/pysiglib-venv/bin/python
               elif command -v dnf >/dev/null 2>&1; then
                 dnf install -y -q git ca-certificates python3 python3-pip
-                # Rocky 8 ships python3=3.6, too old for pysiglib. Install
-                # python39 as a fallback and use python3.9 directly.
-                if python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"; then
+                # Rocky 8/9 ship python3 < 3.11, too old for pysiglib. Install
+                # python3.11 as a fallback and use python3.11 directly.
+                if python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then
                   PY=python3
                 else
-                  dnf install -y -q python39
-                  PY=python3.9
+                  dnf install -y -q python3.11 python3.11-pip
+                  PY=python3.11
                 fi
               else
                 echo "Unsupported distro: no apt-get or dnf" >&2
@@ -332,7 +327,7 @@ jobs:
               fi
               $PY --version
               $PY -m pip install --quiet --upgrade pip
-              $PY -m pip install --quiet /workspace/dist/*.whl pytest "jax>=0.9.1; python_version >= \"3.11\""
+              $PY -m pip install --quiet /workspace/dist/*.whl pytest "jax>=0.9.1"
               # cd out of /workspace before any python invocation so imports
               # resolve `pysiglib` from site-packages (installed wheel) rather
               # than from the checked-out /workspace/pysiglib/ source tree.
@@ -414,7 +409,7 @@ jobs:
           $scriptBody = @'
           set -e
           python3 -c "import sys; assert sys.version_info >= (3, 11), 'CUDA JAX tests require Python >=3.11'; print('python:', sys.version)"
-          python3 -m pip install --quiet /workspace/dist/*.whl 'jax[cuda12]>=0.9.1; python_version >= "3.11"'
+          python3 -m pip install --quiet /workspace/dist/*.whl 'jax[cuda12]>=0.9.1'
           python3 -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: built wheel reports '+actual+', workflow input expected '+expected; print('Version verified:', actual)"
           nvidia-smi
           python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none')"
@@ -602,7 +597,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ['3.9', '3.13']
+        python-version: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -613,7 +608,7 @@ jobs:
           name: wheels-windows-cpu
           path: dist
       - uses: actions/download-artifact@v8
-        if: matrix.python-version == '3.13'
+        if: matrix.python-version == '3.14'
         with:
           name: link-library-windows-cpu
           path: cpsig-import-library
@@ -622,7 +617,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           Get-ChildItem dist\*.whl | ForEach-Object { pip install $_.FullName }
-          pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          pip install pytest 'jax>=0.9.1'
       - name: Verify installed version matches input
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -635,7 +630,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: pytest ${{ github.workspace }}/tests/ -v
       - name: Run C++ CPU tests
-        if: matrix.python-version == '3.13'
+        if: matrix.python-version == '3.14'
         shell: pwsh
         run: |
           $cpsigDll = (& python -c "import importlib.metadata as m; print(m.distribution('pysiglib').locate_file('pysiglib/cpsig.dll'))").Trim()
@@ -660,10 +655,10 @@ jobs:
   test-macos:
     name: Test macOS wheel (py${{ matrix.python-version }})
     needs: build-macos
-    runs-on: macos-latest
+    runs-on: macos-15
     strategy:
       matrix:
-        python-version: ['3.9', '3.13']
+        python-version: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -677,7 +672,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install dist/*.whl
-          pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          pip install pytest 'jax>=0.9.1'
       - name: Verify installed version matches input
         working-directory: ${{ runner.temp }}
         env:
@@ -688,7 +683,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: pytest ${{ github.workspace }}/tests/ -v
       - name: Run C++ CPU tests
-        if: matrix.python-version == '3.13'
+        if: matrix.python-version == '3.14'
         run: |
           cpsig_library=$(python -c "import importlib.metadata as m; print(m.distribution('pysiglib').locate_file('pysiglib/libcpsig.dylib'))")
           tbb_library=$(python -c "import importlib.metadata as m; d=m.distribution('pysiglib'); print(next(d.locate_file(f) for f in d.files if f.name.startswith('libtbb') and f.name.endswith('.dylib')))")
@@ -836,7 +831,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.13']
+        python-version: ['3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -859,7 +854,7 @@ jobs:
             sleep 15
           done
           [ "$installed" = 1 ] || { echo "TestPyPI install failed after 5 attempts"; exit 1; }
-          pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          pip install pytest 'jax>=0.9.1'
       - name: Verify installed version
         working-directory: ${{ runner.temp }}
         env:
@@ -876,7 +871,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ['3.13']
+        python-version: ['3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -898,7 +893,7 @@ jobs:
             Start-Sleep -Seconds 15
           }
           if (-not $installed) { Write-Error "TestPyPI install failed after 5 attempts"; exit 1 }
-          pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          pip install pytest 'jax>=0.9.1'
       - name: Verify installed version
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -914,10 +909,10 @@ jobs:
     name: Test TestPyPI install on macOS (py${{ matrix.python-version }})
     needs: publish-testpypi-cpu
     if: ${{ inputs.publish_to_pypi }}
-    runs-on: macos-latest
+    runs-on: macos-15
     strategy:
       matrix:
-        python-version: ['3.13']
+        python-version: ['3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -940,7 +935,7 @@ jobs:
             sleep 15
           done
           [ "$installed" = 1 ] || { echo "TestPyPI install failed after 5 attempts"; exit 1; }
-          pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          pip install pytest 'jax>=0.9.1'
       - name: Verify installed version
         working-directory: ${{ runner.temp }}
         env:
@@ -1000,7 +995,7 @@ jobs:
             sleep 15
           done
           [ "$installed" = 1 ] || { echo "TestPyPI install failed after 5 attempts"; exit 1; }
-          python3 -m pip install --quiet 'jax[cuda12]>=0.9.1; python_version >= "3.11"'
+          python3 -m pip install --quiet 'jax[cuda12]>=0.9.1'
           cd /tmp
           python3 -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: '+actual+' vs '+expected; print('Version verified:', actual)"
           nvidia-smi

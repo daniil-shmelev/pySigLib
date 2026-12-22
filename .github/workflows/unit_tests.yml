@@ -23,16 +23,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.11"
-          - os: windows-latest
-            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.14"
           - os: windows-latest
             python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.14"
           - os: macos-15
-            python-version: "3.11"
+            python-version: "3.14"
 
     steps:
       - name: Checkout code
@@ -47,20 +47,20 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt
-          python3 -m pip install pytest 'jax>=0.9.1; python_version >= "3.11"'
+          python3 -m pip install pytest 'jax>=0.9.1'
           python3 -m pip install kauri
 
       - name: Install package (with C++ unit tests)
-        if: matrix.python-version == '3.11'
+        if: matrix.python-version == '3.14'
         run: python -m pip install "-Cbuild-dir=build_tests" "-Ccmake.define.PYSIGLIB_TESTS=ON" .
 
       - name: Install package
-        if: matrix.python-version != '3.11'
+        if: matrix.python-version != '3.14'
         run: python -m pip install .
 
       - name: Run Python tests
         run: pytest tests
 
       - name: Run C++ unit tests
-        if: matrix.python-version == '3.11'
+        if: matrix.python-version == '3.14'
         run: ctest --test-dir build_tests --output-on-failure -C Release
