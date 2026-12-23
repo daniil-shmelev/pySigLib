@@ -154,23 +154,18 @@ else()
 endif()
 
 # ---- Install ----------------------------------------------------------------
-# CPSIG_SKIP_INSTALL lets dependents (e.g. the pysiglib-cuda plugin, which
-# needs cpsig at link time but must not ship it in its own wheel) add cpsig
-# via add_subdirectory() without pulling the library into their install set.
-if(NOT CPSIG_SKIP_INSTALL)
-    install(TARGETS cpsig tbb
-        LIBRARY DESTINATION pysiglib
-        RUNTIME DESTINATION pysiglib   # .dll on Windows
-    )
-    install(FILES "${highway_SOURCE_DIR}/LICENSE"
-        DESTINATION pysiglib/licenses
-        RENAME Highway-LICENSE.txt
-    )
-    install(FILES "${onetbb_SOURCE_DIR}/LICENSE.txt"
-        DESTINATION pysiglib/licenses
-        RENAME oneTBB-LICENSE.txt
-    )
-    install(FILES "${onetbb_SOURCE_DIR}/third-party-programs.txt"
-        DESTINATION pysiglib/licenses
-    )
-endif()
+install(TARGETS cpsig tbb
+    LIBRARY DESTINATION pysiglib
+    RUNTIME DESTINATION pysiglib   # .dll on Windows
+)
+install(FILES "${highway_SOURCE_DIR}/LICENSE"
+    DESTINATION pysiglib/licenses
+    RENAME Highway-LICENSE.txt
+)
+install(FILES "${onetbb_SOURCE_DIR}/LICENSE.txt"
+    DESTINATION pysiglib/licenses
+    RENAME oneTBB-LICENSE.txt
+)
+install(FILES "${onetbb_SOURCE_DIR}/third-party-programs.txt"
+    DESTINATION pysiglib/licenses
+)

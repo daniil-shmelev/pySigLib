@@ -63,7 +63,6 @@ provider = "_pin_provider"
 provider-path = "../.."
 
 [tool.scikit-build.cmake.define]
-PYSIGLIB_AVX = {env = "SIGLIB_VEC", default = "ON"}
 PYSIGLIB_CUDA_ARCH = {env = "CUDA_ARCH", default = "native"}
 PYSIGLIB_CUDA_LINEINFO = {env = "CUDA_LINEINFO", default = "OFF"}
 PYSIGLIB_CUDA_COMPRESS_MODE = {env = "CUDA_COMPRESS_MODE", default = "size"}
@@ -81,9 +80,9 @@ build-verbosity = 1
 
 [tool.cibuildwheel.linux]
 manylinux-x86_64-image = "manylinux_2_28"
-# Exclude system-CUDA libs, base-wheel libs, and the bundled CUDA FFI library.
-repair-wheel-command = "auditwheel repair -w {dest_dir} {wheel} --exclude 'libcuda.so*' --exclude 'libnvidia-*' --exclude 'libcublas.so.*' --exclude 'libcublasLt.so.*' --exclude 'libcpsig.so*' --exclude 'libtbb.so*' --exclude 'libpysiglib_jax_ffi_cuda.so*'"
+# Exclude system-CUDA libs and the bundled CUDA FFI library.
+repair-wheel-command = "auditwheel repair -w {dest_dir} {wheel} --exclude 'libcuda.so*' --exclude 'libnvidia-*' --exclude 'libcublas.so.*' --exclude 'libcublasLt.so.*' --exclude 'libpysiglib_jax_ffi_cuda.so*'"
 
 [tool.cibuildwheel.windows]
 before-build = "python -m pip install delvewheel"
-repair-wheel-command = 'delvewheel repair --ignore-existing --analyze-existing --no-mangle-all --exclude "cpsig.dll;tbb12.dll;cublas64_12.dll;cublasLt64_12.dll" -w {dest_dir} {wheel}'
+repair-wheel-command = 'delvewheel repair --ignore-existing --analyze-existing --no-mangle-all --exclude "cublas64_12.dll;cublasLt64_12.dll" -w {dest_dir} {wheel}'

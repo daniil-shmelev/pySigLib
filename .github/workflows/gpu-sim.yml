@@ -51,12 +51,11 @@ jobs:
       # shared CUDA runtime.
       - name: Configure
         run: |
-          cmake -S . -B build \
+          cmake -S plugins/cuda -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
             -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
             -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
-            -DPYSIGLIB_CUDA=ON \
             -DPYSIGLIB_TESTS=ON \
             -DPYSIGLIB_JAX_FFI=OFF \
             -DPYSIGLIB_CUDA_ARCH=90-virtual
