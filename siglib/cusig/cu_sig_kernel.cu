@@ -16,7 +16,7 @@
 #include "cusig.h"
 #include "cu_path_reduction.h"
 #include "cu_runtime_utils.h"
-#include "cu_sig_kernel.h"
+#include "cu_atomic.h"
 #include "cu_macros.h"
 
 #include <algorithm>

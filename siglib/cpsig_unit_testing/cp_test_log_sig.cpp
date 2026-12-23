@@ -953,35 +953,36 @@ void check_bch_simd_batches() {
 
 namespace {
 template<typename T>
-void check_bch_reduction_tail() {
-    constexpr uint64_t dimension = 3, degree = 4, batch = 2;
+void check_bch_from_path_tile_tail() {
+    constexpr uint64_t dimension = 3, degree = 4, batch = 2, length = 18;
     ASSERT_EQ(prepare_log_sig(dimension, degree, 3, false), 0);
     const uint64_t m = log_sig_length(dimension, degree);
-    for (uint64_t length : {0, 17}) {
-        std::vector<T> inputs(batch * m * length), block(batch * m), expected(batch * m), next(batch * m), out(batch * m);
-        for (uint64_t step = 0; step < length; ++step) {
-            for (uint64_t b = 0; b < batch; ++b)
-                for (uint64_t k = 0; k < m; ++k)
-                    inputs[(b * m + k) * length + step] = block[b * m + k]
-                        = T(0.02 * std::sin(0.37 * ((b * length + step) * m + k + 1)));
-            if constexpr (std::is_same_v<T, float>)
-                ASSERT_EQ(log_sig_combine_f(expected.data(), block.data(), next.data(), batch, dimension, degree, 1), 0);
-            else
-                ASSERT_EQ(log_sig_combine_d(expected.data(), block.data(), next.data(), batch, dimension, degree, 1), 0);
-            expected.swap(next);
-        }
+    std::vector<T> path(batch * length * dimension), expected(batch * m, T(0)), next(batch * m), out(batch * m);
+    for (uint64_t i = 0; i < path.size(); ++i)
+        path[i] = T(0.15 * std::sin(0.37 * (i + 1)));
+    std::vector<T> disp(batch * dimension);
+    for (uint64_t step = 0; step + 1 < length; ++step) {
+        for (uint64_t b = 0; b < batch; ++b)
+            for (uint64_t k = 0; k < dimension; ++k)
+                disp[b * dimension + k] = path[(b * length + step + 1) * dimension + k]
+                    - path[(b * length + step) * dimension + k];
         if constexpr (std::is_same_v<T, float>)
-            ASSERT_EQ(log_sig_reduce_f(inputs.data(), out.data(), batch, length, dimension, degree, 1), 0);
+            ASSERT_EQ(log_sig_join_f(expected.data(), disp.data(), next.data(), batch, dimension, degree, 1), 0);
         else
-            ASSERT_EQ(log_sig_reduce_d(inputs.data(), out.data(), batch, length, dimension, degree, 1), 0);
-        for (uint64_t i = 0; i < out.size(); ++i)
-            EXPECT_NEAR(out[i], expected[i], 64 * std::numeric_limits<T>::epsilon() * (1 + std::abs(expected[i])));
+            ASSERT_EQ(log_sig_join_d(expected.data(), disp.data(), next.data(), batch, dimension, degree, 1), 0);
+        expected.swap(next);
     }
+    if constexpr (std::is_same_v<T, float>)
+        ASSERT_EQ(log_sig_from_path_f(path.data(), out.data(), batch, length, dimension, degree, 1), 0);
+    else
+        ASSERT_EQ(log_sig_from_path_d(path.data(), out.data(), batch, length, dimension, degree, 1), 0);
+    for (uint64_t i = 0; i < out.size(); ++i)
+        EXPECT_NEAR(out[i], expected[i], 64 * std::numeric_limits<T>::epsilon() * (1 + std::abs(expected[i])));
 }
 } // namespace
 
-TEST(logSigReduceTest, Float32) { check_bch_reduction_tail<float>(); }
-TEST(logSigReduceTest, Float64) { check_bch_reduction_tail<double>(); }
+TEST(logSigFromPathTileTest, Float32) { check_bch_from_path_tile_tail<float>(); }
+TEST(logSigFromPathTileTest, Float64) { check_bch_from_path_tile_tail<double>(); }
 
 TEST(logSigPathBackpropTest, FusedTileTailDirectionalDerivative) {
     constexpr uint64_t dimension = 3, degree = 4, length = 18;

@@ -15,7 +15,7 @@
 
 #include "cusig.h"
 #include "cu_runtime_utils.h"
-#include "cu_sig_kernel.h"
+#include "cu_atomic.h"
 
 #include <cstdint>
 #include <stdexcept>

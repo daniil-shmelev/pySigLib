@@ -584,6 +584,8 @@ void logsig_to_sig_cuda_(
 		throw std::invalid_argument("logsig_to_sig_cuda received dimension 0");
 	if (degree == 0)
 		throw std::invalid_argument("logsig_to_sig_cuda received degree 0");
+	if (batch_size == 0)
+		return;
 
 	if (scalar_term) {
 		logsig_to_sig_cuda_core_<T>(log_sig, out, batch_size, dimension, degree, method);
@@ -621,6 +623,8 @@ void logsig_to_sig_backprop_cuda_(
 		throw std::invalid_argument("logsig_to_sig_backprop_cuda received dimension 0");
 	if (degree == 0)
 		throw std::invalid_argument("logsig_to_sig_backprop_cuda received degree 0");
+	if (batch_size == 0)
+		return;
 
 	if (scalar_term) {
 		logsig_to_sig_backprop_cuda_core_<T>(log_sig, d_logsig, d_sig, batch_size, dimension, degree, method);

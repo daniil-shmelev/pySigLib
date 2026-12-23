@@ -108,32 +108,37 @@ extern "C" CPSIG_API uint64_t log_sig_length(uint64_t dimension, uint64_t degree
     if (!dimension || !degree) {
         return 0;
     }
-    std::vector<std::vector<uint64_t>> divisors = compute_divisors(degree);
-    uint64_t result = 0;
-    for (uint64_t i = 1; i <= degree; ++i) {
-        int64_t i_sum = 0;
-        for (uint64_t d : divisors[i]) {
-            uint64_t p = power(dimension, d);
-            if (!p || p > static_cast<uint64_t>(INT64_MAX))
-                return 0;
+    try {
+        std::vector<std::vector<uint64_t>> divisors = compute_divisors(degree);
+        uint64_t result = 0;
+        for (uint64_t i = 1; i <= degree; ++i) {
+            int64_t i_sum = 0;
+            for (uint64_t d : divisors[i]) {
+                uint64_t p = power(dimension, d);
+                if (!p || p > static_cast<uint64_t>(INT64_MAX))
+                    return 0;
 
-            int64_t m = mobius(i / d);
+                int64_t m = mobius(i / d);
 
-            int64_t term = 0;
-            if (m == 1)
-                term = static_cast<int64_t>(p);
-            else if (m == -1)
-                term = -static_cast<int64_t>(p);
+                int64_t term = 0;
+                if (m == 1)
+                    term = static_cast<int64_t>(p);
+                else if (m == -1)
+                    term = -static_cast<int64_t>(p);
 
-            if ((term > 0 && i_sum > INT64_MAX - term) ||
-                (term < 0 && i_sum < INT64_MIN - term))
-                return 0;
+                if ((term > 0 && i_sum > INT64_MAX - term) ||
+                    (term < 0 && i_sum < INT64_MIN - term))
+                    return 0;
 
-            i_sum += term;
+                i_sum += term;
+            }
+            result += i_sum / i;
         }
-        result += i_sum / i;
+        return result;
     }
-    return result;
+    catch (...) {
+        return 0;
+    }
 }
 
 uint64_t branched_sig_length_(uint64_t dimension, uint64_t max_nodes, bool planar) {

@@ -499,7 +499,7 @@ CUSIG_SIG_COMBINE_BACKPROP = _bind_float_pair(
 CUSIG_SIG_COEF = _bind_float_pair(
     CUSIG, "sig_coef_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(c_uint64), c_uint64, POINTER(c_uint64), c_uint64, c_uint64,
-               c_uint64, c_bool, c_bool, c_bool, T, c_int),
+               c_uint64, c_bool, c_bool, T, c_bool, c_int),
 )
 
 CUSIG_SIG_COEF_BACKPROP = _bind_float_pair(

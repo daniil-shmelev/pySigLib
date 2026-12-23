@@ -449,7 +449,7 @@ TEST(treeEnumerationTest, PreservesBckAndMkwBasisOrdering) {
         const uint64_t dimension = 2;
         const uint64_t max_nodes = 3;
         ASSERT_EQ(prepare_branched_log_sig(
-            dimension, max_nodes, 2, false, true), 0);
+            dimension, max_nodes, 2, true, false), 0);
 
         const uint64_t bsig_len = branched_sig_length(dimension, max_nodes, true);
         const uint64_t logsig_len = branched_log_sig_length(dimension, max_nodes, true);
@@ -521,9 +521,9 @@ TEST(treeEnumerationTest, PreservesBckAndMkwBasisOrdering) {
         const uint64_t max_nodes = 3;
         const uint64_t length = 18;
         ASSERT_EQ(prepare_branched_log_sig(
-            dimension, max_nodes, 2, false, true), 0);
+            dimension, max_nodes, 2, true, false), 0);
         ASSERT_EQ(prepare_branched_log_sig(
-            dimension, max_nodes, 3, false, true), 0);
+            dimension, max_nodes, 3, true, false), 0);
 
         const uint64_t bsig_len = branched_sig_length(
             dimension, max_nodes, true);
@@ -578,6 +578,6 @@ TEST(treeEnumerationTest, PreservesBckAndMkwBasisOrdering) {
     }
 
 TEST(branchedLogSigMethodsTest, BchEmptyBasisPreparation) {
-    EXPECT_EQ(prepare_branched_log_sig(2, 0, 3, false, true), 0);
-    EXPECT_EQ(prepare_branched_log_sig(0, 3, 3, false, true), 0);
+    EXPECT_EQ(prepare_branched_log_sig(2, 0, 3, true, false), 0);
+    EXPECT_EQ(prepare_branched_log_sig(0, 3, 3, true, false), 0);
 }

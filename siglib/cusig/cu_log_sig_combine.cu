@@ -663,6 +663,8 @@ void log_sig_from_path_cuda_(
 	if (length < 2) throw std::invalid_argument("log_sig_from_path_cuda received length < 2");
 
 	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
+	if (batch_size == 0)
+		return;
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 
@@ -683,8 +685,6 @@ void log_sig_from_path_cuda_(
 		return;
 	}
 
-	if (batch_size == 0)
-		return;
 	const PathIncrement_<T> segment{
 		static_cast<uint32_t>(dimension), static_cast<uint32_t>(m) };
 	const size_t shared_size = checked_cuda_size_mul(
@@ -1061,6 +1061,8 @@ void log_sig_from_path_backprop_cuda_(
 	if (length < 2) throw std::invalid_argument("log_sig_from_path_backprop_cuda received length < 2");
 
 	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
+	if (batch_size == 0)
+		return;
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 

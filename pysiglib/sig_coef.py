@@ -272,8 +272,8 @@ def sig_coef(
             CUSIG_SIG_COEF[data.dtype], data.torch_device,
             data.data_ptr, result.data_ptr,
             multi_indices_ptr, num_multi_indices, degrees_ptr,
-            data.batch_size, data.data_dimension, data.data_length, prefixes,
-            data.time_aug, data.lead_lag, data.end_time, method_code)
+            data.batch_size, data.data_dimension, data.data_length,
+            data.time_aug, data.lead_lag, data.end_time, prefixes, method_code)
     del degrees_arr, multi_indices_arr
     if err_code:
         raise Exception(

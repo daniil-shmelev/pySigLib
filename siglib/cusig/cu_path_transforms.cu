@@ -108,6 +108,8 @@ void cu_transform_path_(
 	T end_time
 ) {
 	const TransformPathParams p = make_params(dimension_, length_, time_aug_, lead_lag_);
+	if (batch_size_ == 0)
+		return;
 
 	transform_path_internal_ << <static_cast<unsigned int>(batch_size_), 32U >> > (data_in, data_out, p, end_time);
 
@@ -165,6 +167,9 @@ void cu_transform_path_backprop_(
 	bool lead_lag_,
 	T end_time
 ) {
+	if (batch_size_ == 0)
+		return;
+
 	if (!(lead_lag_ || time_aug_)) {
 		cudaMemcpy(data_out, derivs, batch_size_ * dimension_ * length_ * sizeof(T), cudaMemcpyDeviceToDevice);
 	}

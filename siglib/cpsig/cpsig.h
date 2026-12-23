@@ -449,10 +449,6 @@ extern "C" {
 	[[nodiscard]] CPSIG_API int sig_to_log_sig_backprop_d(const double* sig, double* out, const double* log_sig_derivs, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool time_aug, bool lead_lag, int method, bool scalar_term = true, int n_jobs = 1) noexcept;
 	/** @} */
 
-	// Inputs have shape [batch, log_sig_length, length]; output [batch, log_sig_length].
-	[[nodiscard]] CPSIG_API int log_sig_reduce_f(const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, int) noexcept;
-	[[nodiscard]] CPSIG_API int log_sig_reduce_d(const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, int) noexcept;
-
 	/** @defgroup log_sig_combine_functions Log sig combine functions
 	* @{
 	*/
@@ -890,11 +886,11 @@ extern "C" {
 	/** @brief Prepares the branched-signature cache.
 	* @param dimension Path dimension; include any augmentation already applied to input features.
 	* @param max_nodes Maximum number of nodes in the branched basis.
-	* @param use_disk Whether to load and save prepared tables in the disk cache.
 	* @param planar Whether to use the planar MKW basis instead of the non-planar BCK basis.
+	* @param use_disk Whether to load and save prepared tables in the disk cache.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CPSIG_API int prepare_branched_sig(uint64_t dimension, uint64_t max_nodes, bool use_disk = false, bool planar = false) noexcept;
+	[[nodiscard]] CPSIG_API int prepare_branched_sig(uint64_t dimension, uint64_t max_nodes, bool planar = false, bool use_disk = false) noexcept;
 	/**
 	* @brief Returns the branched-signature length including the scalar term.
 	* @param dimension Path dimension; include any augmentation already applied to input features.
@@ -1035,11 +1031,11 @@ extern "C" {
 	* @param dimension Path dimension; include any augmentation already applied to input features.
 	* @param max_nodes Maximum number of nodes in the branched basis.
 	* @param method Method to prepare: 0 expanded, 1 or 2 compressed planar MKW, or 3 direct planar BCH.
-	* @param use_disk Whether to load and save prepared tables in the disk cache.
 	* @param planar Whether to use the planar MKW basis instead of the non-planar BCK basis.
+	* @param use_disk Whether to load and save prepared tables in the disk cache.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CPSIG_API int prepare_branched_log_sig(uint64_t dimension, uint64_t max_nodes, int method, bool use_disk = false, bool planar = false) noexcept;
+	[[nodiscard]] CPSIG_API int prepare_branched_log_sig(uint64_t dimension, uint64_t max_nodes, int method, bool planar = false, bool use_disk = false) noexcept;
 
 	/**
 	* @brief Combines branched signatures using the prepared coproduct.
@@ -1112,6 +1108,24 @@ extern "C" {
 	* @return Status code (0 = success).
 	*/
 	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_f(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
+	/** @copydoc branched_log_sig_from_path_f */
+	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
+
+	/** @brief Backpropagation through the direct planar MKW BCH computation.
+	* @param derivs Input cotangents, with the same layout as the forward output.
+	* @param path_derivs Preallocated path gradients, size batch_size * length * dimension.
+	* @param path Row-major input paths, size batch_size * length * dimension.
+	* @param batch_size Number of independent batch items.
+	* @param length Number of points in each input path.
+	* @param dimension Dimension of the input path before transformations requested by this call.
+	* @param max_nodes Maximum number of nodes in the branched basis.
+	* @param n_jobs Number of CPU threads; 1 is serial and -1 uses all available threads.
+	* @return Status code (0 = success).
+	*/
+	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_backprop_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
+	/** @copydoc branched_log_sig_from_path_backprop_f */
+	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_backprop_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
+
 	/**
 	* @brief Append or prepend a linear segment to planar method-2/3 log coordinates.
 	* Requires method-3 preparation.
@@ -1145,23 +1159,6 @@ extern "C" {
 	[[nodiscard]] CPSIG_API int branched_log_sig_join_backprop_f(const float* derivs, float* d_logsig, float* d_displacement, const float* logsig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs = 1) noexcept;
 	/** @copydoc branched_log_sig_join_backprop_f */
 	[[nodiscard]] CPSIG_API int branched_log_sig_join_backprop_d(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs = 1) noexcept;
-	/** @copydoc branched_log_sig_from_path_f */
-	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
-
-	/** @brief Backpropagation through the direct planar MKW BCH computation.
-	* @param derivs Input cotangents, with the same layout as the forward output.
-	* @param path_derivs Preallocated path gradients, size batch_size * length * dimension.
-	* @param path Row-major input paths, size batch_size * length * dimension.
-	* @param batch_size Number of independent batch items.
-	* @param length Number of points in each input path.
-	* @param dimension Dimension of the input path before transformations requested by this call.
-	* @param max_nodes Maximum number of nodes in the branched basis.
-	* @param n_jobs Number of CPU threads; 1 is serial and -1 uses all available threads.
-	* @return Status code (0 = success).
-	*/
-	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_backprop_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
-	/** @copydoc branched_log_sig_from_path_backprop_f */
-	[[nodiscard]] CPSIG_API int branched_log_sig_from_path_backprop_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs = 1) noexcept;
 
 	/**
 	* @brief Backpropagates through branched_sig_combine to both inputs.
