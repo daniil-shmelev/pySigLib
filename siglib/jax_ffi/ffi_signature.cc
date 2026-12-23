@@ -39,6 +39,8 @@ struct SigCpuFns<float> {
     static constexpr auto coef_backprop = sig_coef_backprop_f;
     static constexpr auto sig_combine = sig_combine_f;
     static constexpr auto sig_combine_backprop = sig_combine_backprop_f;
+    static constexpr auto sig_join = sig_join_f;
+    static constexpr auto sig_join_backprop = sig_join_backprop_f;
     static constexpr auto transform_path = transform_path_f;
     static constexpr auto transform_path_backprop = transform_path_backprop_f;
 };
@@ -53,6 +55,8 @@ struct SigCpuFns<double> {
     static constexpr auto coef_backprop = sig_coef_backprop_d;
     static constexpr auto sig_combine = sig_combine_d;
     static constexpr auto sig_combine_backprop = sig_combine_backprop_d;
+    static constexpr auto sig_join = sig_join_d;
+    static constexpr auto sig_join_backprop = sig_join_backprop_d;
     static constexpr auto transform_path = transform_path_d;
     static constexpr auto transform_path_backprop = transform_path_backprop_d;
 };
@@ -72,6 +76,8 @@ struct SigCudaFns<float> {
     static constexpr auto coef_backprop = sig_coef_backprop_cuda_f;
     static constexpr auto sig_combine = sig_combine_cuda_f;
     static constexpr auto sig_combine_backprop = sig_combine_backprop_cuda_f;
+    static constexpr auto sig_join = sig_join_cuda_f;
+    static constexpr auto sig_join_backprop = sig_join_backprop_cuda_f;
     static constexpr auto transform_path = transform_path_cuda_f;
     static constexpr auto transform_path_backprop = transform_path_backprop_cuda_f;
 };
@@ -86,6 +92,8 @@ struct SigCudaFns<double> {
     static constexpr auto coef_backprop = sig_coef_backprop_cuda_d;
     static constexpr auto sig_combine = sig_combine_cuda_d;
     static constexpr auto sig_combine_backprop = sig_combine_backprop_cuda_d;
+    static constexpr auto sig_join = sig_join_cuda_d;
+    static constexpr auto sig_join_backprop = sig_join_backprop_cuda_d;
     static constexpr auto transform_path = transform_path_cuda_d;
     static constexpr auto transform_path_backprop = transform_path_backprop_cuda_d;
 };
@@ -484,6 +492,158 @@ ffi::Error SigCombineBackpropImpl(
 }
 
 // ---------------------------------------------------------------------------
+// sig_join
+// ---------------------------------------------------------------------------
+
+template <bool Cuda>
+ffi::Error SigJoinImpl(
+    [[maybe_unused]] void* stream,
+    std::int64_t dimension,
+    std::int64_t degree,
+    bool prepend,
+    [[maybe_unused]] std::int64_t n_jobs,
+    ffi::AnyBuffer& sig,
+    ffi::AnyBuffer& displacement,
+    ffi::Result<ffi::AnyBuffer>& out
+) {
+    if (dimension < 0 || degree < 0)
+        return InvalidArgument("dimension and degree must be non-negative");
+    if (n_jobs == 0)
+        return InvalidArgument("n_jobs cannot be 0");
+    if (auto msg = ValidateSameFloatDtype("sig", sig, "displacement", displacement); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("sig", sig, "out", out); !msg.empty())
+        return InvalidArgument(msg);
+
+    SigSpec sig_spec;
+    if (auto msg = GetSigSpec(sig, sig_spec); !msg.empty()) return InvalidArgument(msg);
+    SigSpec disp_spec;
+    if (auto msg = GetSigSpec(displacement, disp_spec); !msg.empty()) return InvalidArgument(msg);
+
+    const auto expected_len = tensor_sig_length(
+        static_cast<std::uint64_t>(dimension),
+        static_cast<std::uint64_t>(degree)
+    );
+    if (expected_len == 0) return InvalidArgument("signature length overflow");
+    if (sig_spec.sig_len != expected_len)
+        return InvalidArgument("sig length does not match dimension and degree");
+    if (disp_spec.sig_len != static_cast<std::uint64_t>(dimension))
+        return InvalidArgument("displacement length does not match dimension");
+
+    const std::uint64_t batch = sig_spec.is_batch ? sig_spec.batch_size : 1;
+    const std::uint64_t disp_batch = disp_spec.is_batch ? disp_spec.batch_size : 1;
+    if (batch != disp_batch)
+        return InvalidArgument("sig and displacement batch sizes do not match");
+    if (batch == 0) return ffi::Error::Success();
+
+    return DispatchFloatDtype(BufferElementType(sig), [&]<typename T>() -> ffi::Error {
+        if constexpr (Cuda) {
+#ifdef PYSIGLIB_JAX_WITH_CUDA
+            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            const int err_code = SigCudaFns<T>::sig_join(
+                BufferData<T>(sig), BufferData<T>(displacement), BufferData<T>(out),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree),
+                prepend, true
+            );
+            return err_code ? NativeCallErrorCuda("sig_join_cuda", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CUDA FFI support is not enabled");
+#endif
+        } else {
+#ifdef PYSIGLIB_JAX_WITH_CPU
+            const int err_code = SigCpuFns<T>::sig_join(
+                BufferData<T>(sig), BufferData<T>(displacement), BufferData<T>(out),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree),
+                prepend, true, static_cast<int>(n_jobs)
+            );
+            return err_code ? NativeCallErrorCpu("sig_join", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CPU FFI support is not enabled");
+#endif
+        }
+    });
+}
+
+template <bool Cuda>
+ffi::Error SigJoinBackpropImpl(
+    [[maybe_unused]] void* stream,
+    std::int64_t dimension,
+    std::int64_t degree,
+    bool prepend,
+    [[maybe_unused]] std::int64_t n_jobs,
+    ffi::AnyBuffer& cotangent,
+    ffi::AnyBuffer& sig,
+    ffi::AnyBuffer& displacement,
+    ffi::Result<ffi::AnyBuffer>& grad_sig,
+    ffi::Result<ffi::AnyBuffer>& grad_disp
+) {
+    if (dimension < 0 || degree < 0)
+        return InvalidArgument("dimension and degree must be non-negative");
+    if (n_jobs == 0)
+        return InvalidArgument("n_jobs cannot be 0");
+    if (auto msg = ValidateSameFloatDtype("sig", sig, "displacement", displacement); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("sig", sig, "cotangent", cotangent); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("sig", sig, "grad_sig", grad_sig); !msg.empty())
+        return InvalidArgument(msg);
+    if (auto msg = ValidateSameFloatDtype("sig", sig, "grad_disp", grad_disp); !msg.empty())
+        return InvalidArgument(msg);
+
+    SigSpec sig_spec;
+    if (auto msg = GetSigSpec(sig, sig_spec); !msg.empty()) return InvalidArgument(msg);
+    SigSpec disp_spec;
+    if (auto msg = GetSigSpec(displacement, disp_spec); !msg.empty()) return InvalidArgument(msg);
+
+    const std::uint64_t batch = sig_spec.is_batch ? sig_spec.batch_size : 1;
+    const std::uint64_t disp_batch = disp_spec.is_batch ? disp_spec.batch_size : 1;
+    if (batch != disp_batch)
+        return InvalidArgument("sig and displacement batch sizes do not match");
+    if (batch == 0) return ffi::Error::Success();
+
+    return DispatchFloatDtype(BufferElementType(sig), [&]<typename T>() -> ffi::Error {
+        if constexpr (Cuda) {
+#ifdef PYSIGLIB_JAX_WITH_CUDA
+            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            const int err_code = SigCudaFns<T>::sig_join_backprop(
+                BufferData<T>(cotangent), BufferData<T>(grad_sig), BufferData<T>(grad_disp),
+                BufferData<T>(sig), BufferData<T>(displacement),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree),
+                prepend, true
+            );
+            return err_code ? NativeCallErrorCuda("sig_join_backprop_cuda", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CUDA FFI support is not enabled");
+#endif
+        } else {
+#ifdef PYSIGLIB_JAX_WITH_CPU
+            const int err_code = SigCpuFns<T>::sig_join_backprop(
+                BufferData<T>(cotangent), BufferData<T>(grad_sig), BufferData<T>(grad_disp),
+                BufferData<T>(sig), BufferData<T>(displacement),
+                batch,
+                static_cast<std::uint64_t>(dimension),
+                static_cast<std::uint64_t>(degree),
+                prepend, true, static_cast<int>(n_jobs)
+            );
+            return err_code ? NativeCallErrorCpu("sig_join_backprop", err_code)
+                            : ffi::Error::Success();
+#else
+            return InternalError("CPU FFI support is not enabled");
+#endif
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // transform_path
 // ---------------------------------------------------------------------------
 
@@ -662,6 +822,26 @@ ffi::Error SigCombineBackpropCpu(
     );
 }
 
+ffi::Error SigJoinCpu(
+    std::int64_t dimension, std::int64_t degree, bool prepend, std::int64_t n_jobs,
+    ffi::AnyBuffer sig, ffi::AnyBuffer displacement, ffi::Result<ffi::AnyBuffer> out
+) {
+    return SigJoinImpl<false>(
+        nullptr, dimension, degree, prepend, n_jobs, sig, displacement, out
+    );
+}
+
+ffi::Error SigJoinBackpropCpu(
+    std::int64_t dimension, std::int64_t degree, bool prepend, std::int64_t n_jobs,
+    ffi::AnyBuffer cotangent, ffi::AnyBuffer sig, ffi::AnyBuffer displacement,
+    ffi::Result<ffi::AnyBuffer> grad_sig, ffi::Result<ffi::AnyBuffer> grad_disp
+) {
+    return SigJoinBackpropImpl<false>(
+        nullptr, dimension, degree, prepend, n_jobs,
+        cotangent, sig, displacement, grad_sig, grad_disp
+    );
+}
+
 ffi::Error TransformPathCpu(
     bool time_aug, bool lead_lag, double end_time, std::int64_t n_jobs,
     ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
@@ -748,6 +928,28 @@ ffi::Error SigCombineBackpropCuda(
 ) {
     return SigCombineBackpropImpl<true>(
         stream, dimension, degree, n_jobs, cotangent, sig1, sig2, grad_sig1, grad_sig2
+    );
+}
+
+ffi::Error SigJoinCuda(
+    cudaStream_t stream,
+    std::int64_t dimension, std::int64_t degree, bool prepend, std::int64_t n_jobs,
+    ffi::AnyBuffer sig, ffi::AnyBuffer displacement, ffi::Result<ffi::AnyBuffer> out
+) {
+    return SigJoinImpl<true>(
+        stream, dimension, degree, prepend, n_jobs, sig, displacement, out
+    );
+}
+
+ffi::Error SigJoinBackpropCuda(
+    cudaStream_t stream,
+    std::int64_t dimension, std::int64_t degree, bool prepend, std::int64_t n_jobs,
+    ffi::AnyBuffer cotangent, ffi::AnyBuffer sig, ffi::AnyBuffer displacement,
+    ffi::Result<ffi::AnyBuffer> grad_sig, ffi::Result<ffi::AnyBuffer> grad_disp
+) {
+    return SigJoinBackpropImpl<true>(
+        stream, dimension, degree, prepend, n_jobs,
+        cotangent, sig, displacement, grad_sig, grad_disp
     );
 }
 
@@ -861,6 +1063,34 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ffi::Ffi::Bind()
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibSigJoinCpu,
+    SigJoinCpu,
+    ffi::Ffi::Bind()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<bool>("prepend")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibSigJoinBackpropCpu,
+    SigJoinBackpropCpu,
+    ffi::Ffi::Bind()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<bool>("prepend")
         .Attr<std::int64_t>("n_jobs")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
@@ -987,6 +1217,36 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibSigJoinCuda,
+    SigJoinCuda,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<bool>("prepend")
+        .Attr<std::int64_t>("n_jobs")
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PySigLibSigJoinBackpropCuda,
+    SigJoinBackpropCuda,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Attr<std::int64_t>("dimension")
+        .Attr<std::int64_t>("degree")
+        .Attr<bool>("prepend")
         .Attr<std::int64_t>("n_jobs")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()

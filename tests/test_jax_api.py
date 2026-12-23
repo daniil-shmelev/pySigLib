@@ -1252,3 +1252,149 @@ def test_jax_branched_sig_combine_planar_grad_matches_pysiglib(device, jitted):
 
     check_close(grad_bsig1_ref, grad_bsig1, double_atol=1e-8)
     check_close(grad_bsig2_ref, grad_bsig2, double_atol=1e-8)
+
+
+# =========================================================================
+# sig_join and log_sig_join (XLA FFI)
+# =========================================================================
+
+@pytest.mark.parametrize("device", _jax_devices())
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("jitted", [False, True])
+@pytest.mark.parametrize("prepend", [False, True])
+@pytest.mark.parametrize("scalar_term", [False, True])
+def test_jax_sig_join_forward_and_grad(device, dtype, jitted, prepend, scalar_term):
+    rng = np.random.default_rng(5151)
+    dim, deg = 3, 3
+    path = rng.normal(scale=0.1, size=(2, 3, 6, dim)).astype(dtype)
+    disp = rng.normal(scale=0.1, size=(2, 3, dim)).astype(dtype)
+
+    sig_np = pysiglib.sig(path, deg, scalar_term=scalar_term)
+    expected = pysiglib.sig_join(sig_np, disp, dim, deg, prepend=prepend)
+    weights = rng.normal(size=expected.shape).astype(dtype)
+    grad_sig_ref, grad_disp_ref = pysiglib.sig_join_backprop(
+        weights, sig_np, disp, dim, deg, prepend=prepend
+    )
+
+    sig_jax = _as_jax_array(sig_np, device, dtype)
+    disp_jax = _as_jax_array(disp, device, dtype)
+    weights_jax = _as_jax_array(weights, device, dtype)
+
+    def fn(s, d):
+        return jax_api.sig_join(s, d, dim, deg, prepend=prepend)
+
+    def loss_fn(s, d):
+        return jnp.sum(fn(s, d) * weights_jax)
+
+    actual = jax.jit(fn)(sig_jax, disp_jax) if jitted else fn(sig_jax, disp_jax)
+    grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1))) if jitted else jax.grad(loss_fn, argnums=(0, 1))
+    grad_sig, grad_disp = grad_fn(sig_jax, disp_jax)
+
+    check_close(expected, actual, single_atol=1e-5, double_atol=1e-11)
+    check_close(grad_sig_ref, grad_sig, single_atol=1e-5, double_atol=1e-11)
+    check_close(grad_disp_ref, grad_disp, single_atol=1e-5, double_atol=1e-11)
+
+
+@pytest.mark.parametrize("device", _jax_devices())
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("jitted", [False, True])
+def test_jax_log_sig_join_forward_and_grad(device, dtype, jitted):
+    rng = np.random.default_rng(6262)
+    dim, deg = 3, 3
+    pysiglib.prepare_log_sig(dim, deg, method=3, device="cpu")
+    if device != "cpu":
+        pysiglib.prepare_log_sig(dim, deg, method=3, device=device)
+
+    path = rng.normal(scale=0.1, size=(2, 3, 6, dim)).astype(dtype)
+    disp = rng.normal(scale=0.1, size=(2, 3, dim)).astype(dtype)
+
+    ls_np = pysiglib.log_sig(path, deg, method=3)
+    expected = pysiglib.log_sig_join(ls_np, disp, dim, deg)
+    weights = rng.normal(size=expected.shape).astype(dtype)
+    grad_ls_ref, grad_disp_ref = pysiglib.log_sig_join_backprop(
+        weights, ls_np, disp, dim, deg
+    )
+
+    ls_jax = _as_jax_array(ls_np, device, dtype)
+    disp_jax = _as_jax_array(disp, device, dtype)
+    weights_jax = _as_jax_array(weights, device, dtype)
+
+    def fn(ls, d):
+        return jax_api.log_sig_join(ls, d, dim, deg)
+
+    def loss_fn(ls, d):
+        return jnp.sum(fn(ls, d) * weights_jax)
+
+    actual = jax.jit(fn)(ls_jax, disp_jax) if jitted else fn(ls_jax, disp_jax)
+    grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1))) if jitted else jax.grad(loss_fn, argnums=(0, 1))
+    grad_ls, grad_disp = grad_fn(ls_jax, disp_jax)
+
+    check_close(expected, actual, single_atol=1e-5, double_atol=1e-11)
+    check_close(grad_ls_ref, grad_ls, single_atol=1e-5, double_atol=1e-11)
+    check_close(grad_disp_ref, grad_disp, single_atol=1e-5, double_atol=1e-11)
+
+
+@pytest.mark.parametrize("device", _jax_devices())
+def test_jax_join_vmap_and_empty_batch(device):
+    rng = np.random.default_rng(7373)
+    dim, deg = 2, 3
+    pysiglib.prepare_log_sig(dim, deg, method=3, device="cpu")
+    if device != "cpu":
+        pysiglib.prepare_log_sig(dim, deg, method=3, device=device)
+
+    path = rng.normal(scale=0.1, size=(2, 3, 5, dim)).astype(np.float64)
+    disp = rng.normal(scale=0.1, size=(2, 3, dim)).astype(np.float64)
+    shared_disp = rng.normal(scale=0.1, size=(dim,)).astype(np.float64)
+
+    sig_np = pysiglib.sig(path, deg, scalar_term=False)
+    ls_np = pysiglib.log_sig(path, deg, method=3)
+
+    sig_jax = _as_jax_array(sig_np, device, np.float64)
+    ls_jax = _as_jax_array(ls_np, device, np.float64)
+    disp_jax = _as_jax_array(disp, device, np.float64)
+    shared_disp_jax = _as_jax_array(shared_disp, device, np.float64)
+
+    # Nested vmap + unbatched displacement broadcast
+    vmapped_sig = jax.jit(
+        jax.vmap(jax.vmap(lambda s, d: jax_api.sig_join(s, d, dim, deg), in_axes=(0, None)), in_axes=(0, None))
+    )(sig_jax, shared_disp_jax)
+    expected_sig = pysiglib.sig_join(sig_np, np.broadcast_to(shared_disp, disp.shape), dim, deg)
+    check_close(expected_sig, vmapped_sig, double_atol=1e-11)
+
+    vmapped_ls = jax.jit(
+        jax.vmap(jax.vmap(lambda ls, d: jax_api.log_sig_join(ls, d, dim, deg)))
+    )(ls_jax, disp_jax)
+    expected_ls = pysiglib.log_sig_join(ls_np, disp, dim, deg)
+    check_close(expected_ls, vmapped_ls, double_atol=1e-11)
+
+    # Empty batch forward & backward
+    empty_sig = _as_jax_array(np.zeros((0, sig_np.shape[-1]), dtype=np.float64), device, np.float64)
+    empty_ls = _as_jax_array(np.zeros((0, ls_np.shape[-1]), dtype=np.float64), device, np.float64)
+    empty_disp = _as_jax_array(np.zeros((0, dim), dtype=np.float64), device, np.float64)
+
+    out_empty_sig = jax_api.sig_join(empty_sig, empty_disp, dim, deg)
+    assert out_empty_sig.shape == empty_sig.shape
+    g_s, g_d = jax.grad(lambda s, d: jnp.sum(jax_api.sig_join(s, d, dim, deg)), argnums=(0, 1))(empty_sig, empty_disp)
+    assert g_s.shape == empty_sig.shape and g_d.shape == empty_disp.shape
+
+    out_empty_ls = jax_api.log_sig_join(empty_ls, empty_disp, dim, deg)
+    assert out_empty_ls.shape == empty_ls.shape
+    g_ls, g_d2 = jax.grad(lambda ls, d: jnp.sum(jax_api.log_sig_join(ls, d, dim, deg)), argnums=(0, 1))(empty_ls, empty_disp)
+    assert g_ls.shape == empty_ls.shape and g_d2.shape == empty_disp.shape
+
+
+def test_jax_join_validation():
+    dim, deg = 2, 2
+    sig_len = pysiglib.sig_length(dim, deg, scalar_term=False)
+    ls_len = pysiglib.log_sig_length(dim, deg)
+
+    with pytest.raises(ValueError):
+        jax_api.sig_join(jnp.zeros((sig_len,)), jnp.zeros((dim + 1,)), dim, deg)
+    with pytest.raises(ValueError):
+        jax_api.sig_join(jnp.zeros((2, sig_len)), jnp.zeros((3, dim)), dim, deg)
+    with pytest.raises(ValueError):
+        jax_api.log_sig_join(jnp.zeros((ls_len + 1,)), jnp.zeros((dim,)), dim, deg)
+    with pytest.raises(ValueError):
+        jax_api.log_sig_join(jnp.zeros((ls_len,)), jnp.zeros((dim + 1,)), dim, deg)
+    with pytest.raises(ValueError):
+        jax_api.log_sig_join(jnp.zeros((2, ls_len)), jnp.zeros((3, dim)), dim, deg)
