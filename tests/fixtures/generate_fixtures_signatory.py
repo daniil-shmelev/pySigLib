@@ -77,7 +77,7 @@ for d in DEGS:
 # =========================================================================
 
 for d in DEGS:
-    sl = pysiglib.sig_length(1, d)
+    sl = pysiglib.sig_length(1, d, scalar_term=True)
     # signatory expects signature WITHOUT leading scalar term
     X_full = torch.rand(1, sl, dtype=torch.double)
     X_no_scalar = X_full[:, 1:].clone().detach().requires_grad_(True)

@@ -403,8 +403,8 @@ def test_torch_branched_sig_to_log_sig_cuda_backward_matches_cpu():
 
 @skip_no_cuda
 def test_jax_branched_sig_to_log_sig_cuda_value_and_grad_matches_cpu():
-    pytest.importorskip("jax")
-    import jax
+    from conftest import require_jax_ffi
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
 
     try:
         gpu = jax.devices("gpu")[0]
@@ -412,10 +412,6 @@ def test_jax_branched_sig_to_log_sig_cuda_value_and_grad_matches_cpu():
         pytest.skip("JAX GPU backend unavailable")
     except IndexError:
         pytest.skip("JAX GPU device unavailable")
-
-    jax.config.update("jax_enable_x64", True)
-    import jax.numpy as jnp
-    import pysiglib.jax_api as jax_api
 
     d, N = 2, 3
     pysiglib.prepare_branched_log_sig(d, N, 0)
@@ -437,12 +433,8 @@ def test_jax_branched_sig_to_log_sig_cuda_value_and_grad_matches_cpu():
 
 
 def test_jax_branched_sig_to_log_sig_value_and_grad():
-    pytest.importorskip("jax")
-    import jax
-
-    jax.config.update("jax_enable_x64", True)
-    import jax.numpy as jnp
-    import pysiglib.jax_api as jax_api
+    from conftest import require_jax_ffi
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
 
     d, N = 2, 2
     pysiglib.prepare_branched_log_sig(d, N, 0)
@@ -458,12 +450,8 @@ def test_jax_branched_sig_to_log_sig_value_and_grad():
 
 
 def test_jax_branched_sig_to_log_sig_uses_path_dimension_with_augmentation():
-    pytest.importorskip("jax")
-    import jax
-
-    jax.config.update("jax_enable_x64", True)
-    import jax.numpy as jnp
-    import pysiglib.jax_api as jax_api
+    from conftest import require_jax_ffi
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
 
     d, N = 2, 2
     pysiglib.prepare_branched_log_sig(d, N, 0, lead_lag=True)

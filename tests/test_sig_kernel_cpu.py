@@ -19,43 +19,12 @@ import torch
 
 import pysiglib
 import pysiglib.torch_api as pt
-from conftest import highway_targets, force_highway_target
-
-
-class _FallbackWrapper(pysiglib.StaticKernel):
-    """Subclass of StaticKernel that forces the generic gram fallback path."""
-
-    def __init__(self, inner):
-        self.inner = inner
-
-    def __call__(self, ctx, x, y):
-        return self.inner(ctx, x, y)
-
-    def grad_x(self, ctx, derivs):
-        return self.inner.grad_x(ctx, derivs)
-
-    def grad_y(self, ctx, derivs):
-        return self.inner.grad_y(ctx, derivs)
-
-
-def _make_kernel(kind):
-    kernels = {
-        "none": (None, pysiglib.LinearKernel()),
-        "linear": (pysiglib.LinearKernel(), pysiglib.LinearKernel()),
-        "scaled": (pysiglib.ScaledLinearKernel(0.7), pysiglib.ScaledLinearKernel(0.7)),
-        "scaled_zero": (pysiglib.ScaledLinearKernel(0.0), pysiglib.ScaledLinearKernel(0.0)),
-        "rbf": (pysiglib.RBFKernel(0.8), pysiglib.RBFKernel(0.8)),
-    }
-    sk, inner = kernels[kind]
-    return sk, _FallbackWrapper(inner)
-
-
-def _make_paths(seed, shape, dtype):
-    rng = np.random.default_rng(seed)
-    arr = np.cumsum(rng.standard_normal(shape) / np.sqrt(max(shape[-2], 1)) * 0.4, axis=-2)
-    if shape[-2] > 0:
-        arr[..., 0, :] = 0.0
-    return np.ascontiguousarray(arr, dtype=dtype)
+from conftest import (
+    highway_targets,
+    force_highway_target,
+    make_brownian_paths as _make_paths,
+    make_fused_static_kernel as _make_kernel,
+)
 
 
 def _tol(dtype):

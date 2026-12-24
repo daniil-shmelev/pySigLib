@@ -22,49 +22,14 @@ import pysiglib
 import pysiglib.torch_api as pt
 from pysiglib.dtypes import DTYPES
 from pysiglib.load_siglib import CUSIG_SIG_KERNEL_PATHS, CUSIG_SIG_KERNEL_PATHS_BACKPROP
+from conftest import CUDA_AVAILABLE, make_brownian_paths, make_fused_static_kernel as _make_kernel
 
 
-pytestmark = pytest.mark.skipif(
-    not (pysiglib.BUILT_WITH_CUDA and torch.cuda.is_available()),
-    reason="CUDA not available",
-)
-
-
-class _FallbackWrapper(pysiglib.StaticKernel):
-    """Subclass of StaticKernel that forces the generic gram fallback path."""
-
-    def __init__(self, inner):
-        self.inner = inner
-
-    def __call__(self, ctx, x, y):
-        return self.inner(ctx, x, y)
-
-    def grad_x(self, ctx, derivs):
-        return self.inner.grad_x(ctx, derivs)
-
-    def grad_y(self, ctx, derivs):
-        return self.inner.grad_y(ctx, derivs)
-
-
-def _make_kernel(kind):
-    kernels = {
-        "none": (None, pysiglib.LinearKernel()),
-        "linear": (pysiglib.LinearKernel(), pysiglib.LinearKernel()),
-        "scaled": (pysiglib.ScaledLinearKernel(0.7), pysiglib.ScaledLinearKernel(0.7)),
-        "scaled_zero": (pysiglib.ScaledLinearKernel(0.0), pysiglib.ScaledLinearKernel(0.0)),
-        "rbf": (pysiglib.RBFKernel(0.8), pysiglib.RBFKernel(0.8)),
-    }
-    sk, inner = kernels[kind]
-    return sk, _FallbackWrapper(inner)
+pytestmark = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA not available")
 
 
 def _make_paths(seed, shape, dtype):
-    rng = np.random.default_rng(seed)
-    arr = np.cumsum(rng.standard_normal(shape) / np.sqrt(max(shape[-2], 1)) * 0.4, axis=-2)
-    if shape[-2] > 0:
-        arr[..., 0, :] = 0.0
-    t_dtype = torch.float32 if dtype == "float32" else torch.float64
-    return torch.tensor(arr, dtype=t_dtype, device="cuda")
+    return make_brownian_paths(seed, shape, dtype, device="cuda")
 
 
 def _tol(dtype):

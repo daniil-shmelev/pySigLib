@@ -117,22 +117,13 @@ TEST(signatureDoubleTest, CorrectionSingleSegment) {
     std::vector<double> out(true_sig.size() + 1, 0.);
     out[true_sig.size()] = -1.;
 
-    double* d_path;
-    double* d_out;
-    double* d_correction;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
-    cudaMalloc(&d_correction, sizeof(double) * correction.size());
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_correction, correction.data(), sizeof(double) * correction.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(out);
+    DeviceBuffer<double> d_correction(correction);
 
-    int err = signature_cuda_d(d_path, d_out, (uint64_t)1, dimension, length, degree, false, false, 1., true, d_correction, correction.size(), 0, 0);
-    cudaDeviceSynchronize();
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
-    cudaFree(d_path);
-    cudaFree(d_out);
-    cudaFree(d_correction);
+    int err = signature_cuda_d(d_path.data(), d_out.data(), (uint64_t)1, dimension, length, degree, false, false, 1., true, d_correction.data(), correction.size(), 0, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    d_out.download(out);
 
     EXPECT_EQ(0, err);
     for (uint64_t i = 0; i < true_sig.size(); ++i)
@@ -148,22 +139,13 @@ TEST(signatureDoubleTest, CorrectionTimeAug) {
     std::vector<double> out(true_sig.size() + 1, 0.);
     out[true_sig.size()] = -1.;
 
-    double* d_path;
-    double* d_out;
-    double* d_correction;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
-    cudaMalloc(&d_correction, sizeof(double) * correction.size());
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_correction, correction.data(), sizeof(double) * correction.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(out);
+    DeviceBuffer<double> d_correction(correction);
 
-    int err = signature_cuda_d(d_path, d_out, (uint64_t)1, dimension, length, degree, true, false, 1., true, d_correction, correction.size(), 0, 0);
-    cudaDeviceSynchronize();
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
-    cudaFree(d_path);
-    cudaFree(d_out);
-    cudaFree(d_correction);
+    int err = signature_cuda_d(d_path.data(), d_out.data(), (uint64_t)1, dimension, length, degree, true, false, 1., true, d_correction.data(), correction.size(), 0, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    d_out.download(out);
 
     EXPECT_EQ(0, err);
     for (uint64_t i = 0; i < true_sig.size(); ++i)
@@ -263,19 +245,15 @@ TEST(batchSignatureTest, BigLeadLagTest) {
     out.resize(batch * sig_length_(dimension * 2, degree) + 1);
     out.back() = -1.;
 
-    double* d_path;
-    double* d_out;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(out);
 
-    int err = signature_cuda_d(d_path, d_out, batch, dimension, length, degree, false, true, 1., true, nullptr, 0, 0, 0);
-
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
-    cudaFree(d_path);
-    cudaFree(d_out);
+    int err = signature_cuda_d(d_path.data(), d_out.data(), batch, dimension, length, degree, false, true, 1., true, nullptr, 0, 0, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    d_out.download(out);
 
     EXPECT_EQ(0, err);
+    EXPECT_NEAR(-1., out.back(), DOUBLE_EPSILON);
 }
 
 TEST(batchSignatureTest, BatchSigTestFloat) {
@@ -405,33 +383,17 @@ TEST(sigCombineBackpropCudaTest, ManualTest) {
     std::vector<double> derivs = { 1., 1., 2., 3., 4., 5., 6. };
     std::vector<double> true_ = { 0., 5., 8., 3., 4., 5., 6., 0., 9., 12., 3., 4., 5., 6. };
 
-    double* d_derivs = nullptr;
-    double* d_sig1 = nullptr;
-    double* d_sig2 = nullptr;
-    double* d_sig1_deriv = nullptr;
-    double* d_sig2_deriv = nullptr;
-    cudaMalloc(&d_derivs, sizeof(double) * sig_len);
-    cudaMalloc(&d_sig1, sizeof(double) * sig_len);
-    cudaMalloc(&d_sig2, sizeof(double) * sig_len);
-    cudaMalloc(&d_sig1_deriv, sizeof(double) * sig_len);
-    cudaMalloc(&d_sig2_deriv, sizeof(double) * sig_len);
+    DeviceBuffer<double> d_derivs(derivs);
+    DeviceBuffer<double> d_sig1(sig1);
+    DeviceBuffer<double> d_sig2(sig2);
+    DeviceBuffer<double> d_sig1_deriv(sig_len);
+    DeviceBuffer<double> d_sig2_deriv(sig_len);
 
-    cudaMemcpy(d_derivs, derivs.data(), sizeof(double) * sig_len, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sig1, sig1.data(), sizeof(double) * sig_len, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sig2, sig2.data(), sizeof(double) * sig_len, cudaMemcpyHostToDevice);
+    int err = sig_combine_backprop_cuda_d(d_derivs.data(), d_sig1_deriv.data(), d_sig2_deriv.data(), d_sig1.data(), d_sig2.data(), (uint64_t)1, dimension, degree, true);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    int err = sig_combine_backprop_cuda_d(d_derivs, d_sig1_deriv, d_sig2_deriv, d_sig1, d_sig2, (uint64_t)1, dimension, degree, true);
-    cudaDeviceSynchronize();
-
-    std::vector<double> sig1_deriv(sig_len), sig2_deriv(sig_len);
-    cudaMemcpy(sig1_deriv.data(), d_sig1_deriv, sizeof(double) * sig_len, cudaMemcpyDeviceToHost);
-    cudaMemcpy(sig2_deriv.data(), d_sig2_deriv, sizeof(double) * sig_len, cudaMemcpyDeviceToHost);
-
-    cudaFree(d_derivs);
-    cudaFree(d_sig1);
-    cudaFree(d_sig2);
-    cudaFree(d_sig1_deriv);
-    cudaFree(d_sig2_deriv);
+    std::vector<double> sig1_deriv = d_sig1_deriv.download();
+    std::vector<double> sig2_deriv = d_sig2_deriv.download();
 
     EXPECT_EQ(0, err) << "sig_combine_backprop_cuda_d returned non-zero error code";
 
@@ -461,33 +423,17 @@ TEST(sigCombineBackpropCudaTest, ManualBatchTest) {
         0., 9., 12., 3., 4., 5., 6.,
         0., 6., 8., 3., 4., 5., 6. };
 
-    double* d_derivs = nullptr;
-    double* d_sig1 = nullptr;
-    double* d_sig2 = nullptr;
-    double* d_sig1_deriv = nullptr;
-    double* d_sig2_deriv = nullptr;
-    cudaMalloc(&d_derivs, sizeof(double) * total);
-    cudaMalloc(&d_sig1, sizeof(double) * total);
-    cudaMalloc(&d_sig2, sizeof(double) * total);
-    cudaMalloc(&d_sig1_deriv, sizeof(double) * total);
-    cudaMalloc(&d_sig2_deriv, sizeof(double) * total);
+    DeviceBuffer<double> d_derivs(derivs);
+    DeviceBuffer<double> d_sig1(sig1);
+    DeviceBuffer<double> d_sig2(sig2);
+    DeviceBuffer<double> d_sig1_deriv(total);
+    DeviceBuffer<double> d_sig2_deriv(total);
 
-    cudaMemcpy(d_derivs, derivs.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sig1, sig1.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sig2, sig2.data(), sizeof(double) * total, cudaMemcpyHostToDevice);
+    int err = sig_combine_backprop_cuda_d(d_derivs.data(), d_sig1_deriv.data(), d_sig2_deriv.data(), d_sig1.data(), d_sig2.data(), batch_size, dimension, degree, true);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    int err = sig_combine_backprop_cuda_d(d_derivs, d_sig1_deriv, d_sig2_deriv, d_sig1, d_sig2, batch_size, dimension, degree, true);
-    cudaDeviceSynchronize();
-
-    std::vector<double> sig1_deriv(total), sig2_deriv(total);
-    cudaMemcpy(sig1_deriv.data(), d_sig1_deriv, sizeof(double) * total, cudaMemcpyDeviceToHost);
-    cudaMemcpy(sig2_deriv.data(), d_sig2_deriv, sizeof(double) * total, cudaMemcpyDeviceToHost);
-
-    cudaFree(d_derivs);
-    cudaFree(d_sig1);
-    cudaFree(d_sig2);
-    cudaFree(d_sig1_deriv);
-    cudaFree(d_sig2_deriv);
+    std::vector<double> sig1_deriv = d_sig1_deriv.download();
+    std::vector<double> sig2_deriv = d_sig2_deriv.download();
 
     EXPECT_EQ(0, err) << "sig_combine_backprop_cuda_d returned non-zero error code";
 

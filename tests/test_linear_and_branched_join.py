@@ -158,10 +158,8 @@ def test_log_join_invalid_inputs():
 @pytest.mark.parametrize("name,path_name,kwargs", LINEAR_CASES)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_jax_linear(name, path_name, kwargs, dtype):
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as pj
-    jax.config.update("jax_enable_x64", True)
+    from conftest import require_jax_ffi
+    jax, jnp, pj = require_jax_ffi(enable_x64=True)
     displacement = np.array([[0.1, -0.3], [0.0, 0.2]], dtype=dtype)
     function = lambda v: getattr(pj, name)(v, 2, 3, **kwargs)
     result = jax.jit(jax.vmap(function))(jnp.asarray(displacement))
@@ -176,10 +174,8 @@ def test_jax_linear(name, path_name, kwargs, dtype):
 @pytest.mark.parametrize("prepend", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_jax_join(is_log, prepend, dtype):
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as pj
-    jax.config.update("jax_enable_x64", True)
+    from conftest import require_jax_ffi
+    jax, jnp, pj = require_jax_ffi(enable_x64=True)
     linear = ps.linear_branched_log_sig if is_log else ps.linear_branched_sig
     name = "branched_log_sig_join" if is_log else "branched_sig_join"
     kwargs = {"prepend": prepend} if is_log else {"planar": True, "prepend": prepend}
@@ -197,9 +193,8 @@ def test_jax_join(is_log, prepend, dtype):
 
 @pytest.mark.parametrize("degree", [0, 1, 3])
 def test_jax_empty_join(degree):
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as pj
+    from conftest import require_jax_ffi
+    jax, jnp, pj = require_jax_ffi()
     displacement = jnp.zeros((2, 0, 2), dtype=jnp.float32)
     for is_log in (False, True):
         linear = pj.linear_branched_log_sig if is_log else pj.linear_branched_sig

@@ -13,170 +13,188 @@
 # limitations under the License.
 # =========================================================================
 
-from copy import deepcopy
-import pytest
 import numpy as np
+import pytest
 import torch
 
 import pysiglib
+from conftest import DEVICES, assert_device, finite_difference_sig_kernel
 
-np.random.seed(42)
-torch.manual_seed(42)
 
-from functools import partial
-from conftest import DEVICES, check_close as _check_close, assert_device
-check_close = partial(_check_close, atol=1e-1)
+def _assert_grad_close(expected, actual, dtype):
+    actual_np = actual.detach().cpu().numpy() if hasattr(actual, "cpu") else np.asarray(actual)
+    expected_np = np.asarray(expected, dtype=np.float64)
+    if dtype == torch.float32:
+        np.testing.assert_allclose(actual_np, expected_np, rtol=1e-3, atol=1e-3)
+    else:
+        np.testing.assert_allclose(actual_np, expected_np, rtol=1e-6, atol=1e-6)
 
-def finite_difference(x1, x2, dyadic_order, time_aug = False, lead_lag = False, kernel = None):
-    x1 = x1.to(device = "cpu", dtype = torch.double)
-    x2 = x2.to(device = "cpu", dtype = torch.double)
-    if len(x1.shape) == 2:
-        x1 = x1[None, :, :]
-        x2 = x2[None, :, :]
-    batch_size = x1.shape[0]
-    length = x1.shape[1]
-    dim = x1.shape[2]
 
-    eps = 1e-10
-    k = pysiglib.sig_kernel(x1, x2, dyadic_order=dyadic_order, time_aug = time_aug, lead_lag = lead_lag, static_kernel= kernel)
-    out = np.empty(shape = (batch_size, length, dim))
+def _rand_tensor(shape, *, device, dtype, seed, scale=1.0):
+    rng = np.random.default_rng(seed)
+    arr = rng.uniform(0.0, scale, size=shape)
+    return torch.tensor(arr, dtype=dtype, device=device)
 
-    for i in range(length):
-        for d in range(dim):
-            x1_d = deepcopy(x1)
-            x1_d[:,i,d] += eps
-            k_d = pysiglib.sig_kernel(x1_d, x2, dyadic_order=dyadic_order, time_aug = time_aug, lead_lag = lead_lag, static_kernel= kernel)
-            out[:,i,d] = (k_d - k) / eps
-    return out
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize(("len1", "len2"), [(100, 100), (100, 10), (10, 100)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(("len1", "len2"), [(20, 20), (20, 6), (6, 20)])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_backprop_1(device, len1, len2, dyadic_order):
-    X = torch.rand(size=(len1, 5), device=device)
-    Y = torch.rand(size=(len2, 5), device=device)
-    derivs = torch.ones(1, device=device)
+def test_sig_kernel_backprop_1(device, dtype, len1, len2, dyadic_order):
+    X = _rand_tensor((len1, 5), device=device, dtype=dtype, seed=101, scale=0.5)
+    Y = _rand_tensor((len2, 5), device=device, dtype=dtype, seed=102, scale=0.5)
+    derivs = torch.ones(1, device=device, dtype=dtype)
 
-    d1 = finite_difference(X, Y, dyadic_order)
-    d2 = finite_difference(Y, X, dyadic_order)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, left_deriv = True, right_deriv = True)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, left_deriv=True, right_deriv=True
+    )
     assert_device(d3, device)
     assert_device(d4, device)
 
-    check_close(d1, d3)
-    check_close(d2, d4)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_backprop_batch(device, dyadic_order):
-    X = torch.rand(size=(32, 10, 5), device=device)
-    Y = torch.rand(size=(32, 100, 5), device=device)
-    derivs = torch.ones(32, device=device)
+def test_sig_kernel_backprop_batch(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 10, 5), device=device, dtype=dtype, seed=201, scale=0.5)
+    Y = _rand_tensor((8, 20, 5), device=device, dtype=dtype, seed=202, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
 
-    d1 = finite_difference(X, Y, dyadic_order)
-    d2 = finite_difference(Y, X, dyadic_order)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, left_deriv = True, right_deriv = True)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, left_deriv=True, right_deriv=True
+    )
     assert_device(d3, device)
     assert_device(d4, device)
 
-    check_close(d1, d3)
-    check_close(d2, d4)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_scaled_linear_backprop_batch(device, dyadic_order):
-    X = torch.rand(size=(32, 10, 5), device=device)
-    Y = torch.rand(size=(32, 100, 5), device=device)
-    derivs = torch.ones(32, device=device)
+def test_sig_kernel_scaled_linear_backprop_batch(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 10, 5), device=device, dtype=dtype, seed=301, scale=0.5)
+    Y = _rand_tensor((8, 20, 5), device=device, dtype=dtype, seed=302, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
 
     kernel = pysiglib.ScaledLinearKernel(0.5)
 
-    d1 = finite_difference(X, Y, dyadic_order, kernel = kernel)
-    d2 = finite_difference(Y, X, dyadic_order, kernel = kernel)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, left_deriv = True, right_deriv = True, static_kernel= kernel)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order, static_kernel=kernel)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order, static_kernel=kernel)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, left_deriv=True, right_deriv=True, static_kernel=kernel
+    )
     assert_device(d3, device)
     assert_device(d4, device)
 
-    check_close(d1, d3)
-    check_close(d2, d4)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_rbf_backprop_batch(device, dyadic_order):
-    X = torch.rand(size=(32, 10, 5), device=device)
-    Y = torch.rand(size=(32, 100, 5), device=device)
-    derivs = torch.ones(32, device=device)
+def test_sig_kernel_rbf_backprop_batch(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 10, 5), device=device, dtype=dtype, seed=401, scale=0.5)
+    Y = _rand_tensor((8, 20, 5), device=device, dtype=dtype, seed=402, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
 
     kernel = pysiglib.RBFKernel(0.5)
 
-    d1 = finite_difference(X, Y, dyadic_order, kernel = kernel)
-    d2 = finite_difference(Y, X, dyadic_order, kernel = kernel)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, left_deriv = True, right_deriv = True, static_kernel= kernel)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order, static_kernel=kernel)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order, static_kernel=kernel)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, left_deriv=True, right_deriv=True, static_kernel=kernel
+    )
     assert_device(d3, device)
     assert_device(d4, device)
-    _, d5 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, left_deriv = False, right_deriv = True, static_kernel=kernel)
+    _, d5 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, left_deriv=False, right_deriv=True, static_kernel=kernel
+    )
 
-    check_close(d1, d3)
-    check_close(d2, d4)
-    check_close(d2, d5)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+    _assert_grad_close(d2, d5, dtype)
 
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_backprop_batch_time_aug(device, dyadic_order):
-    X = torch.rand(size=(32, 10, 5), device=device)
-    Y = torch.rand(size=(32, 100, 5), device=device)
-    derivs = torch.ones(32, device=device)
-
-    d1 = finite_difference(X, Y, dyadic_order, time_aug = True)
-    d2 = finite_difference(Y, X, dyadic_order, time_aug = True)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, time_aug = True, left_deriv = True, right_deriv = True)
-    assert_device(d3, device)
-    assert_device(d4, device)
-
-    check_close(d1, d3)
-    check_close(d2, d4)
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_backprop_batch_lead_lag(device, dyadic_order):
-    X = torch.rand(size=(32, 5, 2), device=device)
-    Y = torch.rand(size=(32, 10, 2), device=device)
-    derivs = torch.ones(32, device=device)
+def test_sig_kernel_backprop_batch_time_aug(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 10, 5), device=device, dtype=dtype, seed=501, scale=0.5)
+    Y = _rand_tensor((8, 20, 5), device=device, dtype=dtype, seed=502, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
 
-    d1 = finite_difference(X, Y, dyadic_order, lead_lag = True)
-    d2 = finite_difference(Y, X, dyadic_order, lead_lag=True)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, lead_lag = True, left_deriv = True, right_deriv = True)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order, time_aug=True)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order, time_aug=True)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, time_aug=True, left_deriv=True, right_deriv=True
+    )
     assert_device(d3, device)
     assert_device(d4, device)
 
-    check_close(d1, d3)
-    check_close(d2, d4)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_backprop_batch_time_aug_lead_lag(device, dyadic_order):
-    X = torch.rand(size=(32, 5, 2), device=device) / 2
-    Y = torch.rand(size=(32, 10, 2), device=device) / 2
-    derivs = torch.ones(32, device=device)
+def test_sig_kernel_backprop_batch_lead_lag(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 5, 2), device=device, dtype=dtype, seed=601, scale=0.5)
+    Y = _rand_tensor((8, 10, 2), device=device, dtype=dtype, seed=602, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
 
-    d1 = finite_difference(X, Y, dyadic_order, time_aug = True, lead_lag = True)
-    d2 = finite_difference(Y, X, dyadic_order, time_aug=True, lead_lag=True)
-    d3, d4 = pysiglib.sig_kernel_backprop(derivs, X, Y, dyadic_order=dyadic_order, time_aug = True, lead_lag = True, left_deriv = True, right_deriv = True)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order, lead_lag=True)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order, lead_lag=True)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, lead_lag=True, left_deriv=True, right_deriv=True
+    )
     assert_device(d3, device)
     assert_device(d4, device)
 
-    check_close(d1, d3)
-    check_close(d2, d4)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("dyadic_order", range(3))
-def test_sig_kernel_backprop_batch_torch_api(device, dyadic_order):
-    X = torch.rand(size=(32, 10, 5), device=device)
-    Y = torch.rand(size=(32, 100, 5), device=device)
-    derivs = torch.ones(32, device=device)
+def test_sig_kernel_backprop_batch_time_aug_lead_lag(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 5, 2), device=device, dtype=dtype, seed=701, scale=0.5)
+    Y = _rand_tensor((8, 10, 2), device=device, dtype=dtype, seed=702, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
 
-    d1 = finite_difference(X, Y, dyadic_order)
-    d2 = finite_difference(Y, X, dyadic_order)
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order, time_aug=True, lead_lag=True)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order, time_aug=True, lead_lag=True)
+    d3, d4 = pysiglib.sig_kernel_backprop(
+        derivs, X, Y, dyadic_order=dyadic_order, time_aug=True, lead_lag=True, left_deriv=True, right_deriv=True
+    )
+    assert_device(d3, device)
+    assert_device(d4, device)
+
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("dyadic_order", range(3))
+def test_sig_kernel_backprop_batch_torch_api(device, dtype, dyadic_order):
+    X = _rand_tensor((8, 10, 5), device=device, dtype=dtype, seed=801, scale=0.5)
+    Y = _rand_tensor((8, 20, 5), device=device, dtype=dtype, seed=802, scale=0.5)
+    derivs = torch.ones(8, device=device, dtype=dtype)
+
+    d1 = finite_difference_sig_kernel(X, Y, dyadic_order)
+    d2 = finite_difference_sig_kernel(Y, X, dyadic_order)
     X.requires_grad_()
     Y.requires_grad_()
     K = pysiglib.torch_api.sig_kernel(X, Y, dyadic_order=dyadic_order)
@@ -184,5 +202,5 @@ def test_sig_kernel_backprop_batch_torch_api(device, dyadic_order):
     K.backward(derivs)
     d3, d4 = X.grad, Y.grad
 
-    check_close(d1, d3)
-    check_close(d2, d4)
+    _assert_grad_close(d1, d3, dtype)
+    _assert_grad_close(d2, d4, dtype)

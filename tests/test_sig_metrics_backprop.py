@@ -14,17 +14,13 @@
 # =========================================================================
 
 from copy import deepcopy
+from functools import partial
 
 import pytest
 import numpy as np
 import torch
 
 import pysiglib
-
-np.random.seed(42)
-torch.manual_seed(42)
-
-from functools import partial
 from conftest import DEVICES, check_close as _check_close, assert_device
 check_close = partial(_check_close, single_atol=1e-3, double_atol=1e-3)
 

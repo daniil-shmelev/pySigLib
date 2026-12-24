@@ -102,7 +102,127 @@ skip_no_cuda = pytest.mark.skipif(
     reason="CUDA not available or disabled"
 )
 
+skip_no_jax_ffi = pytest.mark.skipif(
+    not pysiglib.BUILT_WITH_JAX_FFI,
+    reason="pysiglib built without JAX FFI"
+)
+
 DEVICES = ["cpu"] + (["cuda"] if CUDA_AVAILABLE else [])
+
+
+def require_jax_ffi(*, enable_x64=False):
+    """Skip if JAX FFI was not built or JAX is not installed; return (jax, jnp, jax_api)."""
+    if not pysiglib.BUILT_WITH_JAX_FFI:
+        pytest.skip("pysiglib built without JAX FFI")
+    jax = pytest.importorskip("jax")
+    if enable_x64:
+        jax.config.update("jax_enable_x64", True)
+    jnp = pytest.importorskip("jax.numpy")
+    jax_api = pytest.importorskip("pysiglib.jax_api")
+    return jax, jnp, jax_api
+
+
+def finite_difference_sig_kernel(
+    x1, x2, dyadic_order, *, time_aug=False, lead_lag=False, static_kernel=None, eps=1e-6
+):
+    """Central finite-difference gradient of sig_kernel(x1, x2) w.r.t. x1 in float64."""
+    x1_d = x1.detach().to(device="cpu", dtype=torch.float64).contiguous()
+    x2_d = x2.detach().to(device="cpu", dtype=torch.float64).contiguous()
+    squeeze = x1_d.ndim == 2
+    if squeeze:
+        x1_d = x1_d.unsqueeze(0)
+        x2_d = x2_d.unsqueeze(0)
+    batch_size, length, dim = x1_d.shape
+    out = np.empty((batch_size, length, dim), dtype=np.float64)
+
+    for i in range(length):
+        for d in range(dim):
+            x_plus = x1_d.clone()
+            x_minus = x1_d.clone()
+            x_plus[:, i, d] += eps
+            x_minus[:, i, d] -= eps
+            k_plus = pysiglib.sig_kernel(
+                x_plus, x2_d, dyadic_order=dyadic_order,
+                time_aug=time_aug, lead_lag=lead_lag, static_kernel=static_kernel,
+            )
+            k_minus = pysiglib.sig_kernel(
+                x_minus, x2_d, dyadic_order=dyadic_order,
+                time_aug=time_aug, lead_lag=lead_lag, static_kernel=static_kernel,
+            )
+            out[:, i, d] = (k_plus - k_minus).numpy() / (2.0 * eps)
+    return out[0] if squeeze else out
+
+
+def finite_difference_sig_kernel_gram(
+    x1, x2, dyadic_order, *, time_aug=False, lead_lag=False, static_kernel=None, eps=1e-6
+):
+    """Central finite-difference gradient of sig_kernel_gram(x1, x2).sum() w.r.t. x1 in float64."""
+    x1_d = x1.detach().to(device="cpu", dtype=torch.float64).contiguous()
+    x2_d = x2.detach().to(device="cpu", dtype=torch.float64).contiguous()
+    if x1_d.ndim == 2:
+        x1_d = x1_d.unsqueeze(0)
+        x2_d = x2_d.unsqueeze(0)
+    batch_size, length, dim = x1_d.shape
+    out = np.empty((batch_size, length, dim), dtype=np.float64)
+
+    for i in range(length):
+        for d in range(dim):
+            x_plus = x1_d.clone()
+            x_minus = x1_d.clone()
+            x_plus[:, i, d] += eps
+            x_minus[:, i, d] -= eps
+            k_plus = pysiglib.sig_kernel_gram(
+                x_plus, x2_d, dyadic_order=dyadic_order,
+                time_aug=time_aug, lead_lag=lead_lag, static_kernel=static_kernel,
+            )
+            k_minus = pysiglib.sig_kernel_gram(
+                x_minus, x2_d, dyadic_order=dyadic_order,
+                time_aug=time_aug, lead_lag=lead_lag, static_kernel=static_kernel,
+            )
+            out[:, i, d] = ((k_plus - k_minus).numpy() / (2.0 * eps)).sum(axis=1)
+    return out
+
+
+class FallbackStaticKernel(pysiglib.StaticKernel):
+    """Subclass of StaticKernel that forces the generic gram fallback path."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __call__(self, ctx, x, y):
+        return self.inner(ctx, x, y)
+
+    def grad_x(self, ctx, derivs):
+        return self.inner.grad_x(ctx, derivs)
+
+    def grad_y(self, ctx, derivs):
+        return self.inner.grad_y(ctx, derivs)
+
+
+def make_fused_static_kernel(kind):
+    kernels = {
+        "none": (None, pysiglib.LinearKernel()),
+        "linear": (pysiglib.LinearKernel(), pysiglib.LinearKernel()),
+        "scaled": (pysiglib.ScaledLinearKernel(0.7), pysiglib.ScaledLinearKernel(0.7)),
+        "scaled_zero": (pysiglib.ScaledLinearKernel(0.0), pysiglib.ScaledLinearKernel(0.0)),
+        "rbf": (pysiglib.RBFKernel(0.8), pysiglib.RBFKernel(0.8)),
+    }
+    sk, inner = kernels[kind]
+    return sk, FallbackStaticKernel(inner)
+
+
+def make_brownian_paths(seed, shape, dtype, *, device=None):
+    rng = np.random.default_rng(seed)
+    arr = np.cumsum(rng.standard_normal(shape) / np.sqrt(max(shape[-2], 1)) * 0.4, axis=-2)
+    if shape[-2] > 0:
+        arr[..., 0, :] = 0.0
+    if device is None and dtype in (np.float32, np.float64):
+        return np.ascontiguousarray(arr, dtype=dtype)
+    if dtype in ("float32", np.float32, torch.float32):
+        t_dtype = torch.float32
+    else:
+        t_dtype = torch.float64
+    return torch.tensor(arr, dtype=t_dtype, device=device or "cpu")
 
 
 def assert_device(tensor, device):
@@ -123,6 +243,23 @@ def load_fixtures(filename):
             f"Run the scripts in tests/fixtures/ to generate it."
         )
     return dict(np.load(path, allow_pickle=False))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_global_rng():
+    """Keep tests deterministic and order-independent without import-time global seeding."""
+    np_state = np.random.get_state()
+    torch_state = torch.random.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    np.random.seed(42)
+    torch.manual_seed(42)
+    try:
+        yield
+    finally:
+        np.random.set_state(np_state)
+        torch.random.set_rng_state(torch_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
 
 
 @pytest.fixture(autouse=True)

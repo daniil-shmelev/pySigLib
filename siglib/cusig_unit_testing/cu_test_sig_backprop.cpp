@@ -27,32 +27,20 @@ void check_per_word_horner_degree(uint64_t degree) {
         weights[i] = static_cast<double>(static_cast<int>(i % 17) - 8) * 0.001;
     }
 
-    std::vector<double> horner_sig(sig_len);
-    std::vector<double> path_grad(path.size());
-    double* d_path;
-    double* d_sig;
-    double* d_weights;
-    double* d_path_grad;
-    cudaMalloc(&d_path, path.size() * sizeof(double));
-    cudaMalloc(&d_sig, sig_len * sizeof(double));
-    cudaMalloc(&d_weights, sig_len * sizeof(double));
-    cudaMalloc(&d_path_grad, path.size() * sizeof(double));
-    cudaMemcpy(d_path, path.data(), path.size() * sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_weights, weights.data(), sig_len * sizeof(double), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_sig(sig_len);
+    DeviceBuffer<double> d_weights(weights);
+    DeviceBuffer<double> d_path_grad(path.size());
 
     EXPECT_EQ(0, signature_cuda_d(
-        d_path, d_sig, 1, dimension, length, degree,
+        d_path.data(), d_sig.data(), 1, dimension, length, degree,
         false, false, 1., true));
-    cudaMemcpy(
-        horner_sig.data(), d_sig, sig_len * sizeof(double), cudaMemcpyDeviceToHost);
+    std::vector<double> horner_sig = d_sig.download();
 
-    cudaMemcpy(
-        d_sig, horner_sig.data(), sig_len * sizeof(double), cudaMemcpyHostToDevice);
+    d_sig.upload(horner_sig);
     EXPECT_EQ(0, sig_backprop_cuda_d(
-        d_path, d_path_grad, d_weights, d_sig, 1, dimension, length, degree));
-    cudaMemcpy(
-        path_grad.data(), d_path_grad, path.size() * sizeof(double),
-        cudaMemcpyDeviceToHost);
+        d_path.data(), d_path_grad.data(), d_weights.data(), d_sig.data(), 1, dimension, length, degree));
+    std::vector<double> path_grad = d_path_grad.download();
 
     const double eps = 1e-6;
     std::vector<double> shifted_sig(sig_len);
@@ -60,15 +48,11 @@ void check_per_word_horner_degree(uint64_t degree) {
         double losses[2] = { 0., 0. };
         for (int direction = -1; direction <= 1; direction += 2) {
             path[coord] += direction * eps;
-            cudaMemcpy(
-                d_path, path.data(), path.size() * sizeof(double),
-                cudaMemcpyHostToDevice);
+            d_path.upload(path);
             EXPECT_EQ(0, signature_cuda_d(
-                d_path, d_sig, 1, dimension, length, degree,
+                d_path.data(), d_sig.data(), 1, dimension, length, degree,
                 false, false, 1.));
-            cudaMemcpy(
-                shifted_sig.data(), d_sig, sig_len * sizeof(double),
-                cudaMemcpyDeviceToHost);
+            d_sig.download(shifted_sig);
             for (uint64_t i = 0; i < sig_len; ++i) {
                 losses[(direction + 1) / 2] += weights[i] * shifted_sig[i];
             }
@@ -77,11 +61,6 @@ void check_per_word_horner_degree(uint64_t degree) {
         const double expected = (losses[1] - losses[0]) / (2 * eps);
         EXPECT_NEAR(expected, path_grad[coord], 2e-6);
     }
-
-    cudaFree(d_path);
-    cudaFree(d_sig);
-    cudaFree(d_weights);
-    cudaFree(d_path_grad);
 }
 
 // Degree 0 or length <= 1: output should be all zeros
@@ -163,31 +142,16 @@ TEST(sigBackpropDoubleTest, CorrectionSingleSegment) {
     std::vector<double> out(expected_out.size() + 1, 0.);
     out[expected_out.size()] = -1.;
 
-    double* d_path;
-    double* d_out;
-    double* d_sig;
-    double* d_sig_derivs;
-    double* d_correction;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out.size());
-    cudaMalloc(&d_sig, sizeof(double) * sig.size());
-    cudaMalloc(&d_sig_derivs, sizeof(double) * sig_derivs.size());
-    cudaMalloc(&d_correction, sizeof(double) * correction.size());
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_out, out.data(), sizeof(double) * out.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sig, sig.data(), sizeof(double) * sig.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sig_derivs, sig_derivs.data(), sizeof(double) * sig_derivs.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_correction, correction.data(), sizeof(double) * correction.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(out);
+    DeviceBuffer<double> d_sig(sig);
+    DeviceBuffer<double> d_sig_derivs(sig_derivs);
+    DeviceBuffer<double> d_correction(correction);
 
-    int err = sig_backprop_cuda_d(d_path, d_out, d_sig_derivs, d_sig, (uint64_t)1, dimension, length, degree,
-        false, false, 1., true, d_correction, correction.size(), 0, 0);
-    cudaDeviceSynchronize();
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
-    cudaFree(d_path);
-    cudaFree(d_out);
-    cudaFree(d_sig);
-    cudaFree(d_sig_derivs);
-    cudaFree(d_correction);
+    int err = sig_backprop_cuda_d(d_path.data(), d_out.data(), d_sig_derivs.data(), d_sig.data(), (uint64_t)1, dimension, length, degree,
+        false, false, 1., true, d_correction.data(), correction.size(), 0, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    d_out.download(out);
 
     EXPECT_EQ(0, err);
     for (uint64_t i = 0; i < expected_out.size(); ++i)

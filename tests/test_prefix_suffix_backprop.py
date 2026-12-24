@@ -463,9 +463,8 @@ def test_concurrent_calls_and_cleanup(device, backward):
     (6, 4, "auto", None, False),
 ])
 def test_jax_forward_and_reverse(dtype, degree, d, method, split, corrected):
-    jax = pytest.importorskip("jax")
-    import pysiglib.jax_api as api
-    jax.config.update("jax_enable_x64", True)
+    from conftest import require_jax_ffi
+    jax, _, api = require_jax_ffi(enable_x64=True)
     path = np.random.default_rng(726).normal(scale=.02, size=(2, 21, d)).astype(dtype)
     correction = np.array([.02, -.01, .03, .01], dtype=dtype) if corrected else None
     # Exercise augmentation on explicit splits and the original shape for auto dispatch.
@@ -483,8 +482,8 @@ def test_jax_forward_and_reverse(dtype, degree, d, method, split, corrected):
 
 
 def test_jax_empty_batch_and_higher_derivatives():
-    jax = pytest.importorskip("jax")
-    import pysiglib.jax_api as api
+    from conftest import require_jax_ffi
+    jax, _, api = require_jax_ffi()
     grad = jax.grad(lambda p: api.sig(p, 4, method=METHOD).sum())
     path = np.zeros((2, 0, 7, 3), dtype=np.float32)
     for actual in (grad(path), jax.jit(grad)(path), jax.vmap(grad)(path)):

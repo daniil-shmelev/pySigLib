@@ -31,14 +31,16 @@ DEVICES = AVAILABLE_DEVICES
 
 @pytest.fixture
 def jax_cpu():
-    jax = pytest.importorskip("jax")
+    from conftest import require_jax_ffi
+    jax, _, _ = require_jax_ffi()
     with jax.default_device(jax.devices("cpu")[0]):
         yield
 
 
 @pytest.fixture(params=DEVICES)
 def jax_device(request):
-    jax = pytest.importorskip("jax")
+    from conftest import require_jax_ffi
+    jax, _, _ = require_jax_ffi()
     try:
         devices = jax.devices("gpu" if request.param == "cuda" else "cpu")
     except RuntimeError:

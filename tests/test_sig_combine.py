@@ -18,10 +18,6 @@ import numpy as np
 import torch
 
 import pysiglib
-
-np.random.seed(42)
-torch.manual_seed(42)
-
 from conftest import DEVICES, check_close, assert_device
 
 @pytest.mark.parametrize("device", DEVICES)

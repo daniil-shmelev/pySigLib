@@ -233,10 +233,8 @@ def test_invalid_options(kwargs):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_jax_jit_vmap_and_mmd(device):
-    jax = pytest.importorskip("jax")
-    jax.config.update("jax_enable_x64", True)
-    import jax.numpy as jnp
-    import pysiglib.jax_api as pj
+    from conftest import require_jax_ffi
+    jax, jnp, pj = require_jax_ffi(enable_x64=True)
     platform = "gpu" if device == "cuda" else "cpu"
     try:
         target = jax.devices(platform)[0]
