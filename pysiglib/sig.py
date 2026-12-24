@@ -172,8 +172,8 @@ def sig(
         S(x)^{(k)}_{[s,t]} := \\int_{s < t_1 < \\cdots < t_k < t} dx_{t_1} \\otimes dx_{t_2} \\otimes \\cdots \\otimes dx_{t_k} \\in \\left(\\mathbb{R}^d\\right)^{\\otimes k}.
 
     :param path: The underlying path or batch of paths, given as a `numpy.ndarray` or `torch.Tensor`.
-        For a single path, this must be of shape ``(length, dimension)``. For a batch of paths, this must
-        be of shape ``(batch_size, length, dimension)``.
+        For a single path, this must be of shape ``(length, dimension)``. For a batch of paths, this may
+        have arbitrary leading batch dimensions ``(*batch_shape, length, dimension)``.
     :type path: numpy.ndarray | torch.Tensor
     :param degree: The truncation level of the signature, :math:`N`.
     :type degree: int

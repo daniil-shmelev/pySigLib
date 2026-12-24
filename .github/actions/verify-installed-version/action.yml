@@ -1,0 +1,37 @@
+name: Verify installed pysiglib version
+description: Assert that the installed pysiglib wheel matches the expected release version (run from runner.temp so the source checkout is not imported).
+
+inputs:
+  expected-version:
+    description: Expected pysiglib.__version__ string
+    required: true
+  require-cuda:
+    description: Also assert pysiglib.load_siglib.BUILT_WITH_CUDA is true
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Verify installed version matches input
+      shell: python
+      working-directory: ${{ runner.temp }}
+      env:
+        EXPECTED_VERSION: ${{ inputs.expected-version }}
+        REQUIRE_CUDA: ${{ inputs.require-cuda }}
+      run: |
+        import os
+        import pysiglib
+
+        expected = os.environ["EXPECTED_VERSION"]
+        actual = pysiglib.__version__
+        assert actual == expected, (
+            f"Version mismatch: built wheel reports {actual}, workflow input expected {expected}"
+        )
+        print("Version verified:", actual)
+
+        if os.environ.get("REQUIRE_CUDA") == "true":
+            assert pysiglib.load_siglib.BUILT_WITH_CUDA, (
+                "pysiglib-cuda installed but CUDA backend disabled"
+            )
+            print("BUILT_WITH_CUDA:", pysiglib.load_siglib.BUILT_WITH_CUDA)

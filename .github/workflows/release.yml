@@ -43,7 +43,9 @@ on:
         default: false
 
 env:
-  # Shared CUDA arch list for Linux and Windows plugin builds.
+  # Shared CUDA version and arch list for Linux and Windows plugin builds.
+  CUDA_VERSION: "12.9.1"
+  CUDA_MAJOR_MINOR: "12.9"
   CUDA_ARCH: "50-real;60-real;70-real;75-real;80-real;86-real;89-real;90-real;100-real;120"
   # Pre-built CUDA build image from build-cuda-images.yml.
   MANYLINUX_CUDA_IMAGE: ghcr.io/daniil-shmelev/pysiglib-manylinux-cuda12:cuda-12.9.1
@@ -57,10 +59,33 @@ permissions:
 
 jobs:
   # ============================================================
+  # Fail fast if workflow input version does not match _version.py
+  # ============================================================
+  check-version:
+    name: Verify release version input
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check pysiglib/_version.py matches input
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: |
+          python3 -c '
+          import os, pathlib, re
+          text = pathlib.Path("pysiglib/_version.py").read_text(encoding="utf-8")
+          m = re.search(r"__version__\s*=\s*[\x27\"]([^\x27\"]+)[\x27\"]", text)
+          assert m, "Could not parse __version__ from pysiglib/_version.py"
+          actual, expected = m.group(1), os.environ["EXPECTED_VERSION"]
+          assert actual == expected, f"Version mismatch: pysiglib/_version.py reports {actual}, workflow input expected {expected}"
+          print("Source version verified:", actual)
+          '
+
+  # ============================================================
   # Linux CPU wheel
   # ============================================================
   build-linux-cpu:
     name: Build Linux CPU wheel
+    needs: check-version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -77,6 +102,7 @@ jobs:
   # ============================================================
   build-linux-cuda:
     name: Build Linux CUDA plugin wheel (pysiglib-cuda)
+    needs: check-version
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -87,7 +113,7 @@ jobs:
         id: image
         run: |
           OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          echo "name=ghcr.io/${OWNER}/pysiglib-manylinux-cuda12:cuda-12.9.1" >> "$GITHUB_OUTPUT"
+          echo "name=ghcr.io/${OWNER}/pysiglib-manylinux-cuda12:cuda-${{ env.CUDA_VERSION }}" >> "$GITHUB_OUTPUT"
       - name: Log in to ghcr.io
         uses: docker/login-action@v4
         with:
@@ -126,6 +152,7 @@ jobs:
   # ============================================================
   build-windows-cpu:
     name: Build Windows CPU wheel
+    needs: check-version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -149,40 +176,20 @@ jobs:
   # ============================================================
   build-windows-cuda:
     name: Build Windows CUDA plugin wheel (pysiglib-cuda)
+    needs: check-version
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
       # Cache CUDA + the VS BuildCustomizations dir where visual_studio_integration
       # drops MSBuild .props/.targets; skipping that dir breaks "No CUDA toolset
       # found" on cache hit. Bump the key suffix when version/subpackages change.
-      - name: Cache CUDA toolkit
-        id: cuda-cache
-        uses: actions/cache@v5
+      - name: Setup Windows CUDA toolkit
+        uses: ./.github/actions/setup-windows-cuda
         with:
-          path: |
-            C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9
-            C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Microsoft\VC\v170\BuildCustomizations
-          key: cuda-win-12.9.1-nvcc-cudart-cublas-thrust-vsint-v4
-      - name: Install CUDA toolkit
-        if: steps.cuda-cache.outputs.cache-hit != 'true'
-        uses: Jimver/cuda-toolkit@v0.2.35
-        with:
-          cuda: '12.9.1'
-          method: 'network'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
-      - name: Expose CUDA env on cache hit
-        if: steps.cuda-cache.outputs.cache-hit == 'true'
-        shell: pwsh
-        run: |
-          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
-          "CUDA_PATH=$root"        | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "CUDA_PATH_V12_9=$root"  | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "CUDA_HOME=$root"        | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "$root\bin"              | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          "$root\libnvvp"          | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - name: Verify nvcc
-        shell: pwsh
-        run: nvcc --version
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-major-minor: ${{ env.CUDA_MAJOR_MINOR }}
+          vs-build-customizations-path: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Microsoft\VC\v170\BuildCustomizations
+          cache-key: cuda-win-${{ env.CUDA_VERSION }}-nvcc-cudart-cublas-thrust-vsint-v4
       - uses: pypa/cibuildwheel@v3.2
         with:
           package-dir: plugins/cuda
@@ -204,6 +211,7 @@ jobs:
   # ============================================================
   build-macos:
     name: Build macOS wheels
+    needs: check-version
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
@@ -246,12 +254,9 @@ jobs:
       # Downstream steps use `working-directory: ${{ runner.temp }}` so `import
       # pysiglib` resolves to the installed wheel, not the checked-out source
       # tree (which lacks the generated _config.py and native libs).
-      - name: Verify installed version matches input
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: built wheel reports '+actual+', workflow input expected '+expected; print('Version verified:', actual)"
+      - uses: ./.github/actions/verify-installed-version
+        with:
+          expected-version: ${{ inputs.version }}
       - name: Run test suite
         working-directory: ${{ runner.temp }}
         run: pytest ${{ github.workspace }}/tests/ -v
@@ -482,32 +487,13 @@ jobs:
           path: cusig-import-library
       # The CUDA C++ test executable still needs the CUDA toolkit to compile
       # and links to cusig.dll from the installed wheel through cusig.lib.
-      - name: Cache CUDA toolkit
-        id: cuda-cache
-        uses: actions/cache@v5
+      - name: Setup Windows CUDA toolkit
+        uses: ./.github/actions/setup-windows-cuda
         with:
-          path: |
-            C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9
-            C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Microsoft\VC\v170\BuildCustomizations
-          key: cuda-win-selfhosted-${{ runner.name }}-12.9.1-nvcc-cudart-cublas-thrust-vsint-v3
-      - name: Install CUDA toolkit
-        if: steps.cuda-cache.outputs.cache-hit != 'true'
-        uses: Jimver/cuda-toolkit@v0.2.35
-        with:
-          cuda: '12.9.1'
-          method: 'network'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
-      - name: Expose CUDA env on cache hit
-        if: steps.cuda-cache.outputs.cache-hit == 'true'
-        run: |
-          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
-          "CUDA_PATH=$root"        | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "CUDA_PATH_V12_9=$root"  | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "CUDA_HOME=$root"        | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "$root\bin"              | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          "$root\libnvvp"          | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - name: Verify nvcc
-        run: nvcc --version
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-major-minor: ${{ env.CUDA_MAJOR_MINOR }}
+          vs-build-customizations-path: C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Microsoft\VC\v170\BuildCustomizations
+          cache-key: cuda-win-selfhosted-${{ runner.name }}-${{ env.CUDA_VERSION }}-nvcc-cudart-cublas-thrust-vsint-v3
       # Ephemeral per-run venv isolates this job from leftover state on the
       # self-hosted runner (stale installs, pytest plugins, Python 3.12/3.13
       # site-packages drift). Prepending Scripts\ to GITHUB_PATH makes all
@@ -547,18 +533,15 @@ jobs:
             Invoke-Checked { python -m pip install $wheel }
           }
           Invoke-Checked { python -m pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1' }
-      - name: Verify installed version matches input
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: built wheel reports '+actual+', workflow input expected '+expected; print('Version verified:', actual)"
-      - name: Verify GPU + CUDA visibility
+      - uses: ./.github/actions/verify-installed-version
+        with:
+          expected-version: ${{ inputs.version }}
+          require-cuda: 'true'
+      - name: Verify GPU visibility
         working-directory: ${{ runner.temp }}
         run: |
           nvidia-smi
           python -c "import torch; assert torch.cuda.is_available(), 'torch CUDA unavailable'; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-          python -c "import pysiglib; assert pysiglib.load_siglib.BUILT_WITH_CUDA, 'pysiglib-cuda installed but CUDA backend disabled'; print('BUILT_WITH_CUDA:', pysiglib.load_siglib.BUILT_WITH_CUDA)"
       - name: Run full test suite
         working-directory: ${{ runner.temp }}
         env:
@@ -615,13 +598,9 @@ jobs:
           python -m pip install --upgrade pip
           Get-ChildItem dist\*.whl | ForEach-Object { pip install $_.FullName }
           pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1'
-      - name: Verify installed version matches input
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: built wheel reports '+actual+', workflow input expected '+expected; print('Version verified:', actual)"
+      - uses: ./.github/actions/verify-installed-version
+        with:
+          expected-version: ${{ inputs.version }}
       - name: Run CPU test suite
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -670,12 +649,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install dist/*.whl
           pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1'
-      - name: Verify installed version matches input
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: built wheel reports '+actual+', workflow input expected '+expected; print('Version verified:', actual)"
+      - uses: ./.github/actions/verify-installed-version
+        with:
+          expected-version: ${{ inputs.version }}
       - name: Run CPU test suite
         working-directory: ${{ runner.temp }}
         run: pytest ${{ github.workspace }}/tests/ -v
@@ -791,12 +767,14 @@ jobs:
           skip-existing: true
 
   # Skipped on CPU-only releases (run_gpu_tests=false) so the base package
-  # still publishes.
+  # still publishes. Waits for publish-testpypi-cpu so `pip install
+  # pysiglib-cuda` can resolve the pinned `pysiglib` version from TestPyPI.
   publish-testpypi-cuda:
     name: Publish pysiglib-cuda to TestPyPI
     needs:
       - approve-testpypi-publish
       - collect-wheels  # transitively requires GPU tests to have passed
+      - publish-testpypi-cpu
     if: ${{ inputs.publish_to_pypi && inputs.run_gpu_tests }}
     runs-on: ubuntu-latest
     environment:
@@ -821,124 +799,58 @@ jobs:
 
   # Fresh-install smoke tests pulling from TestPyPI. --extra-index-url on
   # PyPI for transitive deps; retry loop absorbs TestPyPI propagation delay.
-  test-from-testpypi-linux:
-    name: Test TestPyPI install on Linux (py${{ matrix.python-version }})
+  test-from-testpypi-cpu:
+    name: Test TestPyPI install on ${{ matrix.label }} (py${{ matrix.python-version }})
     needs: publish-testpypi-cpu
     if: ${{ inputs.publish_to_pypi }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.14']
+        include:
+          - label: Linux
+            os: ubuntu-latest
+            python-version: '3.14'
+          - label: Windows
+            os: windows-latest
+            python-version: '3.14'
+          - label: macOS
+            os: macos-15
+            python-version: '3.14'
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install from TestPyPI
+        shell: python
         env:
           EXPECTED_VERSION: ${{ inputs.version }}
         run: |
-          pip install --upgrade pip
-          installed=0
-          for i in 1 2 3 4 5; do
-            if pip install \
-                 --index-url https://test.pypi.org/simple/ \
-                 --extra-index-url https://pypi.org/simple/ \
-                 "pysiglib==${EXPECTED_VERSION}"; then
-              installed=1; break
-            fi
-            echo "TestPyPI install failed (attempt $i), retrying in 15s..."
-            sleep 15
-          done
-          [ "$installed" = 1 ] || { echo "TestPyPI install failed after 5 attempts"; exit 1; }
-          pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1'
-      - name: Verify installed version
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: '+actual+' vs '+expected; print('Version verified:', actual)"
-      - name: Run test suite
-        working-directory: ${{ runner.temp }}
-        run: pytest ${{ github.workspace }}/tests/ -v
-  test-from-testpypi-windows:
-    name: Test TestPyPI install on Windows (py${{ matrix.python-version }})
-    needs: publish-testpypi-cpu
-    if: ${{ inputs.publish_to_pypi }}
-    runs-on: windows-latest
-    strategy:
-      matrix:
-        python-version: ['3.14']
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+          import os, subprocess, sys, time
+
+          subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "pip"], check=True)
+          spec = f"pysiglib=={os.environ['EXPECTED_VERSION']}"
+          for attempt in range(1, 6):
+              result = subprocess.run([
+                  sys.executable, "-m", "pip", "install",
+                  "--index-url", "https://test.pypi.org/simple/",
+                  "--extra-index-url", "https://pypi.org/simple/",
+                  spec,
+              ])
+              if result.returncode == 0:
+                  break
+              if attempt == 5:
+                  sys.exit("TestPyPI install failed after 5 attempts")
+              print(f"TestPyPI install failed (attempt {attempt}), retrying in 15s...", flush=True)
+              time.sleep(15)
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", "pytest", "kauri>=2.3.0", "jax>=0.9.1"],
+              check=True,
+          )
+      - uses: ./.github/actions/verify-installed-version
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install from TestPyPI
-        shell: pwsh
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -m pip install --upgrade pip
-          $installed = $false
-          for ($i = 1; $i -le 5; $i++) {
-            pip install --index-url https://test.pypi.org/simple/ `
-                        --extra-index-url https://pypi.org/simple/ `
-                        "pysiglib==$env:EXPECTED_VERSION"
-            if ($LASTEXITCODE -eq 0) { $installed = $true; break }
-            Write-Host "TestPyPI install failed (attempt $i), retrying in 15s..."
-            Start-Sleep -Seconds 15
-          }
-          if (-not $installed) { Write-Error "TestPyPI install failed after 5 attempts"; exit 1 }
-          pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1'
-      - name: Verify installed version
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: '+actual+' vs '+expected; print('Version verified:', actual)"
-      - name: Run test suite
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: pytest ${{ github.workspace }}/tests/ -v
-  test-from-testpypi-macos:
-    name: Test TestPyPI install on macOS (py${{ matrix.python-version }})
-    needs: publish-testpypi-cpu
-    if: ${{ inputs.publish_to_pypi }}
-    runs-on: macos-15
-    strategy:
-      matrix:
-        python-version: ['3.14']
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install from TestPyPI
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -m pip install --upgrade pip
-          installed=0
-          for i in 1 2 3 4 5; do
-            if pip install \
-                 --index-url https://test.pypi.org/simple/ \
-                 --extra-index-url https://pypi.org/simple/ \
-                 "pysiglib==${EXPECTED_VERSION}"; then
-              installed=1; break
-            fi
-            echo "TestPyPI install failed (attempt $i), retrying in 15s..."
-            sleep 15
-          done
-          [ "$installed" = 1 ] || { echo "TestPyPI install failed after 5 attempts"; exit 1; }
-          pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1'
-      - name: Verify installed version
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: '+actual+' vs '+expected; print('Version verified:', actual)"
+          expected-version: ${{ inputs.version }}
       - name: Run test suite
         working-directory: ${{ runner.temp }}
         run: pytest ${{ github.workspace }}/tests/ -v
@@ -1072,18 +984,15 @@ jobs:
           }
           if (-not $installed) { Write-Error "TestPyPI install failed after 5 attempts"; exit 1 }
           Invoke-Checked { python -m pip install pytest 'kauri>=2.3.0' 'jax>=0.9.1' }
-      - name: Verify installed version
-        working-directory: ${{ runner.temp }}
-        env:
-          EXPECTED_VERSION: ${{ inputs.version }}
-        run: |
-          python -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: '+actual+' vs '+expected; print('Version verified:', actual)"
-      - name: Verify GPU + CUDA visibility
+      - uses: ./.github/actions/verify-installed-version
+        with:
+          expected-version: ${{ inputs.version }}
+          require-cuda: 'true'
+      - name: Verify GPU visibility
         working-directory: ${{ runner.temp }}
         run: |
           nvidia-smi
           python -c "import torch; assert torch.cuda.is_available(), 'torch CUDA unavailable'; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-          python -c "import pysiglib; assert pysiglib.load_siglib.BUILT_WITH_CUDA, 'pysiglib-cuda installed but CUDA backend disabled'; print('BUILT_WITH_CUDA:', pysiglib.load_siglib.BUILT_WITH_CUDA)"
       - name: Run full test suite
         working-directory: ${{ runner.temp }}
         env:
@@ -1103,9 +1012,7 @@ jobs:
   approve-pypi-publish:
     name: Approve PyPI publish
     needs:
-      - test-from-testpypi-linux
-      - test-from-testpypi-windows
-      - test-from-testpypi-macos
+      - test-from-testpypi-cpu
       - test-from-testpypi-cuda-linux
       - test-from-testpypi-cuda-windows
     if: ${{ always() && !failure() && !cancelled() && inputs.publish_to_pypi }}
@@ -1118,9 +1025,7 @@ jobs:
     name: Publish pysiglib to PyPI
     needs:
       - approve-pypi-publish
-      - test-from-testpypi-linux
-      - test-from-testpypi-windows
-      - test-from-testpypi-macos
+      - test-from-testpypi-cpu
     if: ${{ inputs.publish_to_pypi }}
     runs-on: ubuntu-latest
     environment:

@@ -21,12 +21,11 @@ For example, compute a differentiable squared MMD between two batches of paths:
 
 Use ``device="cpu"`` for the CPU solver. ``order=3`` means four quadrature nodes per coordinate. Increase the order and check convergence for the scale and depth of the paths being used.
 
+Branched signature kernel scoring rules and MMD (``branched_sig_score``, ``expected_branched_sig_score``, and ``branched_sig_mmd``) are documented under :doc:`/pages/signature_kernel_metrics`.
+
 .. toctree::
    :titlesonly:
    :maxdepth: 2
 
    /pages/signature_kernels/branched_sig_kernel
    /pages/signature_kernels/branched_sig_kernel_gram
-   /pages/signature_kernels/branched_sig_score
-   /pages/signature_kernels/expected_branched_sig_score
-   /pages/signature_kernels/branched_sig_mmd

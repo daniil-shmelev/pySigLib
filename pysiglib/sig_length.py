@@ -31,7 +31,15 @@ def sig_length(
         scalar_term : bool = False,
 ) -> int:
     """
-    Returns the length of a truncated signature,
+    Returns the length of a truncated signature. When ``scalar_term=False`` (default),
+    the leading constant term is omitted and the length is
+
+    .. math::
+
+        \\sum_{i=1}^N d^i = \\frac{d^{N+1} - d}{d - 1},
+
+    or :math:`N` when :math:`d = 1`. When ``scalar_term=True``, the leading constant term
+    at index 0 is included and the length is
 
     .. math::
 
@@ -158,7 +166,7 @@ def log_sig_length(
 
     out = CPSIG.log_sig_length(aug_dimension, degree)
     if out == 0:
-        raise ValueError("Integer overflow encountered in sig_length")
+        raise ValueError("Integer overflow encountered in log_sig_length")
     return out
 
 

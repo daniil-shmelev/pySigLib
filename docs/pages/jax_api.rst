@@ -15,7 +15,8 @@ pySigLib provides a JAX API which exposes all the same functions, but makes them
 
 The JAX API uses `XLA FFI <https://jax.readthedocs.io/en/latest/ffi.html>`_ to call the same underlying
 C++/CUDA library, so performance is on par with the base API. All functions support ``jax.jit`` compilation
-and ``jax.grad`` differentiation.
+and ``jax.grad`` differentiation. Explicit ``*_backprop`` functions are intentionally omitted from
+``pysiglib.jax_api`` because gradients are computed via ``jax.grad`` and ``jax.vjp``.
 
 .. note::
 

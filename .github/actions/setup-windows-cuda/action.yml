@@ -1,0 +1,54 @@
+name: Setup Windows CUDA toolkit
+description: Restore or install the Windows CUDA toolkit, expose CUDA env vars on cache hit, and verify nvcc.
+
+inputs:
+  cuda-version:
+    description: Full CUDA toolkit version (e.g. 12.9.1)
+    required: true
+  cuda-major-minor:
+    description: CUDA major.minor directory version (e.g. 12.9)
+    required: true
+  vs-build-customizations-path:
+    description: Path or glob to Visual Studio MSBuild BuildCustomizations directory
+    required: true
+  cache-key:
+    description: Cache key for the CUDA toolkit and Visual Studio integration files
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache CUDA toolkit
+      id: cuda-cache
+      uses: actions/cache@v5
+      with:
+        path: |
+          C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ inputs.cuda-major-minor }}
+          ${{ inputs.vs-build-customizations-path }}
+        key: ${{ inputs.cache-key }}
+
+    - name: Install CUDA toolkit
+      if: steps.cuda-cache.outputs.cache-hit != 'true'
+      uses: Jimver/cuda-toolkit@v0.2.35
+      with:
+        cuda: ${{ inputs.cuda-version }}
+        method: 'network'
+        sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+
+    - name: Expose CUDA env on cache hit
+      if: steps.cuda-cache.outputs.cache-hit == 'true'
+      shell: 'powershell -ExecutionPolicy Bypass -Command ". ''{0}''"'
+      env:
+        CUDA_MAJOR_MINOR: ${{ inputs.cuda-major-minor }}
+      run: |
+        $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$env:CUDA_MAJOR_MINOR"
+        $verSuffix = $env:CUDA_MAJOR_MINOR.Replace('.', '_')
+        "CUDA_PATH=$root"                | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        "CUDA_PATH_V$verSuffix=$root"    | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        "CUDA_HOME=$root"                | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        "$root\bin"                      | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+        "$root\libnvvp"                  | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+    - name: Verify nvcc
+      shell: 'powershell -ExecutionPolicy Bypass -Command ". ''{0}''"'
+      run: nvcc --version

@@ -39,6 +39,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir ".."))
+. (Join-Path $scriptDir "_profile_common.ps1")
 
 function Show-Usage {
     @"
@@ -72,64 +73,6 @@ Relative paths are resolved from the repository root.
 Nsight tools may need an unrestricted process launch. Nsight Compute also
 needs NVIDIA GPU performance counter permission for kernel metrics.
 "@ | Write-Host
-}
-
-function ConvertTo-FullPath {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [Parameter(Mandatory = $true)]
-        [string]$BasePath
-    )
-
-    if ([System.IO.Path]::IsPathRooted($Path)) {
-        return [System.IO.Path]::GetFullPath($Path)
-    }
-
-    return [System.IO.Path]::GetFullPath((Join-Path $BasePath $Path))
-}
-
-function Format-DisplayPath {
-    param([string]$Path)
-
-    if (-not $Path) {
-        return $Path
-    }
-
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $root = $repoRoot.TrimEnd('\', '/')
-    if ($fullPath.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return "."
-    }
-    if ($fullPath.StartsWith($root + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $fullPath.Substring($root.Length + 1)
-    }
-
-    return $fullPath
-}
-
-function Resolve-Executable {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Name,
-        [Parameter(Mandatory = $true)]
-        [bool]$Required
-    )
-
-    if (Test-Path -LiteralPath $Name -PathType Leaf) {
-        return (Resolve-Path -LiteralPath $Name).ProviderPath
-    }
-
-    $command = Get-Command $Name -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -ne $command) {
-        return $command.Source
-    }
-
-    if ($Required) {
-        throw "Could not find executable '$Name'."
-    }
-
-    return $Name
 }
 
 function Find-FirstPathFromGlobs {
@@ -194,176 +137,6 @@ function Resolve-NvidiaProfiler {
     return $exeName
 }
 
-function Get-TestAppCandidates {
-    return @(
-        "out\build\windows-cpp-solution\siglib\test_app\Release\test_app.exe",
-        "out\build\windows-cpp-solution\siglib\test_app\RelWithDebInfo\test_app.exe",
-        "out\build\windows-cpp-solution\siglib\test_app\Debug\test_app.exe"
-    )
-}
-
-function Resolve-TestAppPath {
-    param(
-        [string]$RequestedPath,
-        [bool]$Required
-    )
-
-    if ($RequestedPath) {
-        $fullPath = ConvertTo-FullPath -Path $RequestedPath -BasePath $repoRoot
-        if ((Test-Path -LiteralPath $fullPath -PathType Leaf) -or -not $Required) {
-            return $fullPath
-        }
-        throw "Test app executable does not exist: $fullPath"
-    }
-
-    foreach ($candidate in Get-TestAppCandidates) {
-        $fullPath = ConvertTo-FullPath -Path $candidate -BasePath $repoRoot
-        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $fullPath).ProviderPath
-        }
-    }
-
-    $fallback = ConvertTo-FullPath -Path (Get-TestAppCandidates | Select-Object -First 1) -BasePath $repoRoot
-    if ($Required) {
-        throw "Could not find test_app.exe. Run with -BuildIfMissing or pass -TestAppPath."
-    }
-    return $fallback
-}
-
-function Test-DllDirectory {
-    param([string]$Path)
-
-    return (
-        (Test-Path -LiteralPath (Join-Path $Path "cpsig.dll") -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Path "cusig.dll") -PathType Leaf)
-    )
-}
-
-function Resolve-DllDirectory {
-    param(
-        [string]$RequestedPath,
-        [string]$ResolvedTestAppPath,
-        [bool]$Required
-    )
-
-    if ($RequestedPath) {
-        $fullPath = ConvertTo-FullPath -Path $RequestedPath -BasePath $repoRoot
-        if ((Test-Path -LiteralPath $fullPath -PathType Container) -or -not $Required) {
-            return $fullPath
-        }
-        throw "DLL directory does not exist: $fullPath"
-    }
-
-    $testAppDir = Split-Path -Parent $ResolvedTestAppPath
-    $candidates = @(
-        $testAppDir,
-        (Join-Path $repoRoot "pysiglib")
-    )
-
-    foreach ($candidate in $candidates) {
-        if ((Test-Path -LiteralPath $candidate -PathType Container) -and (Test-DllDirectory -Path $candidate)) {
-            return (Resolve-Path -LiteralPath $candidate).ProviderPath
-        }
-    }
-
-    if ($Required) {
-        throw "Could not find a DLL directory containing cpsig.dll and cusig.dll."
-    }
-
-    return $testAppDir
-}
-
-function Format-CommandArg {
-    param([string]$Value)
-
-    if ($Value -match '[\s"]') {
-        return '"' + ($Value -replace '"', '\"') + '"'
-    }
-
-    return $Value
-}
-
-function Format-CommandLine {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Command,
-        [Parameter(Mandatory = $true)]
-        [string[]]$Arguments
-    )
-
-    return ((@($Command) + $Arguments) | ForEach-Object { Format-CommandArg $_ }) -join " "
-}
-
-function Invoke-ExternalCommand {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Command,
-        [Parameter(Mandatory = $true)]
-        [string[]]$Arguments,
-        [Parameter(Mandatory = $true)]
-        [string]$FailureMessage
-    )
-
-    if ($ProfilerOutput) {
-        & $Command @Arguments
-        $exitCode = $LASTEXITCODE
-    }
-    else {
-        $oldErrorActionPreference = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $output = & $Command @Arguments 2>&1
-            $exitCode = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $oldErrorActionPreference
-        }
-    }
-
-    if ($exitCode -ne 0) {
-        if ((-not $ProfilerOutput) -and $output) {
-            Write-Host "Profiler output tail:"
-            $output | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
-        }
-        throw "$FailureMessage with exit code $exitCode."
-    }
-}
-
-function Resolve-ExistingPathList {
-    param([string[]]$Paths)
-
-    $resolved = @()
-    foreach ($path in $Paths) {
-        $fullPath = ConvertTo-FullPath -Path $path -BasePath $repoRoot
-        if (Test-Path -LiteralPath $fullPath) {
-            $resolved += (Resolve-Path -LiteralPath $fullPath).ProviderPath
-        }
-    }
-    return @($resolved | Select-Object -Unique)
-}
-
-function Invoke-TestAppBuild {
-    param([bool]$ShouldRun)
-
-    $cmakeExe = Resolve-Executable -Name "cmake" -Required $ShouldRun
-    $buildArgs = @("--build", "--preset", $BuildPreset)
-    Write-Host "CMake build command:"
-    Write-Host (Format-CommandLine -Command $cmakeExe -Arguments $buildArgs)
-
-    if ($ShouldRun) {
-        Push-Location $repoRoot
-        try {
-            & $cmakeExe @buildArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "CMake build failed with exit code $LASTEXITCODE."
-            }
-        }
-        finally {
-            Pop-Location
-        }
-    }
-}
-
 if ($Help) {
     Show-Usage
     exit 0
@@ -382,7 +155,7 @@ if ($Assembly -and $Tool -ne "ncu") {
 $testAppRequired = (-not $DryRun) -and (-not $BuildIfMissing)
 $testAppFull = Resolve-TestAppPath -RequestedPath $TestAppPath -Required $testAppRequired
 if ($BuildIfMissing -and (-not (Test-Path -LiteralPath $testAppFull -PathType Leaf))) {
-    Invoke-TestAppBuild -ShouldRun (-not $DryRun)
+    Invoke-TestAppBuild -PresetName $BuildPreset -ShouldRun (-not $DryRun)
     $testAppFull = Resolve-TestAppPath -RequestedPath $TestAppPath -Required (-not $DryRun)
 }
 
@@ -534,9 +307,9 @@ try {
 
     Push-Location $workingDirectoryFull
     try {
-        Invoke-ExternalCommand -Command $profilerExe -Arguments $profilerArgs -FailureMessage "$Tool failed"
+        Invoke-ExternalCommand -Command $profilerExe -Arguments $profilerArgs -FailureMessage "$Tool failed" -ShowOutput ([bool]$ProfilerOutput)
         if ($Assembly) {
-            Invoke-ExternalCommand -Command $profilerExe -Arguments $assemblyArgs -FailureMessage "$Tool assembly report failed"
+            Invoke-ExternalCommand -Command $profilerExe -Arguments $assemblyArgs -FailureMessage "$Tool assembly report failed" -ShowOutput ([bool]$ProfilerOutput)
         }
         Write-Host "CUDA profile complete."
     }

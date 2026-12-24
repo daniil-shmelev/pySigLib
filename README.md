@@ -57,8 +57,8 @@ signature = pysiglib.sig(path, degree=5)
 ```
 
 Paths have shape `(path length, dimension)` or
-`(batch size, path length, dimension)`. Computation runs on the device where
-the input already lives.
+`(*batch_shape, path length, dimension)` with arbitrary leading batch dimensions.
+Computation runs on the device where the input already lives.
 
 ## Why pySigLib?
 
