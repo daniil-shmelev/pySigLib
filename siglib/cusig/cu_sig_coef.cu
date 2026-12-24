@@ -324,9 +324,9 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	auto& workspaces = cuda_path_workspaces();
+	auto& workspaces = sig_coef_workspaces();
 	std::lock_guard<std::mutex> lock(workspaces.mutex);
-	auto ws = get_sig_coef_cuda_workspace(device);
+	auto& ws = get_sig_coef_cuda_workspace(device);
 
 	if (prefix_suffix || deep) {
 		const uint64_t budget = pc::workspace_limit();
@@ -335,10 +335,10 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 		if (!deep && length > 1 && (!Backward || remaining >= sizeof(int)) &&
 			prefix_suffix_coef_cuda<T, Backward>(path, out, coefs, deriv, indices,
 				degrees, metadata, count, batch, dimension, length, width, prefixes, time_aug,
-				lead_lag, end_time, *ws, stream)) return;
+				lead_lag, end_time, ws, stream)) return;
 
 		CudaBuf<uint64_t> temp_info;
-		uint64_t* info_dev = ws->acquire_meta(meta_total, stream);
+		uint64_t* info_dev = ws.acquire_meta(meta_total, stream);
 		if (!info_dev) { temp_info = CudaBuf<uint64_t>(metadata_bytes); info_dev = temp_info.get(); }
 		CUDA_CHECK(cudaMemcpyAsync(info_dev, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
 		if constexpr (Backward) if (output_bytes) CUDA_CHECK(cudaMemsetAsync(out, 0, output_bytes, stream));
@@ -371,7 +371,7 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 	CudaBuf<uint64_t> temp_meta;
 	const uint64_t* device_table = nullptr;
 	if (use_table) {
-		uint64_t* dst = ws->acquire_meta(meta_total, stream);
+		uint64_t* dst = ws.acquire_meta(meta_total, stream);
 		if (!dst) { temp_meta = CudaBuf<uint64_t>(metadata_bytes); dst = temp_meta.get(); }
 		CUDA_CHECK(cudaMemcpyAsync(dst, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
 		device_table = dst;
@@ -431,6 +431,10 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 		}
 	}
 	if (temp_meta.get()) CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void release_sig_coef_state() {
+	sig_coef_workspaces().release();
 }
 
 extern "C" {

@@ -15,42 +15,23 @@
 
 #pragma once
 
-#include "cu_runtime_utils.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 
-// Shared by ordinary and branched paths, and by float and double calls.
+// Per-device workspace pool for cuda_path_reduce_launch.
 // The mutex covers kernel completion as well as allocation and shutdown.
-struct CudaPathWorkspaces {
-	struct Entry {
-		std::unique_ptr<CudaBatchWorkspace<std::byte>> buffer;
-		std::unique_ptr<CudaBatchWorkspace<std::byte>> signature_backward;
-		std::unique_ptr<CudaBatchWorkspace<std::byte>> sig_kernel;
-		std::shared_ptr<void> prefix_suffix_state;
-		std::shared_ptr<void> sig_coef_state;
-		size_t requested_bytes = 0;
-		size_t sig_kernel_requested_bytes = 0;
-	};
-	std::mutex mutex;
-	std::unordered_map<int, Entry> devices;
-};
-
-inline CudaPathWorkspaces& cuda_path_workspaces() {
-	static CudaPathWorkspaces workspaces;
+inline DeviceWorkspacePool<CudaBatchWorkspaceSlot>& cuda_path_reduce_workspaces() {
+	static DeviceWorkspacePool<CudaBatchWorkspaceSlot> workspaces;
 	return workspaces;
 }
 
-inline void release_cuda_path_workspaces() {
-	auto& workspaces = cuda_path_workspaces();
-	std::lock_guard lock(workspaces.mutex);
-	cuda_sync_and_clear_device_map(
-		workspaces.devices,
-		[](int device) { return device; });
+inline void release_cuda_path_reduce_workspaces() {
+	cuda_path_reduce_workspaces().release();
 }
 
 #ifdef __CUDACC__
@@ -106,16 +87,13 @@ void cuda_path_reduce_launch(
 	const size_t row_bytes = checked_cuda_size_mul(memo_size, sizeof(T), op_name);
 	const size_t requested_bytes = checked_cuda_size_mul(
 		std::min(batch_size, CUDA_BATCH_GRID_CAPACITY), row_bytes, op_name);
-	auto& workspaces = cuda_path_workspaces();
+	auto& workspaces = cuda_path_reduce_workspaces();
 	std::lock_guard lock(workspaces.mutex);
 	int device;
 	CUDA_CHECK(cudaGetDevice(&device));
 	auto& entry = workspaces.devices[device];
-	const auto allocated_bytes = [&] {
-		return entry.buffer ? entry.buffer->capacity() * entry.buffer->row_elements() : 0;
-	};
 	if (!entry.buffer || requested_bytes > entry.requested_bytes
-		|| row_bytes > allocated_bytes()) {
+		|| row_bytes > entry.allocated_bytes()) {
 		entry.buffer.reset();
 		entry.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(
 			batch_size, row_bytes, op_name);
@@ -123,7 +101,7 @@ void cuda_path_reduce_launch(
 		entry.requested_bytes = requested_bytes;
 	}
 	const uint64_t capacity = std::min<uint64_t>(
-		CUDA_BATCH_GRID_CAPACITY, allocated_bytes() / row_bytes);
+		CUDA_BATCH_GRID_CAPACITY, entry.allocated_bytes() / row_bytes);
 
 	for (uint64_t offset = 0; offset < batch_size;
 		offset += capacity) {

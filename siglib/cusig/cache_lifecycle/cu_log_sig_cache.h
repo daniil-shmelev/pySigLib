@@ -21,11 +21,14 @@
 #include "preparation/log_sig/log_sig_cache.h"
 #include "preparation/log_sig/lyndon_words.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -58,76 +61,38 @@ struct CUDACommutatorPlan {
 };
 
 struct CUDABchCache {
-	BchOperation* d_bch_operations = nullptr;
-	BchRange* d_bch_ranges = nullptr;
+	CudaBuf<BchOperation> d_bch_operations;
+	CudaBuf<BchRange> d_bch_ranges;
 	CUDACommutatorPlan commutator_plan;
 	CudaBuf<uint32_t> linear_forward_storage;
 	CUDACommutatorView linear_forward;
-	uint64_t* d_linear_range = nullptr;
+	CudaBuf<uint64_t> d_linear_range;
 	uint64_t m2 = 0;
 	uint64_t m = 0;
 	uint64_t linear_dense_forward_work = 0;
 	uint64_t linear_active_forward_work = 0;
 	uint64_t linear_zero_work = 0;
-	uint32_t* d_comm_k_ptr = nullptr;
-	uint32_t* d_comm_k_i = nullptr;
-	uint32_t* d_comm_k_j = nullptr;
-	int* d_comm_k_val = nullptr;
-	uint32_t* d_comm_a_ptr = nullptr;
-	uint32_t* d_comm_a_k = nullptr;
-	uint32_t* d_comm_a_partner = nullptr;
-	int* d_comm_a_signed_c = nullptr;
-	uint64_t* d_linear_a_ptr = nullptr;
-	uint32_t* d_linear_a_ptr32 = nullptr;
-	uint32_t* d_linear_a_idx = nullptr;
+	CudaBuf<uint32_t> d_comm_k_ptr;
+	CudaBuf<uint32_t> d_comm_k_i;
+	CudaBuf<uint32_t> d_comm_k_j;
+	CudaBuf<int> d_comm_k_val;
+	CudaBuf<uint32_t> d_comm_a_ptr;
+	CudaBuf<uint32_t> d_comm_a_k;
+	CudaBuf<uint32_t> d_comm_a_partner;
+	CudaBuf<int> d_comm_a_signed_c;
+	CudaBuf<uint64_t> d_linear_a_ptr;
+	CudaBuf<uint32_t> d_linear_a_ptr32;
+	CudaBuf<uint32_t> d_linear_a_idx;
 
 	CUDABchCache() = default;
 	CUDABchCache(const CUDABchCache&) = delete;
 	CUDABchCache& operator=(const CUDABchCache&) = delete;
-	CUDABchCache(CUDABchCache&& other) noexcept
-		: d_bch_operations(std::exchange(other.d_bch_operations, nullptr)),
-		d_bch_ranges(std::exchange(other.d_bch_ranges, nullptr)),
-		commutator_plan(std::move(other.commutator_plan)),
-		linear_forward_storage(std::move(other.linear_forward_storage)),
-		linear_forward(other.linear_forward),
-		d_linear_range(std::exchange(other.d_linear_range, nullptr)),
-		m2(std::exchange(other.m2, 0)),
-		m(std::exchange(other.m, 0)),
-		linear_dense_forward_work(other.linear_dense_forward_work),
-		linear_active_forward_work(other.linear_active_forward_work),
-		linear_zero_work(other.linear_zero_work),
-		d_comm_k_ptr(std::exchange(other.d_comm_k_ptr, nullptr)),
-		d_comm_k_i(std::exchange(other.d_comm_k_i, nullptr)),
-		d_comm_k_j(std::exchange(other.d_comm_k_j, nullptr)),
-		d_comm_k_val(std::exchange(other.d_comm_k_val, nullptr)),
-		d_comm_a_ptr(std::exchange(other.d_comm_a_ptr, nullptr)),
-		d_comm_a_k(std::exchange(other.d_comm_a_k, nullptr)),
-		d_comm_a_partner(std::exchange(other.d_comm_a_partner, nullptr)),
-		d_comm_a_signed_c(std::exchange(other.d_comm_a_signed_c, nullptr)),
-		d_linear_a_ptr(std::exchange(other.d_linear_a_ptr, nullptr)),
-		d_linear_a_ptr32(std::exchange(other.d_linear_a_ptr32, nullptr)),
-		d_linear_a_idx(std::exchange(other.d_linear_a_idx, nullptr)) {}
-
-	~CUDABchCache() {
-		if (d_bch_operations) cudaFree(d_bch_operations);
-		if (d_bch_ranges) cudaFree(d_bch_ranges);
-		if (d_linear_range) cudaFree(d_linear_range);
-		if (d_comm_k_ptr) cudaFree(d_comm_k_ptr);
-		if (d_comm_k_i) cudaFree(d_comm_k_i);
-		if (d_comm_k_j) cudaFree(d_comm_k_j);
-		if (d_comm_k_val) cudaFree(d_comm_k_val);
-		if (d_comm_a_ptr) cudaFree(d_comm_a_ptr);
-		if (d_comm_a_k) cudaFree(d_comm_a_k);
-		if (d_comm_a_partner) cudaFree(d_comm_a_partner);
-		if (d_comm_a_signed_c) cudaFree(d_comm_a_signed_c);
-		if (d_linear_a_ptr) cudaFree(d_linear_a_ptr);
-		if (d_linear_a_ptr32) cudaFree(d_linear_a_ptr32);
-		if (d_linear_a_idx) cudaFree(d_linear_a_idx);
-	}
+	CUDABchCache(CUDABchCache&&) noexcept = default;
+	CUDABchCache& operator=(CUDABchCache&&) noexcept = default;
 
 	CUDACommutatorView commutator_view() const noexcept {
-		return { nullptr, d_comm_k_ptr, d_comm_k_i, d_comm_k_j,
-			d_comm_k_val };
+		return { nullptr, d_comm_k_ptr.get(), d_comm_k_i.get(),
+			d_comm_k_j.get(), d_comm_k_val.get() };
 	}
 
 	CUDACommutatorView commutator_view_(bool use_balanced) const noexcept {
@@ -148,51 +113,40 @@ struct CUDABchCache {
 };
 
 struct CUDALogSigCache {
-	uint64_t* d_lyndon_idx = nullptr;
+	CudaBuf<uint64_t> d_lyndon_idx;
 	uint64_t log_sig_len = 0;
-	uint64_t* d_level_index = nullptr;
+	CudaBuf<uint64_t> d_level_index;
 	uint64_t sig_len = 0;
 	uint64_t buff1_len = 0;
 	unsigned int threads_per_block = 32;
 	LogSigMethod method = LogSigMethod::Expanded;
 
-	int* d_sparse_vals = nullptr;
-	uint64_t* d_sparse_cols = nullptr;
-	uint64_t* d_sparse_row_ptr = nullptr;
-	int* d_sparse_vals_t = nullptr;
-	uint64_t* d_sparse_cols_t = nullptr;
-	uint64_t* d_sparse_row_ptr_t = nullptr;
+	CudaBuf<int> d_sparse_vals;
+	CudaBuf<uint64_t> d_sparse_cols;
+	CudaBuf<uint64_t> d_sparse_row_ptr;
+	CudaBuf<int> d_sparse_vals_t;
+	CudaBuf<uint64_t> d_sparse_cols_t;
+	CudaBuf<uint64_t> d_sparse_row_ptr_t;
 	std::unique_ptr<CUDABchCache> bch;
+
+	// Lazily cached expansion matrices for logsig_to_sig methods 1 and 2.
+	CudaBuf<float> d_expand_m1_f;
+	CudaBuf<double> d_expand_m1_d;
+	CudaBuf<float> d_expand_m2_f;
+	CudaBuf<double> d_expand_m2_d;
 
 	CUDALogSigCache() = default;
 	CUDALogSigCache(const CUDALogSigCache&) = delete;
 	CUDALogSigCache& operator=(const CUDALogSigCache&) = delete;
+	CUDALogSigCache(CUDALogSigCache&&) noexcept = default;
+	CUDALogSigCache& operator=(CUDALogSigCache&&) noexcept = default;
 
-	CUDALogSigCache(CUDALogSigCache&& other) noexcept
-		: d_lyndon_idx(std::exchange(other.d_lyndon_idx, nullptr)),
-		log_sig_len(std::exchange(other.log_sig_len, 0)),
-		d_level_index(std::exchange(other.d_level_index, nullptr)),
-		sig_len(std::exchange(other.sig_len, 0)),
-		buff1_len(std::exchange(other.buff1_len, 0)),
-		threads_per_block(other.threads_per_block),
-		method(std::exchange(other.method, LogSigMethod::Expanded)),
-		d_sparse_vals(std::exchange(other.d_sparse_vals, nullptr)),
-		d_sparse_cols(std::exchange(other.d_sparse_cols, nullptr)),
-		d_sparse_row_ptr(std::exchange(other.d_sparse_row_ptr, nullptr)),
-		d_sparse_vals_t(std::exchange(other.d_sparse_vals_t, nullptr)),
-		d_sparse_cols_t(std::exchange(other.d_sparse_cols_t, nullptr)),
-		d_sparse_row_ptr_t(std::exchange(other.d_sparse_row_ptr_t, nullptr)),
-		bch(std::move(other.bch)) {}
-
-	~CUDALogSigCache() {
-		if (d_lyndon_idx) cudaFree(d_lyndon_idx);
-		if (d_level_index) cudaFree(d_level_index);
-		if (d_sparse_vals) cudaFree(d_sparse_vals);
-		if (d_sparse_cols) cudaFree(d_sparse_cols);
-		if (d_sparse_row_ptr) cudaFree(d_sparse_row_ptr);
-		if (d_sparse_vals_t) cudaFree(d_sparse_vals_t);
-		if (d_sparse_cols_t) cudaFree(d_sparse_cols_t);
-		if (d_sparse_row_ptr_t) cudaFree(d_sparse_row_ptr_t);
+	template<typename T>
+	CudaBuf<T>& expand_matrix_slot(LogSigMethod exp_method) noexcept {
+		if constexpr (std::is_same_v<T, float>)
+			return exp_method == LogSigMethod::LyndonBasis ? d_expand_m2_f : d_expand_m1_f;
+		else
+			return exp_method == LogSigMethod::LyndonBasis ? d_expand_m2_d : d_expand_m1_d;
 	}
 };
 
@@ -260,23 +214,9 @@ inline void upload_csr_to_bufs_(
 	}
 	row_offsets[matrix.n] = entry_index;
 
-	CudaBuf<int> staged_values;
-	CudaBuf<uint64_t> staged_columns;
-	if (nnz != 0) {
-		staged_values = CudaBuf<int>(nnz * sizeof(int));
-		staged_columns = CudaBuf<uint64_t>(nnz * sizeof(uint64_t));
-		CUDA_CHECK(cudaMemcpy(
-			staged_values.get(), values.data(), nnz * sizeof(int),
-			cudaMemcpyHostToDevice));
-		CUDA_CHECK(cudaMemcpy(
-			staged_columns.get(), columns.data(), nnz * sizeof(uint64_t),
-			cudaMemcpyHostToDevice));
-	}
-	CudaBuf<uint64_t> staged_offsets(
-		(matrix.n + 1) * sizeof(uint64_t));
-	CUDA_CHECK(cudaMemcpy(
-		staged_offsets.get(), row_offsets.data(),
-		(matrix.n + 1) * sizeof(uint64_t), cudaMemcpyHostToDevice));
+	auto staged_values = upload_cuda_buf(values);
+	auto staged_columns = upload_cuda_buf(columns);
+	auto staged_offsets = upload_cuda_buf(row_offsets);
 	value_buffer = std::move(staged_values);
 	column_buffer = std::move(staged_columns);
 	offset_buffer = std::move(staged_offsets);
@@ -289,21 +229,10 @@ inline void upload_log_sig_basis_(
 	uint64_t degree
 ) {
 	if (device_cache.method < LogSigMethod::LyndonWords) {
-		CudaBuf<uint64_t> lyndon_buf;
-		if (!host_cache.lyndon_idx.empty()) {
-			lyndon_buf = CudaBuf<uint64_t>(
-				host_cache.lyndon_idx.size() * sizeof(uint64_t));
-			CUDA_CHECK(cudaMemcpy(
-				lyndon_buf.get(), host_cache.lyndon_idx.data(),
-				host_cache.lyndon_idx.size() * sizeof(uint64_t),
-				cudaMemcpyHostToDevice));
-		}
+		auto lyndon_buf = upload_cuda_buf(host_cache.lyndon_idx);
 		auto level_index = std::make_unique<uint64_t[]>(degree + 2);
 		host_populate_level_index(level_index.get(), dimension, degree + 2);
-		CudaBuf<uint64_t> level_buf((degree + 2) * sizeof(uint64_t));
-		CUDA_CHECK(cudaMemcpy(
-			level_buf.get(), level_index.get(),
-			(degree + 2) * sizeof(uint64_t), cudaMemcpyHostToDevice));
+		auto level_buf = upload_cuda_buf(level_index.get(), degree + 2);
 
 		const uint64_t sig_len = host_sig_length(dimension, degree);
 		const uint64_t buff1_len = degree >= 2
@@ -315,8 +244,8 @@ inline void upload_log_sig_basis_(
 
 		// Commit only after every device allocation and transfer has succeeded.
 		device_cache.log_sig_len = host_cache.lyndon_idx.size();
-		device_cache.d_lyndon_idx = lyndon_buf.release();
-		device_cache.d_level_index = level_buf.release();
+		device_cache.d_lyndon_idx = std::move(lyndon_buf);
+		device_cache.d_level_index = std::move(level_buf);
 		device_cache.sig_len = sig_len;
 		device_cache.buff1_len = buff1_len;
 		device_cache.threads_per_block = threads_per_block;
@@ -332,12 +261,12 @@ inline void upload_log_sig_basis_(
 		upload_csr_to_bufs_(host_cache.inv_proj_mat, vals, cols, row_ptr);
 		upload_csr_to_bufs_(host_cache.inv_proj_mat_transpose, vals_t, cols_t, row_ptr_t);
 
-		device_cache.d_sparse_vals = vals.release();
-		device_cache.d_sparse_cols = cols.release();
-		device_cache.d_sparse_row_ptr = row_ptr.release();
-		device_cache.d_sparse_vals_t = vals_t.release();
-		device_cache.d_sparse_cols_t = cols_t.release();
-		device_cache.d_sparse_row_ptr_t = row_ptr_t.release();
+		device_cache.d_sparse_vals = std::move(vals);
+		device_cache.d_sparse_cols = std::move(cols);
+		device_cache.d_sparse_row_ptr = std::move(row_ptr);
+		device_cache.d_sparse_vals_t = std::move(vals_t);
+		device_cache.d_sparse_cols_t = std::move(cols_t);
+		device_cache.d_sparse_row_ptr_t = std::move(row_ptr_t);
 		device_cache.method = LogSigMethod::LyndonBasis;
 	}
 }
@@ -390,6 +319,132 @@ inline const CUDALogSigCache& get_cuda_log_sig_cache(
 			"CUDA log sig cache not found - call prepare_log_sig with device='cuda' first");
 	}
 	return found->second;
+}
+
+template<typename T>
+inline std::vector<T> build_cuda_log_sig_expansion_matrix_(
+	uint64_t dimension,
+	uint64_t degree,
+	LogSigMethod method
+) {
+	const uint64_t sig_len = host_sig_length(dimension, degree);
+	auto level_index = std::make_unique<uint64_t[]>(degree + 2);
+	host_populate_level_index(level_index.get(), dimension, degree + 2);
+
+	const std::vector<word> lyndon_words = all_lyndon_words(dimension, degree);
+	const uint64_t m = lyndon_words.size();
+	std::unordered_set<word, WordHash> lyndon_set(lyndon_words.begin(), lyndon_words.end());
+	std::unordered_map<word, uint64_t, WordHash> word_idx;
+	word_idx.reserve(m);
+	std::vector<uint64_t> lyndon_idx(m);
+	for (uint64_t i = 0; i < m; ++i) {
+		word_idx[lyndon_words[i]] = i;
+		lyndon_idx[i] = word_to_idx(lyndon_words[i], dimension);
+	}
+
+	std::vector<T> expansions(static_cast<size_t>(m) * sig_len, static_cast<T>(0));
+	for (uint64_t i = 0; i < m; ++i) {
+		T* exp_i = expansions.data() + i * sig_len;
+		if (lyndon_words[i].size() == 1) {
+			exp_i[lyndon_idx[i]] = static_cast<T>(1);
+			continue;
+		}
+		const auto [u, v] = standard_factorization(lyndon_words[i], lyndon_set);
+		const T* exp_u = expansions.data() + word_idx.at(u) * sig_len;
+		const T* exp_v = expansions.data() + word_idx.at(v) * sig_len;
+
+		for (uint64_t tl = 2; tl <= degree; ++tl) {
+			for (uint64_t l1 = 1; l1 < tl; ++l1) {
+				const uint64_t l2 = tl - l1;
+				T* r = exp_i + level_index[tl];
+				for (const T* lu = exp_u + level_index[l1]; lu < exp_u + level_index[l1 + 1]; ++lu)
+					for (const T* rv = exp_v + level_index[l2]; rv < exp_v + level_index[l2 + 1]; ++rv)
+						*(r++) += *lu * *rv;
+				r = exp_i + level_index[tl];
+				for (const T* lv = exp_v + level_index[l1]; lv < exp_v + level_index[l1 + 1]; ++lv)
+					for (const T* ru = exp_u + level_index[l2]; ru < exp_u + level_index[l2 + 1]; ++ru)
+						*(r++) -= *lv * *ru;
+			}
+		}
+	}
+
+	std::vector<T> h_expand(static_cast<size_t>(sig_len) * m, static_cast<T>(0));
+	for (uint64_t i = 0; i < m; ++i)
+		for (uint64_t j = 0; j < sig_len; ++j)
+			h_expand[j * m + i] = expansions[i * sig_len + j];
+
+	if (method == LogSigMethod::LyndonWords) {
+		SparseIntMatrix proj;
+		lyndon_proj_matrix(proj, lyndon_words, lyndon_idx, dimension, degree);
+		SparseIntMatrix inv_proj;
+		proj.inverse(inv_proj);
+		// SparseIntMatrix::inverse omits the unit diagonal; diagonal entries were seeded above.
+		for (uint64_t i = 0; i < m; ++i) {
+			const T* exp_i = expansions.data() + i * sig_len;
+			for (const Entry& e : inv_proj.rows[i]) {
+				const T coeff = static_cast<T>(e.val);
+				for (uint64_t j = 0; j < sig_len; ++j)
+					h_expand[j * m + e.col] += coeff * exp_i[j];
+			}
+		}
+	}
+	return h_expand;
+}
+
+template<typename T>
+struct CudaExpMatrixView {
+	const T* d_expand_mat = nullptr;
+	const uint64_t* d_level_index = nullptr;
+	uint64_t m = 0;
+	unsigned int threads_per_block = 32;
+};
+
+template<typename T>
+inline CudaExpMatrixView<T> get_cuda_exp_matrix_(
+	uint64_t dimension,
+	uint64_t degree,
+	LogSigMethod method
+) {
+	const auto key = make_cuda_log_sig_cache_key_(dimension, degree);
+	{
+		std::lock_guard<std::mutex> lock(get_cuda_log_sig_cache_mu_());
+		auto& cache_map = get_cuda_log_sig_cache_map_();
+		const auto found = cache_map.find(key);
+		if (found == cache_map.end() || found->second.method < method) {
+			throw cache_not_found_error(
+				"CUDA log sig cache not found - call prepare_log_sig with device='cuda' first");
+		}
+		auto& slot = found->second.expand_matrix_slot<T>(method);
+		if (slot.get() != nullptr) {
+			return {
+				slot.get(),
+				found->second.d_level_index.get(),
+				found->second.log_sig_len,
+				found->second.threads_per_block
+			};
+		}
+	}
+
+	const std::vector<T> h_expand =
+		build_cuda_log_sig_expansion_matrix_<T>(dimension, degree, method);
+	auto uploaded = upload_cuda_buf(h_expand);
+
+	std::lock_guard<std::mutex> lock(get_cuda_log_sig_cache_mu_());
+	auto& cache_map = get_cuda_log_sig_cache_map_();
+	const auto found = cache_map.find(key);
+	if (found == cache_map.end() || found->second.method < method) {
+		throw cache_not_found_error(
+			"CUDA log sig cache not found - call prepare_log_sig with device='cuda' first");
+	}
+	auto& slot = found->second.expand_matrix_slot<T>(method);
+	if (slot.get() == nullptr)
+		slot = std::move(uploaded);
+	return {
+		slot.get(),
+		found->second.d_level_index.get(),
+		found->second.log_sig_len,
+		found->second.threads_per_block
+	};
 }
 
 void release_log_sig_cache_state();

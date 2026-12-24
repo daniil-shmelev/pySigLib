@@ -15,7 +15,7 @@
 
 #include "cu_signature.h"
 #include "cu_macros.h"
-#include "cu_path_reduction.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 #include "prefix_suffix.h"
 #include "prefix_suffix_legendre.h"
 #include <cmath>
@@ -33,6 +33,13 @@ void blas_check(cublasStatus_t code) {
         throw std::runtime_error("prefix-suffix cuBLAS error " + std::to_string(static_cast<int>(code)));
 }
 
+struct Resources;
+
+DeviceWorkspacePool<std::unique_ptr<Resources>>& prefix_suffix_workspaces() {
+    static DeviceWorkspacePool<std::unique_ptr<Resources>> workspaces;
+    return workspaces;
+}
+
 struct Resources {
     int device;
     cublasHandle_t handle = nullptr;
@@ -44,9 +51,9 @@ struct Resources {
     }
     // The caller holds the registry lock until the stream has finished.
     static Resources& get(int device) {
-        auto& state = cuda_path_workspaces().devices[device].prefix_suffix_state;
-        if (!state) state = std::make_shared<Resources>(device);
-        return *std::static_pointer_cast<Resources>(state);
+        auto& state = prefix_suffix_workspaces().devices[device];
+        if (!state) state = std::make_unique<Resources>(device);
+        return *state;
     }
 
     uint64_t reserved() const {
@@ -86,7 +93,7 @@ void with_factor_workspace(const Layout& l, int device, uint64_t batch, uint64_t
         + std::to_string(required) + " workspace bytes for one path; configured limit is " + std::to_string(budget));
     const uint64_t available = budget - blas_charge;
     const uint64_t paths = std::min({batch, max_paths, available / row_bytes});
-    std::lock_guard lock(cuda_path_workspaces().mutex);
+    std::lock_guard lock(prefix_suffix_workspaces().mutex);
     Resources& resources = Resources::get(device);
     const uint64_t capacity = resources.reserve(paths, row_bytes, trim_cache ? available : UINT64_MAX, name);
     T* memory = reinterpret_cast<T*>(resources.storage->get());
@@ -323,6 +330,10 @@ template<typename T> struct CudaMatrices {
 #include "cu_prefix_suffix_midpoint.cuh"
 #include "cu_prefix_suffix_correction.cuh"
 } // namespace
+
+void release_prefix_suffix_state() {
+    prefix_suffix_workspaces().release();
+}
 
 template<bool Backward, typename T>
 void signature_prefix_suffix_correction_cuda(const T* path, T* out, const T* deriv, uint64_t batch,

@@ -29,14 +29,8 @@
 #include <vector>
 
 template<typename T>
-inline void upload_bch_vector_(T*& device, const std::vector<T>& host) {
-	if (host.empty())
-		return;
-	CudaBuf<T> buffer(host.size() * sizeof(T));
-	CUDA_CHECK(cudaMemcpy(
-		buffer.get(), host.data(), host.size() * sizeof(T),
-		cudaMemcpyHostToDevice));
-	device = buffer.release();
+inline void upload_bch_vector_(CudaBuf<T>& device, const std::vector<T>& host) {
+	device = upload_cuda_buf(host);
 }
 
 inline void upload_balanced_commutator_plan_(

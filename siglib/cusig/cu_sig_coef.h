@@ -19,7 +19,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include "cu_path_reduction.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 
 #define SIG_COEF_CUDA_MAX_DEGREE 20
 
@@ -39,27 +39,31 @@ struct SigCoefWordPacket {
 #endif
 };
 
-// Per-device cached workspace owned by CudaPathWorkspaces::Entry::sig_coef_state
-// and released deterministically by release_cuda_path_workspaces() on cusig_shutdown().
+// Per-device cached workspace owned by sig_coef_workspaces()
+// and released deterministically by release_sig_coef_state() on cusig_shutdown().
 struct SigCoefCudaWorkspace {
 	int* retry_host = nullptr;
 	int* retry_device = nullptr;
-	uint64_t* meta_device = nullptr;
+	CudaBuf<uint64_t> meta_device;
 	uint64_t meta_capacity = 0;
-	void* scratch = nullptr;
+	CudaBuf<std::byte> scratch;
 	uint64_t scratch_bytes = 0;
 	int device_id = -1;
 
-	void free_on_device(void* ptr) noexcept {
-		if (!ptr) return;
-		int active = -1;
-		if (cudaGetDevice(&active) == cudaSuccess && (device_id == active || cudaSetDevice(device_id) == cudaSuccess)) {
-			(void)cudaFree(ptr);
-			if (active != device_id) (void)cudaSetDevice(active);
+	void release_scratch() noexcept {
+		if (scratch.get()) {
+			ScopedCudaDevice guard(device_id);
+			scratch.reset();
 		}
+		scratch_bytes = 0;
 	}
-	void release_scratch() noexcept { free_on_device(scratch); scratch = nullptr; scratch_bytes = 0; }
-	void release_meta() noexcept { free_on_device(meta_device); meta_device = nullptr; meta_capacity = 0; }
+	void release_meta() noexcept {
+		if (meta_device.get()) {
+			ScopedCudaDevice guard(device_id);
+			meta_device.reset();
+		}
+		meta_capacity = 0;
+	}
 	~SigCoefCudaWorkspace() {
 		release_scratch();
 		release_meta();
@@ -86,36 +90,45 @@ struct SigCoefCudaWorkspace {
 	uint64_t* acquire_meta(uint64_t elements, cudaStream_t stream) {
 		if (elements > (512u << 10)) return nullptr;
 		if (elements > meta_capacity) {
-			if (meta_device) { (void)cudaStreamSynchronize(stream); release_meta(); }
+			if (meta_device.get()) { (void)cudaStreamSynchronize(stream); release_meta(); }
 			const uint64_t alloc_elems = std::max<uint64_t>(elements, 1024);
-			uint64_t* ptr = nullptr;
+			void* ptr = nullptr;
 			const auto st = cudaMalloc(&ptr, alloc_elems * sizeof(uint64_t));
 			if (st == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return nullptr; }
 			CUDA_CHECK(st);
-			meta_device = ptr; meta_capacity = alloc_elems;
+			meta_device = CudaBuf<uint64_t>::adopt(static_cast<uint64_t*>(ptr));
+			meta_capacity = alloc_elems;
 		}
-		return meta_device;
+		return meta_device.get();
 	}
 
 	void* small_scratch(uint64_t bytes, cudaStream_t stream) {
 		if (bytes > (4u << 20)) return nullptr;
 		if (bytes > scratch_bytes) {
-			if (scratch) { (void)cudaStreamSynchronize(stream); release_scratch(); }
+			if (scratch.get()) { (void)cudaStreamSynchronize(stream); release_scratch(); }
 			void* ptr = nullptr;
 			const auto st = cudaMalloc(&ptr, bytes);
 			if (st == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return nullptr; }
 			CUDA_CHECK(st);
-			scratch = ptr; scratch_bytes = bytes;
+			scratch = CudaBuf<std::byte>::adopt(static_cast<std::byte*>(ptr));
+			scratch_bytes = bytes;
 		}
-		return scratch;
+		return scratch.get();
 	}
 };
 
-inline std::shared_ptr<SigCoefCudaWorkspace> get_sig_coef_cuda_workspace(int device) {
-	auto& entry = cuda_path_workspaces().devices[device];
-	auto ws = std::static_pointer_cast<SigCoefCudaWorkspace>(entry.sig_coef_state);
-	if (!ws) { ws = std::make_shared<SigCoefCudaWorkspace>(); ws->device_id = device; entry.sig_coef_state = ws; }
-	return ws;
+inline DeviceWorkspacePool<std::unique_ptr<SigCoefCudaWorkspace>>& sig_coef_workspaces() {
+	static DeviceWorkspacePool<std::unique_ptr<SigCoefCudaWorkspace>> workspaces;
+	return workspaces;
+}
+
+inline SigCoefCudaWorkspace& get_sig_coef_cuda_workspace(int device) {
+	auto& entry = sig_coef_workspaces().devices[device];
+	if (!entry) {
+		entry = std::make_unique<SigCoefCudaWorkspace>();
+		entry->device_id = device;
+	}
+	return *entry;
 }
 
 template<class T, bool Backward>

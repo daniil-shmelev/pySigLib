@@ -16,6 +16,7 @@
 #pragma once
 
 #include "cuda_runtime.h"
+#include "../shared/errors.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -24,6 +25,17 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+struct cuda_runtime_error : coded_runtime_error {
+	cuda_runtime_error(cudaError_t err, const std::string& msg)
+		: coded_runtime_error(100000 + static_cast<int>(err), msg) {}
+
+	explicit cuda_runtime_error(cudaError_t err)
+		: coded_runtime_error(
+			100000 + static_cast<int>(err),
+			"CUDA Error (" + std::to_string(static_cast<int>(err)) + "): "
+				+ cudaGetErrorString(err)) {}
+};
 
 inline size_t checked_cuda_size_add(
 	size_t left, size_t right, const char* op_name
@@ -43,12 +55,8 @@ inline size_t checked_cuda_size_mul(
 
 inline void check_cuda_error() {
 	cudaError_t err = cudaGetLastError();
-	if (err != cudaSuccess) {
-		const int error_code = static_cast<int>(err);
-		throw std::runtime_error(
-			"CUDA Error (" + std::to_string(error_code) + "): "
-			+ cudaGetErrorString(err));
-	}
+	if (err != cudaSuccess)
+		throw cuda_runtime_error(err);
 }
 
 inline void check_cuda_kernel_launch() {
@@ -197,7 +205,7 @@ __device__ __forceinline__ uint64_t cuda_batch_index() {
 #define CUDA_CHECK(call) do { \
 	cudaError_t _cuda_err = (call); \
 	if (_cuda_err != cudaSuccess) \
-		throw std::runtime_error("CUDA Error (" + std::to_string(static_cast<int>(_cuda_err)) + "): " + cudaGetErrorString(_cuda_err)); \
+		throw cuda_runtime_error(_cuda_err); \
 } while (0)
 
 template<typename T>
@@ -221,6 +229,11 @@ public:
 		return *this;
 	}
 	~CudaBuf() { reset(); }
+	static CudaBuf adopt(T* ptr) noexcept {
+		CudaBuf buf;
+		buf.ptr_ = ptr;
+		return buf;
+	}
 	T* get() const noexcept { return ptr_; }
 	operator T*() const noexcept { return ptr_; }
 	T* release() noexcept {
@@ -237,6 +250,48 @@ public:
 
 private:
 	T* ptr_;
+};
+
+template<typename T>
+inline CudaBuf<T> upload_cuda_buf(const T* host_data, size_t count) {
+	if (count == 0)
+		return {};
+	CudaBuf<T> buf(count * sizeof(T));
+	CUDA_CHECK(cudaMemcpy(
+		buf.get(), host_data, count * sizeof(T), cudaMemcpyHostToDevice));
+	return buf;
+}
+
+template<typename T>
+inline CudaBuf<T> upload_cuda_buf(const std::vector<T>& host_data) {
+	return upload_cuda_buf(host_data.data(), host_data.size());
+}
+
+struct GrowableCudaBuf {
+	CudaBuf<std::byte> buf;
+	size_t bytes = 0;
+
+	void* ensure(size_t need) {
+		if (need > bytes) {
+			buf.reset();
+			bytes = 0;
+			if (need > 0) {
+				buf = CudaBuf<std::byte>(need);
+				bytes = need;
+			}
+		}
+		return buf.get();
+	}
+
+	void* get() const noexcept { return buf.get(); }
+
+	template<typename T>
+	T* as() const noexcept { return reinterpret_cast<T*>(buf.get()); }
+
+	void reset() noexcept {
+		buf.reset();
+		bytes = 0;
+	}
 };
 
 template<typename T>
@@ -276,7 +331,8 @@ public:
 				CUDA_CHECK(error);
 			(void)cudaGetLastError();
 			if (candidate == 1) {
-				throw std::runtime_error(
+				throw cuda_runtime_error(
+					cudaErrorMemoryAllocation,
 					"CUDA Error (" + std::to_string(
 						static_cast<int>(cudaErrorMemoryAllocation)) + "): "
 					+ std::string(op_name) + " requires "

@@ -63,16 +63,16 @@ struct CuMkwBchDeviceData {
 
 struct CuMkwBchCache {
 	CUDABchCache bch;
-	uint64_t* d_linear_output_ptr = nullptr;
-	uint32_t* d_linear_output_idx = nullptr;
-	uint64_t* d_linear_op_ptr = nullptr;
-	uint32_t* d_linear_op_idx = nullptr;
-	uint64_t* d_linear_reverse_ptr = nullptr;
-	uint32_t* d_linear_reverse_idx = nullptr;
-	uint32_t* d_segment_idx = nullptr;
-	double* d_segment_coefficients = nullptr;
-	uint32_t* d_segment_label_offsets = nullptr;
-	uint8_t* d_segment_labels = nullptr;
+	CudaBuf<uint64_t> d_linear_output_ptr;
+	CudaBuf<uint32_t> d_linear_output_idx;
+	CudaBuf<uint64_t> d_linear_op_ptr;
+	CudaBuf<uint32_t> d_linear_op_idx;
+	CudaBuf<uint64_t> d_linear_reverse_ptr;
+	CudaBuf<uint32_t> d_linear_reverse_idx;
+	CudaBuf<uint32_t> d_segment_idx;
+	CudaBuf<double> d_segment_coefficients;
+	CudaBuf<uint32_t> d_segment_label_offsets;
+	CudaBuf<uint8_t> d_segment_labels;
 	uint64_t segment_count = 0;
 	uint64_t exact_forward_work = 0;
 	uint64_t exact_zero_work = 0;
@@ -82,59 +82,35 @@ struct CuMkwBchCache {
 	CuMkwBchCache(const CuMkwBchCache&) = delete;
 	CuMkwBchCache& operator=(const CuMkwBchCache&) = delete;
 
-	~CuMkwBchCache() {
-		if (d_linear_output_ptr) cudaFree(d_linear_output_ptr);
-		if (d_linear_output_idx) cudaFree(d_linear_output_idx);
-		if (d_linear_op_ptr) cudaFree(d_linear_op_ptr);
-		if (d_linear_op_idx) cudaFree(d_linear_op_idx);
-		if (d_linear_reverse_ptr) cudaFree(d_linear_reverse_ptr);
-		if (d_linear_reverse_idx) cudaFree(d_linear_reverse_idx);
-		if (d_segment_idx) cudaFree(d_segment_idx);
-		if (d_segment_coefficients) cudaFree(d_segment_coefficients);
-		if (d_segment_label_offsets) cudaFree(d_segment_label_offsets);
-		if (d_segment_labels) cudaFree(d_segment_labels);
-	}
-
 	CuMkwBchDeviceData device_data() const noexcept {
 		return {
-			bch.d_bch_operations,
-			bch.d_comm_k_ptr,
-			bch.d_comm_k_i,
-			bch.d_comm_k_j,
-			bch.d_comm_k_val,
-			bch.d_comm_a_ptr,
-			bch.d_comm_a_k,
-			bch.d_comm_a_partner,
-			bch.d_comm_a_signed_c,
-			bch.d_linear_a_ptr,
-			bch.d_linear_a_idx,
-			d_linear_output_ptr,
-			d_linear_output_idx,
-			d_linear_op_ptr,
-			d_linear_op_idx,
-			d_linear_reverse_ptr,
-			d_linear_reverse_idx,
-			d_segment_idx,
-			d_segment_coefficients,
-			d_segment_label_offsets,
-			d_segment_labels,
+			bch.d_bch_operations.get(),
+			bch.d_comm_k_ptr.get(),
+			bch.d_comm_k_i.get(),
+			bch.d_comm_k_j.get(),
+			bch.d_comm_k_val.get(),
+			bch.d_comm_a_ptr.get(),
+			bch.d_comm_a_k.get(),
+			bch.d_comm_a_partner.get(),
+			bch.d_comm_a_signed_c.get(),
+			bch.d_linear_a_ptr.get(),
+			bch.d_linear_a_idx.get(),
+			d_linear_output_ptr.get(),
+			d_linear_output_idx.get(),
+			d_linear_op_ptr.get(),
+			d_linear_op_idx.get(),
+			d_linear_reverse_ptr.get(),
+			d_linear_reverse_idx.get(),
+			d_segment_idx.get(),
+			d_segment_coefficients.get(),
+			d_segment_label_offsets.get(),
+			d_segment_labels.get(),
 			bch.m,
 			bch.m2,
 			segment_count
 		};
 	}
 };
-
-template<typename T>
-void upload_mkw_vector_(T*& device, const std::vector<T>& host) {
-	if (host.empty())
-		return;
-	CudaBuf<T> buffer(host.size() * sizeof(T));
-	CUDA_CHECK(cudaMemcpy(
-		buffer.get(), host.data(), host.size() * sizeof(T),
-		cudaMemcpyHostToDevice));
-	device = buffer.release();
-}
 
 uint32_t narrow_mkw_u32_(uint64_t value, const char* message) {
 	if (value > UINT32_MAX)
@@ -360,28 +336,28 @@ std::unique_ptr<CuMkwBchCache> build_cuda_mkw_bch_cache_(
 	result->exact_zero_work = pruning.exact_zero_work;
 	result->prune_reverse = pruning.prune_reverse;
 
-	upload_mkw_vector_(result->bch.d_bch_operations, host_bch.bch_operations);
-	upload_mkw_vector_(result->bch.d_linear_range, pruning.range);
-	upload_mkw_vector_(result->bch.d_comm_k_ptr, tables.k_ptr);
-	upload_mkw_vector_(result->bch.d_comm_k_i, tables.k_i);
-	upload_mkw_vector_(result->bch.d_comm_k_j, tables.k_j);
-	upload_mkw_vector_(result->bch.d_comm_k_val, tables.k_val);
-	upload_mkw_vector_(result->bch.d_comm_a_ptr, tables.a_ptr);
-	upload_mkw_vector_(result->bch.d_comm_a_k, tables.a_k);
-	upload_mkw_vector_(result->bch.d_comm_a_partner, tables.a_partner);
-	upload_mkw_vector_(result->bch.d_comm_a_signed_c, tables.a_signed_c);
-	upload_mkw_vector_(result->bch.d_linear_a_ptr, pruning.linear_a_ptr);
-	upload_mkw_vector_(result->bch.d_linear_a_idx, pruning.linear_a_idx);
-	upload_mkw_vector_(result->d_linear_output_ptr, pruning.output_ptr);
-	upload_mkw_vector_(result->d_linear_output_idx, pruning.output_idx);
-	upload_mkw_vector_(result->d_linear_op_ptr, pruning.op_ptr);
-	upload_mkw_vector_(result->d_linear_op_idx, pruning.op_idx);
-	upload_mkw_vector_(result->d_linear_reverse_ptr, pruning.reverse_ptr);
-	upload_mkw_vector_(result->d_linear_reverse_idx, pruning.reverse_idx);
-	upload_mkw_vector_(result->d_segment_idx, segment_idx);
-	upload_mkw_vector_(result->d_segment_coefficients, segment_coefficients);
-	upload_mkw_vector_(result->d_segment_label_offsets, segment_label_offsets);
-	upload_mkw_vector_(result->d_segment_labels, segment_labels);
+	result->bch.d_bch_operations = upload_cuda_buf(host_bch.bch_operations);
+	result->bch.d_linear_range = upload_cuda_buf(pruning.range);
+	result->bch.d_comm_k_ptr = upload_cuda_buf(tables.k_ptr);
+	result->bch.d_comm_k_i = upload_cuda_buf(tables.k_i);
+	result->bch.d_comm_k_j = upload_cuda_buf(tables.k_j);
+	result->bch.d_comm_k_val = upload_cuda_buf(tables.k_val);
+	result->bch.d_comm_a_ptr = upload_cuda_buf(tables.a_ptr);
+	result->bch.d_comm_a_k = upload_cuda_buf(tables.a_k);
+	result->bch.d_comm_a_partner = upload_cuda_buf(tables.a_partner);
+	result->bch.d_comm_a_signed_c = upload_cuda_buf(tables.a_signed_c);
+	result->bch.d_linear_a_ptr = upload_cuda_buf(pruning.linear_a_ptr);
+	result->bch.d_linear_a_idx = upload_cuda_buf(pruning.linear_a_idx);
+	result->d_linear_output_ptr = upload_cuda_buf(pruning.output_ptr);
+	result->d_linear_output_idx = upload_cuda_buf(pruning.output_idx);
+	result->d_linear_op_ptr = upload_cuda_buf(pruning.op_ptr);
+	result->d_linear_op_idx = upload_cuda_buf(pruning.op_idx);
+	result->d_linear_reverse_ptr = upload_cuda_buf(pruning.reverse_ptr);
+	result->d_linear_reverse_idx = upload_cuda_buf(pruning.reverse_idx);
+	result->d_segment_idx = upload_cuda_buf(segment_idx);
+	result->d_segment_coefficients = upload_cuda_buf(segment_coefficients);
+	result->d_segment_label_offsets = upload_cuda_buf(segment_label_offsets);
+	result->d_segment_labels = upload_cuda_buf(segment_labels);
 	return result;
 }
 

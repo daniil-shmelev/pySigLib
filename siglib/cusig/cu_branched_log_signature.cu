@@ -26,317 +26,10 @@
 #include <cstdint>
 #include <algorithm>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
-
-std::unordered_map<
-	CuBranchedLogCacheKey,
-	CudaBranchedLogSigCache,
-	CuBranchedLogCacheKeyHash
->& get_cuda_branched_log_sig_cache_map_() {
-	static std::unordered_map<
-		CuBranchedLogCacheKey,
-		CudaBranchedLogSigCache,
-		CuBranchedLogCacheKeyHash
-	> cache;
-	return cache;
-}
-
-std::mutex& get_cuda_branched_log_sig_cache_mu_() {
-	static std::mutex mu;
-	return mu;
-}
-
-template<typename T>
-static void upload_branched_log(T*& d_ptr, const T* h_data, size_t count);
-
-CuMkwBasisGpuCache::~CuMkwBasisGpuCache() {
-	if (d_lyndon_idx) cudaFree(d_lyndon_idx);
-	if (d_sparse_vals) cudaFree(d_sparse_vals);
-	if (d_sparse_cols) cudaFree(d_sparse_cols);
-	if (d_sparse_row_ptr) cudaFree(d_sparse_row_ptr);
-	if (d_sparse_vals_t) cudaFree(d_sparse_vals_t);
-	if (d_sparse_cols_t) cudaFree(d_sparse_cols_t);
-	if (d_sparse_row_ptr_t) cudaFree(d_sparse_row_ptr_t);
-}
-
-static uint32_t narrow_mkw_u32_(uint64_t value, const char* label) {
-	if (value > UINT32_MAX)
-		throw std::overflow_error(std::string(label) + " exceeds uint32 range");
-	return static_cast<uint32_t>(value);
-}
-
-static void upload_mkw_csr_(
-	const SparseIntMatrix& matrix,
-	int*& d_values,
-	uint32_t*& d_columns,
-	uint32_t*& d_row_offsets
-) {
-	const uint32_t row_count = narrow_mkw_u32_(matrix.n, "MKW matrix row count");
-	uint64_t nnz64 = 0;
-	for (const auto& row : matrix.rows) {
-		if (row.size() > UINT32_MAX
-			|| nnz64 > UINT32_MAX - static_cast<uint64_t>(row.size()))
-			throw std::overflow_error("MKW matrix entry count exceeds uint32 range");
-		nnz64 += row.size();
-	}
-	const uint32_t nnz = static_cast<uint32_t>(nnz64);
-	std::vector<int> values(nnz);
-	std::vector<uint32_t> columns(nnz);
-	std::vector<uint32_t> row_offsets(static_cast<uint64_t>(row_count) + 1);
-	uint32_t entry = 0;
-	for (uint32_t row = 0; row < row_count; ++row) {
-		row_offsets[row] = entry;
-		for (const Entry& item : matrix.rows[row]) {
-			values[entry] = item.val;
-			columns[entry] = narrow_mkw_u32_(
-				item.col, "MKW matrix column index");
-			++entry;
-		}
-	}
-	row_offsets[row_count] = entry;
-
-	CudaBuf<int> value_buffer;
-	CudaBuf<uint32_t> column_buffer;
-	if (nnz != 0) {
-		value_buffer = CudaBuf<int>(static_cast<size_t>(nnz) * sizeof(int));
-		column_buffer = CudaBuf<uint32_t>(
-			static_cast<size_t>(nnz) * sizeof(uint32_t));
-		CUDA_CHECK(cudaMemcpy(
-			value_buffer.get(), values.data(),
-			static_cast<size_t>(nnz) * sizeof(int), cudaMemcpyHostToDevice));
-		CUDA_CHECK(cudaMemcpy(
-			column_buffer.get(), columns.data(),
-			static_cast<size_t>(nnz) * sizeof(uint32_t), cudaMemcpyHostToDevice));
-	}
-	CudaBuf<uint32_t> row_buffer(
-		(static_cast<size_t>(row_count) + 1) * sizeof(uint32_t));
-	CUDA_CHECK(cudaMemcpy(
-		row_buffer.get(), row_offsets.data(),
-		(static_cast<size_t>(row_count) + 1) * sizeof(uint32_t),
-		cudaMemcpyHostToDevice));
-	d_values = value_buffer.release();
-	d_columns = column_buffer.release();
-	d_row_offsets = row_buffer.release();
-}
-
-static void upload_mkw_projection_(
-	CuMkwBasisGpuCache& gpu,
-	const BasisCache& host
-) {
-	// Keep both orientations because forward and backward use opposite products.
-	// Values stay signed integers because the projection is integral.
-	int* values = nullptr;
-	uint32_t* columns = nullptr;
-	uint32_t* row_offsets = nullptr;
-	int* values_t = nullptr;
-	uint32_t* columns_t = nullptr;
-	uint32_t* row_offsets_t = nullptr;
-	try {
-		upload_mkw_csr_(
-			host.inv_proj_mat, values, columns, row_offsets);
-		upload_mkw_csr_(
-			host.inv_proj_mat_transpose, values_t, columns_t, row_offsets_t);
-	} catch (...) {
-		if (values) cudaFree(values);
-		if (columns) cudaFree(columns);
-		if (row_offsets) cudaFree(row_offsets);
-		if (values_t) cudaFree(values_t);
-		if (columns_t) cudaFree(columns_t);
-		if (row_offsets_t) cudaFree(row_offsets_t);
-		throw;
-	}
-	gpu.d_sparse_vals = values;
-	gpu.d_sparse_cols = columns;
-	gpu.d_sparse_row_ptr = row_offsets;
-	gpu.d_sparse_vals_t = values_t;
-	gpu.d_sparse_cols_t = columns_t;
-	gpu.d_sparse_row_ptr_t = row_offsets_t;
-	gpu.method = BranchedLogSigMethod::MkwBasis;
-}
-
-void prepare_cuda_mkw_basis_cache_(
-	const BranchedSigCache& cache,
-	const BasisCache& host
-) {
-	if (!cache.planar)
-		throw std::invalid_argument(
-			"compressed branched log signatures require planar=True");
-	const auto key = make_cuda_branched_log_cache_key_(
-		cache.dimension, cache.max_nodes, true);
-	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	auto [found, inserted] = get_cuda_branched_log_sig_cache_map_().try_emplace(key);
-	if (found->second.basis) {
-		if (host.method >= LogSigMethod::LyndonBasis
-			&& found->second.basis->method < BranchedLogSigMethod::MkwBasis)
-			upload_mkw_projection_(*found->second.basis, host);
-		return;
-	}
-
-	auto gpu = std::make_unique<CuMkwBasisGpuCache>();
-	gpu->compact_length = narrow_mkw_u32_(
-		host.lyndon_idx.size(), "MKW basis length");
-	if (gpu->compact_length != 0) {
-		std::vector<uint32_t> indices(gpu->compact_length);
-		for (uint32_t i = 0; i < gpu->compact_length; ++i)
-			indices[i] = narrow_mkw_u32_(
-				host.lyndon_idx[i], "MKW Lyndon flat index");
-		upload_branched_log(
-			gpu->d_lyndon_idx, indices.data(), indices.size());
-	}
-	gpu->method = BranchedLogSigMethod::MkwWords;
-	if (host.method >= LogSigMethod::LyndonBasis)
-		upload_mkw_projection_(*gpu, host);
-	found->second.basis = std::move(gpu);
-}
-
-const CuMkwBasisGpuCache& get_cuda_mkw_basis_gpu_cache_(
-	uint64_t dimension,
-	uint64_t max_nodes,
-	BranchedLogSigMethod method
-) {
-	const BranchedLogSigMethod basis_method = (std::min)(method, BranchedLogSigMethod::MkwBasis);
-	const auto key = make_cuda_branched_log_cache_key_(dimension, max_nodes, true);
-	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	auto found = get_cuda_branched_log_sig_cache_map_().find(key);
-	if (found == get_cuda_branched_log_sig_cache_map_().end()
-		|| !found->second.basis
-		|| found->second.basis->method < basis_method)
-		throw cache_not_found_error(
-			"CUDA MKW basis cache not found - call prepare_branched_log_sig first");
-	return *found->second.basis;
-}
-
-void release_branched_log_sig_gpu_state() {
-	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	cuda_sync_and_clear_device_map(
-		get_cuda_branched_log_sig_cache_map_(),
-		[](const CuBranchedLogCacheKey& key) { return key.device; });
-}
-
-void clear_cuda_branched_log_sig_gpu_cache_() {
-	release_branched_log_sig_gpu_state();
-}
-
-bool is_cuda_branched_log_horner_plan_prepared_(
-	uint64_t dimension,
-	uint64_t max_nodes,
-	bool planar
-) {
-	const auto key = make_cuda_branched_log_cache_key_(
-		dimension, max_nodes, planar);
-	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	const auto found = get_cuda_branched_log_sig_cache_map_().find(key);
-	return found != get_cuda_branched_log_sig_cache_map_().end()
-		&& found->second.horner;
-}
-
-template<typename T>
-static void upload_branched_log(T*& d_ptr, const T* h_data, size_t count) {
-	if (count == 0) {
-		d_ptr = nullptr;
-		return;
-	}
-	CUDA_CHECK(cudaMalloc(&d_ptr, count * sizeof(T)));
-	CUDA_CHECK(cudaMemcpy(d_ptr, h_data, count * sizeof(T), cudaMemcpyHostToDevice));
-}
-
-void prepare_cuda_branched_log_horner_plan_(
-	const BranchedSigCache& c,
-	const BranchedLogHornerPlan& plan
-) {
-	const uint64_t dimension = c.dimension;
-	const uint64_t max_nodes = c.max_nodes;
-	const bool planar = c.planar;
-	const auto key = make_cuda_branched_log_cache_key_(
-		dimension, max_nodes, planar);
-	{
-		std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-		auto found = get_cuda_branched_log_sig_cache_map_().find(key);
-		if (found != get_cuda_branched_log_sig_cache_map_().end()
-			&& found->second.horner)
-			return;
-	}
-
-	// Kernels use uint32 indices, so validate every host offset before upload.
-	// The host cache remains uint64 so CPU and CUDA use the same disk format.
-	uint64_t num_trees = c.total_length - 1;
-
-	auto safe_narrow = [](const uint64_t* src, uint32_t* dst, size_t n) {
-		for (size_t i = 0; i < n; ++i) {
-			if (src[i] > UINT32_MAX)
-				throw std::overflow_error("Branched log sig cache value exceeds uint32 range");
-			dst[i] = static_cast<uint32_t>(src[i]);
-		}
-	};
-
-	std::vector<uint32_t> product_offsets32(plan.cuda_products.offsets.size());
-	std::vector<uint32_t> product_factors32(plan.cuda_products.factors.size());
-	std::vector<uint32_t> coproduct_offsets32(plan.coproduct_offsets.size());
-	std::vector<uint32_t> coproduct_pairs32(plan.coproduct_pairs.size());
-	std::vector<uint32_t> flat_to_product32(plan.flat_to_product.size());
-	safe_narrow(
-		plan.cuda_products.offsets.data(), product_offsets32.data(),
-		plan.cuda_products.offsets.size());
-	safe_narrow(
-		plan.cuda_products.factors.data(), product_factors32.data(),
-		plan.cuda_products.factors.size());
-	safe_narrow(
-		plan.coproduct_offsets.data(), coproduct_offsets32.data(),
-		plan.coproduct_offsets.size());
-	safe_narrow(
-		plan.coproduct_pairs.data(), coproduct_pairs32.data(),
-		plan.coproduct_pairs.size());
-	safe_narrow(
-		plan.flat_to_product.data(), flat_to_product32.data(),
-		plan.flat_to_product.size());
-
-	auto narrow32 = [](uint64_t v) -> uint32_t {
-		if (v > UINT32_MAX) throw std::overflow_error("Branched log sig cache value exceeds uint32 range");
-		return static_cast<uint32_t>(v);
-	};
-
-	auto gpu = std::make_unique<BranchedLogHornerPlanGPU>();
-	gpu->total_length = narrow32(c.total_length);
-	gpu->num_trees = narrow32(num_trees);
-	gpu->product_count = narrow32(plan.product_count);
-	gpu->max_nodes = static_cast<int>(max_nodes);
-	upload_branched_log(
-		gpu->d_product_offsets, product_offsets32.data(), product_offsets32.size());
-	upload_branched_log(
-		gpu->d_product_factors, product_factors32.data(), product_factors32.size());
-	upload_branched_log(
-		gpu->d_coproduct_offsets, coproduct_offsets32.data(), coproduct_offsets32.size());
-	upload_branched_log(
-		gpu->d_coproduct_pairs, coproduct_pairs32.data(), coproduct_pairs32.size());
-	upload_branched_log(
-		gpu->d_flat_to_product, flat_to_product32.data(), flat_to_product32.size());
-
-	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	auto [found, inserted] = get_cuda_branched_log_sig_cache_map_().try_emplace(key);
-	if (!found->second.horner)
-		found->second.horner = std::move(gpu);
-}
-
-static const BranchedLogHornerPlanGPU& get_branched_log_horner_plan_gpu_(
-	uint64_t dimension,
-	uint64_t max_nodes,
-	bool planar
-) {
-	const auto key = make_cuda_branched_log_cache_key_(
-		dimension, max_nodes, planar);
-	std::lock_guard<std::mutex> lock(get_cuda_branched_log_sig_cache_mu_());
-	auto found = get_cuda_branched_log_sig_cache_map_().find(key);
-	if (found != get_cuda_branched_log_sig_cache_map_().end()
-		&& found->second.horner)
-		return *found->second.horner;
-	throw cache_not_found_error(
-		"CUDA branched log sig cache not found - call prepare_branched_log_sig with device='cuda' first");
-}
 
 template<typename T, BranchedLogSigMethod Method, bool Planar, bool use_shared_scratch>
 __global__ __launch_bounds__(use_shared_scratch ? 1024 : 256)
@@ -735,10 +428,10 @@ static void branched_sig_to_log_sig_cuda_method_(
 				plan.d_product_offsets, plan.d_product_factors,
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
 				plan.d_flat_to_product, plan.max_nodes, scalar_term,
-				basis == nullptr ? nullptr : basis->d_lyndon_idx, compact_len,
-				basis == nullptr ? nullptr : basis->d_sparse_vals,
-				basis == nullptr ? nullptr : basis->d_sparse_cols,
-				basis == nullptr ? nullptr : basis->d_sparse_row_ptr,
+				basis == nullptr ? nullptr : basis->d_lyndon_idx.get(), compact_len,
+				basis == nullptr ? nullptr : basis->d_sparse_vals.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_cols.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_row_ptr.get(),
 				nullptr, 0, batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_to_log_sig_horner_ker<T, Method, Planar, false>
@@ -747,10 +440,10 @@ static void branched_sig_to_log_sig_cuda_method_(
 				plan.d_product_offsets, plan.d_product_factors,
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
 				plan.d_flat_to_product, plan.max_nodes, scalar_term,
-				basis == nullptr ? nullptr : basis->d_lyndon_idx, compact_len,
-				basis == nullptr ? nullptr : basis->d_sparse_vals,
-				basis == nullptr ? nullptr : basis->d_sparse_cols,
-				basis == nullptr ? nullptr : basis->d_sparse_row_ptr,
+				basis == nullptr ? nullptr : basis->d_lyndon_idx.get(), compact_len,
+				basis == nullptr ? nullptr : basis->d_sparse_vals.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_cols.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_row_ptr.get(),
 				workspace->get(), scratch_elements,
 				batch_chunk.offset, batch_chunk.size);
 		}
@@ -865,10 +558,10 @@ static void branched_sig_to_log_sig_backprop_cuda_method_(
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
 				plan.d_flat_to_product, workspace.get(), workspace_stride,
 				plan.max_nodes, scalar_term,
-				basis == nullptr ? nullptr : basis->d_lyndon_idx, compact_len,
-				basis == nullptr ? nullptr : basis->d_sparse_vals_t,
-				basis == nullptr ? nullptr : basis->d_sparse_cols_t,
-				basis == nullptr ? nullptr : basis->d_sparse_row_ptr_t,
+				basis == nullptr ? nullptr : basis->d_lyndon_idx.get(), compact_len,
+				basis == nullptr ? nullptr : basis->d_sparse_vals_t.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_cols_t.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_row_ptr_t.get(),
 				batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_to_log_sig_backprop_horner_ker<
@@ -879,10 +572,10 @@ static void branched_sig_to_log_sig_backprop_cuda_method_(
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
 				plan.d_flat_to_product, workspace.get(), workspace_stride,
 				plan.max_nodes, scalar_term,
-				basis == nullptr ? nullptr : basis->d_lyndon_idx, compact_len,
-				basis == nullptr ? nullptr : basis->d_sparse_vals_t,
-				basis == nullptr ? nullptr : basis->d_sparse_cols_t,
-				basis == nullptr ? nullptr : basis->d_sparse_row_ptr_t,
+				basis == nullptr ? nullptr : basis->d_lyndon_idx.get(), compact_len,
+				basis == nullptr ? nullptr : basis->d_sparse_vals_t.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_cols_t.get(),
+				basis == nullptr ? nullptr : basis->d_sparse_row_ptr_t.get(),
 				batch_chunk.offset, batch_chunk.size);
 		}
 		batch_offset += batch_chunk.size;

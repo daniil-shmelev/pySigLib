@@ -18,6 +18,7 @@
 #include "cu_macros.h"
 #include "cu_path_reduction.h"
 #include "cu_utils.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,15 +26,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <type_traits>
-#include <unordered_map>
 
 // Per-device type-erased workspace shared across float/double calls.
-struct LogSigCombineBackpropWorkspace {
-	CudaBuf<std::byte> buf;
-	size_t bytes = 0;
-};
-static std::mutex s_backprop_workspace_mu;
-static std::unordered_map<int, LogSigCombineBackpropWorkspace> s_bp_workspaces;
+static DeviceWorkspacePool<GrowableCudaBuf> s_bp_workspaces;
 
 template<typename Function>
 void dispatch_commutator_view_(
@@ -182,10 +177,7 @@ struct BchCombine_ {
 	}
 };
 void release_log_sig_combine_state() {
-	std::lock_guard<std::mutex> lock(s_backprop_workspace_mu);
-	cuda_sync_and_clear_device_map(
-		s_bp_workspaces,
-		[](int device) { return device; });
+	s_bp_workspaces.release();
 }
 
 // =========================================================================
@@ -490,8 +482,8 @@ void log_sig_combine_backprop_cuda_(
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
-	std::lock_guard<std::mutex> lock(s_backprop_workspace_mu);
-	auto& ws = s_bp_workspaces[device];
+	std::lock_guard<std::mutex> lock(s_bp_workspaces.mutex);
+	auto& ws = s_bp_workspaces.devices[device];
 
 	if (needed_bytes > ws.bytes) {
 		size_t free_mem = 0, total_mem = 0;
@@ -502,15 +494,10 @@ void log_sig_combine_backprop_cuda_(
 		const uint64_t alloc_batch = std::min(batch_size, max_batch);
 		const size_t alloc_bytes = checked_cuda_size_mul(
 			alloc_batch, row_bytes, "log_sig_combine_backprop_cuda");
-		if (alloc_bytes > ws.bytes) {
-			ws.buf.reset();
-			ws.bytes = 0;
-			ws.buf = CudaBuf<std::byte>(alloc_bytes);
-			ws.bytes = alloc_bytes;
-		}
+		ws.ensure(alloc_bytes);
 	}
 
-	T* s_workspace = reinterpret_cast<T*>(ws.buf.get());
+	T* s_workspace = ws.as<T>();
 	size_t s_workspace_elems = ws.bytes / sizeof(T);
 
 	uint64_t chunk_size = s_workspace_elems / ws_per_batch;
@@ -1125,7 +1112,7 @@ void log_sig_from_path_backprop_cuda_(
 		+ cache.linear_zero_work;
 	const uint64_t* linear_range = save_states && use_linear_reverse
 		&& pruned_forward_work < dense_forward_work
-			? cache.d_linear_range : nullptr;
+			? cache.d_linear_range.get() : nullptr;
 	bool use_shared_operands = false;
 	if (linear_range)
 		use_shared_operands = try_configure_dynamic_smem(

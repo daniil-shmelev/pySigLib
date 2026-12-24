@@ -16,6 +16,7 @@
 #include "cusig.h"
 #include "cu_runtime_utils.h"
 #include "cu_sig_combine.h"
+#include "cache_lifecycle/cu_workspace_pool.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -24,7 +25,6 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
 
 // =========================================================================
 // CUDA sig_combine kernel
@@ -480,30 +480,10 @@ __global__ void sig_join_kernel(
 	}
 }
 
-struct SigJoinWorkspace {
-	CudaBuf<std::byte> buf;
-	size_t bytes = 0;
-
-	void ensure(size_t need) {
-		if (need > bytes) {
-			buf.reset();
-			bytes = 0;
-			if (need > 0) {
-				buf = CudaBuf<std::byte>(need);
-				bytes = need;
-			}
-		}
-	}
-};
-
-static std::unordered_map<int, SigJoinWorkspace> g_sig_join_workspaces;
-static std::mutex g_sig_join_lsig_mu;
+static DeviceWorkspacePool<GrowableCudaBuf> g_sig_join_workspaces;
 
 void release_sig_combine_state() {
-	std::lock_guard<std::mutex> lock(g_sig_join_lsig_mu);
-	cuda_sync_and_clear_device_map(
-		g_sig_join_workspaces,
-		[](int device) { return device; });
+	g_sig_join_workspaces.release();
 }
 
 template<typename T>
@@ -531,8 +511,8 @@ void sig_join_cuda_(
 		sizeof(T),
 		checked_cuda_size_mul(batch_size, sig_stride, "sig_join_cuda"),
 		"sig_join_cuda");
-	std::lock_guard<std::mutex> lock(g_sig_join_lsig_mu);
-	auto& ws = g_sig_join_workspaces[device];
+	std::lock_guard<std::mutex> lock(g_sig_join_workspaces.mutex);
+	auto& ws = g_sig_join_workspaces.devices[device];
 	ws.ensure(need);
 
 	uint64_t max_level_size = li[degree + 1] - li[degree];
@@ -545,7 +525,7 @@ void sig_join_cuda_(
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
 		sig_join_kernel<T><<<batch_chunk.grid, threads, smem>>>(
-			sig, displacement, out, reinterpret_cast<T*>(ws.buf.get()),
+			sig, displacement, out, ws.as<T>(),
 			d_li.get(), dimension, degree, sig_stride, prepend, scalar_term,
 			batch_chunk.offset, batch_chunk.size
 		);

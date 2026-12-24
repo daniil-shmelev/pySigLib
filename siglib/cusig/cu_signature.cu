@@ -19,7 +19,6 @@
 #include "signature_method.h"
 #include "cu_sig_combine.h"
 #include "cu_atomic.h"
-#include "cu_path_reduction.h"
 #include "cu_path_transforms.h"
 #include <algorithm>
 #include <cstdint>
@@ -1357,6 +1356,10 @@ void sig_backprop_cuda_(
 
 	sig_backprop_cuda_stream_<T>(path, out, sig_derivs, sig, batch_size, dimension, length, degree,
 		scalar_term, time_aug, lead_lag, end_time, nullptr);
+}
+
+void release_signature_horner_workspaces() {
+	cuda_horner::signature_horner_workspaces().release();
 }
 
 #include "cu_macros.h"
