@@ -22,6 +22,7 @@
 #include "hwy/highway.h"
 #include "hwy/aligned_allocator.h"
 #include "cp_simd-inl.h"
+#include "cp_small_buf.h"
 #include "cp_dispatch.h"
 #include "multithreading.h"
 #include "word_coefficient.h"

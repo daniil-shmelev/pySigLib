@@ -23,6 +23,7 @@
 #include "cp_sig_coef.h"
 #include "macros.h"
 #include "cp_simd-inl.h"
+#include "cp_small_buf.h"
 #include <array>
 
 HWY_BEFORE_NAMESPACE();
@@ -32,17 +33,6 @@ namespace HWY_NAMESPACE {
 constexpr uint64_t k_horner_stack_deg = 24;
 constexpr uint64_t k_horner_precomp_stack = 2048;
 constexpr uint64_t k_horner_precomp_cap = 32768;
-
-template<class T, uint64_t StackCap>
-struct SmallBuf_ {
-	alignas(64) std::array<T, StackCap> stack;
-	std::vector<T> heap;
-	T* ptr = stack.data();
-	explicit SmallBuf_(uint64_t n) {
-		if (n > StackCap) { heap.resize(n); ptr = heap.data(); }
-	}
-	T* data() { return ptr; }
-};
 
 template<class T>
 FORCE_INLINE void fill_inv_fact_(T* ovf, T* signed_ovf, uint64_t max_degree) {
@@ -436,7 +426,7 @@ struct HornerWordMeta {
 };
 
 struct HornerWordOrder {
-	SmallBuf_<uint64_t, 64> idx_off, out_off, ord;
+	SmallBuf<uint64_t, 64> idx_off, out_off, ord;
 	HornerWordOrder(const uint64_t* degrees, uint64_t num_words, bool prefixes, bool sort_by_deg)
 		: idx_off(num_words), out_off(num_words), ord(num_words) {
 		uint64_t ci = 0, co = 0;
@@ -503,7 +493,7 @@ void sig_coef_(
 		return;
 	}
 
-	SmallBuf_<T, k_horner_stack_deg + 1> ovf_buf(m.max_degree + 1);
+	SmallBuf<T, k_horner_stack_deg + 1> ovf_buf(m.max_degree + 1);
 	fill_inv_fact_<T>(ovf_buf.data(), nullptr, m.max_degree);
 	const T* ovf = ovf_buf.data();
 	const T dt = end_time / T(m.segments);
@@ -515,9 +505,9 @@ void sig_coef_(
 		const uint64_t dx_elems = m.segments * m.aug_dim * lanes;
 		const bool use_precomp = dx_elems <= k_horner_precomp_cap;
 		auto work_range = [&](uint64_t start, uint64_t end) HWY_ATTR {
-			SmallBuf_<T, (2 * k_horner_stack_deg + 1) * lanes> ws((2 * m.max_degree + 1) * lanes);
+			SmallBuf<T, (2 * k_horner_stack_deg + 1) * lanes> ws((2 * m.max_degree + 1) * lanes);
 			T* coefs = ws.data(), *incr = coefs + (m.max_degree + 1) * lanes;
-			SmallBuf_<T, k_horner_precomp_stack> dx_buf(use_precomp ? dx_elems : 1);
+			SmallBuf<T, k_horner_precomp_stack> dx_buf(use_precomp ? dx_elems : 1);
 			if (!use_precomp) std::fill_n(incr, m.max_degree * lanes, T(0));
 			for (uint64_t group = start; group < end; ++group) {
 				const uint64_t first = group * lanes, count = std::min(lanes, batch_size - first);
@@ -561,7 +551,7 @@ void sig_coef_(
 
 	HornerWordOrder layout(degrees, num_multi_idx, prefixes, lanes > 1);
 	auto work_batch = [&](uint64_t begin, uint64_t end) HWY_ATTR {
-		SmallBuf_<T, (2 * k_horner_stack_deg + 1) * lanes> ws((2 * m.max_degree + 1) * lanes);
+		SmallBuf<T, (2 * k_horner_stack_deg + 1) * lanes> ws((2 * m.max_degree + 1) * lanes);
 		T* coefs = ws.data(), *incr = coefs + (m.max_degree + 1) * lanes;
 		for (uint64_t b = begin; b < end; ++b) {
 			const T* xp = path + b * flat_path_len;
@@ -605,7 +595,7 @@ void sig_coef_backprop_(
 		return;
 	}
 
-	SmallBuf_<T, k_horner_stack_deg + 1> ovf_buf(m.max_degree + 1), sovf_buf(m.max_degree + 1);
+	SmallBuf<T, k_horner_stack_deg + 1> ovf_buf(m.max_degree + 1), sovf_buf(m.max_degree + 1);
 	fill_inv_fact_<T>(ovf_buf.data(), sovf_buf.data(), m.max_degree);
 	const T* ovf = ovf_buf.data(), *signed_ovf = sovf_buf.data();
 	const T dt = end_time / T(m.segments);
@@ -617,11 +607,11 @@ void sig_coef_backprop_(
 		const uint64_t dx_elems = m.segments * m.aug_dim * lanes;
 		const bool use_precomp = dx_elems <= k_horner_precomp_cap;
 		auto work_range = [&](uint64_t start, uint64_t end) HWY_ATTR {
-			SmallBuf_<T, (6 * k_horner_stack_deg + 1) * lanes> ws((6 * m.max_degree + 1) * lanes);
+			SmallBuf<T, (6 * k_horner_stack_deg + 1) * lanes> ws((6 * m.max_degree + 1) * lanes);
 			T* c_buf = ws.data(), *d_buf = c_buf + (m.max_degree + 1) * lanes;
 			T* incr = d_buf + m.max_degree * lanes, *states = incr + m.max_degree * lanes;
 			T* cur_upd = states + m.max_degree * lanes, *prev_upd = cur_upd + m.max_degree * lanes;
-			SmallBuf_<T, k_horner_precomp_stack> pre_buf(use_precomp ? 2 * dx_elems : 1);
+			SmallBuf<T, k_horner_precomp_stack> pre_buf(use_precomp ? 2 * dx_elems : 1);
 			T* dx_grp = pre_buf.data(), *grad_grp = dx_grp + dx_elems;
 
 			for (uint64_t group = start; group < end; ++group) {
@@ -676,7 +666,7 @@ void sig_coef_backprop_(
 
 	HornerWordOrder layout(degrees, num_multi_idx, true, lanes > 1);
 	auto work_batch = [&](uint64_t begin, uint64_t end) HWY_ATTR {
-		SmallBuf_<T, (6 * k_horner_stack_deg + 1) * lanes> ws((6 * m.max_degree + 1) * lanes);
+		SmallBuf<T, (6 * k_horner_stack_deg + 1) * lanes> ws((6 * m.max_degree + 1) * lanes);
 		T* c_buf = ws.data(), *d_buf = c_buf + (m.max_degree + 1) * lanes;
 		T* incr = d_buf + m.max_degree * lanes, *states = incr + m.max_degree * lanes;
 		T* cur_upd = states + m.max_degree * lanes, *prev_upd = cur_upd + m.max_degree * lanes;

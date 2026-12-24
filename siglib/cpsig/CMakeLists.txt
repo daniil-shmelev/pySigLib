@@ -114,6 +114,7 @@ set(_cpsig_kernels
     cp_branched_sig_coef_impl.cpp
     cp_branched_sig_kernel_impl.cpp
     cp_branched_signature_impl.cpp
+    cp_branched_signature_backprop_impl.cpp
     cp_log_signatures_impl.cpp
     cp_path_transforms_impl.cpp
     cp_polynomial_sig_kernel_impl.cpp
@@ -123,6 +124,7 @@ set(_cpsig_kernels
     cp_sig_join_impl.cpp
     cp_sig_kernel_impl.cpp
     cp_signature_impl.cpp
+    cp_signature_backprop_impl.cpp
     cp_prefix_suffix_impl.cpp
 )
 if(NOT PYSIGLIB_AVX)

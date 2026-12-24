@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "checked_math.h"
+
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -36,15 +38,11 @@
 namespace prefix_suffix {
 
 inline uint64_t mul(uint64_t x, uint64_t y) {
-    if (y && x > std::numeric_limits<uint64_t>::max() / y)
-        throw std::overflow_error("prefix-suffix size multiplication overflow");
-    return x * y;
+    return pysiglib_math::checked_mul(x, y, "prefix-suffix size multiplication overflow");
 }
 
 inline uint64_t add(uint64_t x, uint64_t y) {
-    if (x > std::numeric_limits<uint64_t>::max() - y)
-        throw std::overflow_error("prefix-suffix size addition overflow");
-    return x + y;
+    return pysiglib_math::checked_add(x, y, "prefix-suffix size addition overflow");
 }
 
 inline uint64_t option(const char* name, uint64_t fallback, bool allow_zero = false) {

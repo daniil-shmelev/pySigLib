@@ -15,8 +15,11 @@
 
 #pragma once
 
+#include "../../checked_math.h"
+
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 
 inline uint64_t tensor_power(uint64_t base, uint64_t exponent) noexcept {
 	uint64_t result = 1;
@@ -43,7 +46,21 @@ inline uint64_t tensor_sig_length(
 	if (dimension == 0)
 		return 1;
 	if (dimension == 1)
-		return degree + 1;
+		return degree == UINT64_MAX ? 0 : degree + 1;
 	const uint64_t value = tensor_power(dimension, degree + 1);
 	return value == 0 ? 0 : (value - 1) / (dimension - 1);
+}
+
+inline void tensor_populate_level_index(
+	uint64_t* level_index,
+	uint64_t dimension,
+	uint64_t count,
+	const char* overflow_message = "populate_level_index: level_index overflow"
+) {
+	level_index[0] = 0;
+	for (uint64_t i = 1; i < count; ++i) {
+		const uint64_t mul = pysiglib_math::checked_mul(
+			level_index[i - 1], dimension, overflow_message);
+		level_index[i] = pysiglib_math::checked_add(mul, 1, overflow_message);
+	}
 }

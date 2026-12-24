@@ -27,8 +27,8 @@
 #include <cmath>
 #include <type_traits>
 
-using cpsig::HWY_NAMESPACE::Path;
-using cpsig::HWY_NAMESPACE::Point;
+using cpsig::Path;
+using cpsig::Point;
 
 #define SINGLE_EPSILON 1e-4
 #define DOUBLE_EPSILON 1e-10

@@ -81,7 +81,10 @@ add_library(cusig SHARED
     cu_branched_polynomial_sig_kernel.cu
     cu_branched_log_bch.cu
     cu_branched_log_signature.cu
+    cu_branched_sig_coef.cu
+    cu_branched_sig_combine.cu
     cu_branched_signature.cu
+    cu_branched_signature_backprop.cu
     cu_branched_sig_kernel.cu
     cu_exp_signature.cu
     cache_lifecycle/cu_branched_log_sig_cache.cu
@@ -95,6 +98,7 @@ add_library(cusig SHARED
     cu_prefix_suffix_coef.cu
     cu_sig_kernel.cu
     cu_signature.cu
+    cu_signature_backprop.cu
     cu_prefix_suffix.cu
     cu_sig_combine.cu
     cache_lifecycle/cusig_lifecycle.cu
