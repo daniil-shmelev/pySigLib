@@ -19,6 +19,7 @@ import os
 import sys
 import platform
 import ctypes
+import warnings
 from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, POINTER
 from collections.abc import Callable
 
@@ -100,9 +101,11 @@ if _cuda_plugin is not None:
             "backend."
         )
     PYSIGLIB_CUDA_DIR = os.path.dirname(_cuda_plugin.__file__)
+    _cusig_load_err = None
     try:
         CUSIG = _load_native_lib(PYSIGLIB_CUDA_DIR, 'cusig')
-    except OSError:
+    except OSError as exc:
+        _cusig_load_err = exc
         # The NVIDIA wheel may be in a different site-packages directory.
         from importlib.metadata import distribution, PackageNotFoundError
         try:
@@ -113,8 +116,15 @@ if _cuda_plugin is not None:
                 _blas_lt = ctypes.CDLL(str(_blas_dir / 'lib' / 'libcublasLt.so.12'))
                 _blas = ctypes.CDLL(str(_blas_dir / 'lib' / 'libcublas.so.12'))
             CUSIG = _load_native_lib(PYSIGLIB_CUDA_DIR, 'cusig')
-        except (PackageNotFoundError, OSError):
-            pass
+        except (PackageNotFoundError, OSError) as fallback_exc:
+            _cusig_load_err = fallback_exc
+    if CUSIG is None:
+        warnings.warn(
+            f"pysiglib-cuda is installed but its native library could not be loaded "
+            f"({_cusig_load_err}); falling back to CPU-only mode.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     BUILT_WITH_CUDA = CUSIG is not None
 
 if hasattr(CPSIG, "cpsig_last_error_message"):

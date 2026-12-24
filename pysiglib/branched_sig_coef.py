@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from .data_handlers import CorrectionInputHandler, PathInputHandler, SigInputHandler, SigOutputHandler, call_cuda
-from .dtypes import CPSIG_BRANCHED_SIG_COEF, CUSIG_BRANCHED_SIG_COEF
+from .load_siglib import CPSIG_BRANCHED_SIG_COEF, CUSIG_BRANCHED_SIG_COEF
 from .error_codes import err_msg
 from .load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
 from .param_checks import check_n_jobs, check_non_neg, check_type
@@ -221,7 +221,7 @@ def prepare_branched_sig_coef(
             degree, planar, use_disk,
         )
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_branched_sig_coef: "
                 + err_msg(err_code, "cpu")
             )
@@ -232,7 +232,7 @@ def prepare_branched_sig_coef(
             degree, planar, use_disk,
         )
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_branched_sig_coef (CUDA): "
                 + err_msg(err_code, "cuda")
             )
@@ -332,7 +332,7 @@ def branched_sig_coef(
             correction_data.batch_stride, correction_data.segment_stride,
         )
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_coef: "
             + err_msg(err_code, result.device))
     return result.data

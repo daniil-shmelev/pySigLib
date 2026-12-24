@@ -34,6 +34,91 @@ def _off_diagonal_sum(matrix):
     return matrix.reshape(-1)[1:].reshape(size - 1, size + 1)[:, :-1].sum()
 
 
+def _sig_score(
+        kernel_gram,
+        asarray,
+        sample,
+        y,
+        *,
+        lam: float = 1.,
+        transform_fn=None,
+        time_aug: bool = False,
+        lead_lag: bool = False,
+        end_time: float = 1.,
+        n_jobs: int = 1,
+        **kwargs,
+):
+    sample = asarray(sample)
+    y = asarray(y)
+
+    batch_shape_y = tuple(y.shape[:-2])
+    sample = _ensure_3d(sample)
+    y = _ensure_3d(y)
+
+    B = sample.shape[0]
+    if B < 2:
+        raise ValueError("sig_score requires at least 2 sample paths (got {}).".format(B))
+
+    if transform_fn is not None and (time_aug or lead_lag):
+        sample = transform_fn(sample, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+        y = transform_fn(y, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+        time_aug = False
+        lead_lag = False
+
+    gram_kwargs = dict(time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, return_grid=False, **kwargs)
+    xx = kernel_gram(sample, sample, **gram_kwargs)
+    xy = kernel_gram(sample, y, **gram_kwargs)
+
+    xx_sum = _off_diagonal_sum(xx) / (B * (B - 1.))
+    xy_sum = xy.sum(0) * (2. / B)
+
+    res = lam * xx_sum - xy_sum
+    if batch_shape_y:
+        res = res.reshape(*batch_shape_y)
+    return res
+
+
+def _sig_mmd(
+        kernel_gram,
+        asarray,
+        sample1,
+        sample2,
+        *,
+        transform_fn=None,
+        time_aug: bool = False,
+        lead_lag: bool = False,
+        end_time: float = 1.,
+        n_jobs: int = 1,
+        **kwargs,
+):
+    sample1 = _ensure_3d(asarray(sample1))
+    sample2 = _ensure_3d(asarray(sample2))
+
+    m = sample1.shape[0]
+    n = sample2.shape[0]
+    if m < 2:
+        raise ValueError("sig_mmd requires at least 2 paths in sample1 (got {}).".format(m))
+    if n < 2:
+        raise ValueError("sig_mmd requires at least 2 paths in sample2 (got {}).".format(n))
+
+    if transform_fn is not None and (time_aug or lead_lag):
+        sample1 = transform_fn(sample1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+        sample2 = transform_fn(sample2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
+        time_aug = False
+        lead_lag = False
+
+    gram_kwargs = dict(time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, return_grid=False, **kwargs)
+    xx = kernel_gram(sample1, sample1, **gram_kwargs)
+    xy = kernel_gram(sample1, sample2, **gram_kwargs)
+    yy = kernel_gram(sample2, sample2, **gram_kwargs)
+
+    xx_sum = _off_diagonal_sum(xx) / (m * (m - 1))
+    xy_sum = 2. * xy.mean()
+    yy_sum = _off_diagonal_sum(yy) / (n * (n - 1))
+
+    return xx_sum - xy_sum + yy_sum
+
+
 def sig_score(
         sample : Union[np.ndarray, torch.Tensor],
         y : Union[np.ndarray, torch.Tensor],
@@ -160,27 +245,12 @@ def sig_score(
     check_type_multiple(y, "y", (np.ndarray, torch.Tensor))
 
     is_numpy = isinstance(sample, np.ndarray)
-    sample = _as_tensor_safe(sample)
-    y = _as_tensor_safe(y)
-
-    batch_shape_y = tuple(y.shape[:-2])
-    sample = _ensure_3d(sample)
-    y = _ensure_3d(y)
-
-    B = sample.shape[0]
-    if B < 2:
-        raise ValueError("sig_score requires at least 2 sample paths (got {}).".format(B))
-
-    xx = sig_kernel_gram(sample, sample, dyadic_order=dyadic_order, method=method, order=order, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, max_batch=max_batch, return_grid=False)
-    xy = sig_kernel_gram(sample, y, dyadic_order=dyadic_order, method=method, order=order, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, max_batch=max_batch, return_grid=False)
-
-    xx_sum = _off_diagonal_sum(xx) / (B * (B - 1.))
-    xy_sum = torch.sum(xy, dim=0) * (2. / B)
-
-    res = lam * xx_sum - xy_sum
-    if batch_shape_y:
-        res = res.reshape(*batch_shape_y)
-
+    res = _sig_score(
+        sig_kernel_gram, _as_tensor_safe, sample, y,
+        lam=lam, dyadic_order=dyadic_order, method=method, order=order,
+        static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+        end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
+    )
     if is_numpy:
         return res.numpy()
     return res
@@ -407,29 +477,12 @@ def sig_mmd(
 
     """
     is_numpy = isinstance(sample1, np.ndarray)
-    sample1 = _as_tensor_safe(sample1)
-    sample2 = _as_tensor_safe(sample2)
-
-    sample1 = _ensure_3d(sample1)
-    sample2 = _ensure_3d(sample2)
-
-    m = sample1.shape[0]
-    n = sample2.shape[0]
-    if m < 2:
-        raise ValueError("sig_mmd requires at least 2 paths in sample1 (got {}).".format(m))
-    if n < 2:
-        raise ValueError("sig_mmd requires at least 2 paths in sample2 (got {}).".format(n))
-
-    xx = sig_kernel_gram(sample1, sample1, dyadic_order=dyadic_order, method=method, order=order, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, max_batch=max_batch, return_grid=False)
-    xy = sig_kernel_gram(sample1, sample2, dyadic_order=dyadic_order, method=method, order=order, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, max_batch=max_batch, return_grid=False)
-    yy = sig_kernel_gram(sample2, sample2, dyadic_order=dyadic_order, method=method, order=order, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs, max_batch=max_batch, return_grid=False)
-
-    xx_sum = _off_diagonal_sum(xx) / (m * (m - 1))
-    xy_sum = 2. * torch.mean(xy)
-    yy_sum = _off_diagonal_sum(yy) / (n * (n - 1))
-
-    res = xx_sum - xy_sum + yy_sum
-
+    res = _sig_mmd(
+        sig_kernel_gram, _as_tensor_safe, sample1, sample2,
+        dyadic_order=dyadic_order, method=method, order=order,
+        static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+        end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
+    )
     if is_numpy:
         return res.numpy()
     return res

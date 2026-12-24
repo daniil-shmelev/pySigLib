@@ -21,9 +21,11 @@ from .data_handlers import (
     SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
 )
 from .branched_log_sig import branched_log_sig_length
-from .dtypes import (
-    CPSIG_BRANCHED_LOG_SIG_JOIN, CUSIG_BRANCHED_LOG_SIG_JOIN,
-    CPSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP, CUSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP,
+from .load_siglib import (
+    CPSIG_BRANCHED_LOG_SIG_JOIN,
+    CUSIG_BRANCHED_LOG_SIG_JOIN,
+    CPSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP,
+    CUSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP,
 )
 from .error_codes import err_msg
 
@@ -75,7 +77,7 @@ def branched_log_sig_join(blogsig, displacement, dimension: int, degree: int, *,
     else:
         err_code = call_cuda(CUSIG_BRANCHED_LOG_SIG_JOIN[logsig_data.dtype], logsig_data.torch_device, *args)
     if err_code:
-        raise Exception("Error in pysiglib.branched_log_sig_join: " + err_msg(err_code, result.device))
+        raise RuntimeError("Error in pysiglib.branched_log_sig_join: " + err_msg(err_code, result.device))
     return result.data
 
 
@@ -107,5 +109,5 @@ def branched_log_sig_join_backprop(derivs, blogsig, displacement, dimension: int
     else:
         err_code = call_cuda(CUSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP[logsig_data.dtype], logsig_data.torch_device, *args)
     if err_code:
-        raise Exception("Error in pysiglib.branched_log_sig_join_backprop: " + err_msg(err_code, d_logsig.device))
+        raise RuntimeError("Error in pysiglib.branched_log_sig_join_backprop: " + err_msg(err_code, d_logsig.device))
     return d_logsig.data, d_disp.data

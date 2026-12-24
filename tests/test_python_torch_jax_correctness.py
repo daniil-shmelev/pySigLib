@@ -596,3 +596,57 @@ def test_jax_vmap_branched_sig_and_coef_with_correction():
     cg_vmap = jax.grad(lambda ps: jnp.sum(jax.vmap(lambda p: jax_api.branched_sig_coef(p, trees, correction=corr))(ps)))(paths)
     cg_batch = jax.grad(lambda ps: jnp.sum(jax_api.branched_sig_coef(ps, trees, correction=corr)))(paths)
     np.testing.assert_allclose(np.asarray(cg_vmap), np.asarray(cg_batch), atol=1e-4, rtol=1e-4)
+
+
+def test_torch_api_second_order_autograd_raises_not_implemented():
+    d, deg = 2, 2
+    pysiglib.prepare_log_sig(d, deg, method=2)
+    pysiglib.prepare_log_sig(d, deg, method=3)
+    pysiglib.prepare_branched_sig(d, deg)
+    pysiglib.prepare_branched_sig(d, deg, planar=True)
+    pysiglib.prepare_branched_log_sig(d, deg, method=0)
+    pysiglib.prepare_branched_log_sig(d, deg, method=3, planar=True)
+    trees = [(0,), ((0,), 1)]
+    pysiglib.prepare_branched_sig_coef(d, trees)
+
+    rng = np.random.default_rng(61)
+    x = torch.tensor(rng.normal(scale=0.3, size=(2, 4, d)), dtype=torch.float64, requires_grad=True)
+    y = torch.tensor(rng.normal(scale=0.3, size=(2, 4, d)), dtype=torch.float64, requires_grad=True)
+    disp = torch.tensor(rng.normal(scale=0.3, size=(2, d)), dtype=torch.float64, requires_grad=True)
+    s = pysiglib.sig(x.detach(), deg).requires_grad_(True)
+    ls = pysiglib.log_sig(x.detach(), deg, method=2).requires_grad_(True)
+    bs = pysiglib.branched_sig(x.detach(), deg).requires_grad_(True)
+    bls = pysiglib.branched_log_sig(x.detach(), deg, planar=True, method=3).requires_grad_(True)
+
+    cases = [
+        (lambda: torch_api.sig(x, deg).sum(), x),
+        (lambda: torch_api.sig_combine(s, s, d, deg).sum(), s),
+        (lambda: torch_api.sig_coef(x, [(0,), (0, 1)]).sum(), x),
+        (lambda: torch_api.transform_path(x, time_aug=True).sum(), x),
+        (lambda: torch_api.sig_join(s, disp, d, deg).sum(), s),
+        (lambda: torch_api.sig_to_log_sig(s, d, deg, method=2).sum(), s),
+        (lambda: torch_api.log_sig(x, deg, method=3).sum(), x),
+        (lambda: torch_api.log_sig_combine(ls, ls, d, deg).sum(), ls),
+        (lambda: torch_api.logsig_to_sig(ls, d, deg, method=2).sum(), ls),
+        (lambda: torch_api.log_sig_join(ls, disp, d, deg).sum(), ls),
+        (lambda: torch_api.branched_sig(x, deg).sum(), x),
+        (lambda: torch_api.branched_sig_combine(bs, bs, d, deg).sum(), bs),
+        (lambda: torch_api.branched_sig_coef(x, trees).sum(), x),
+        (lambda: torch_api.branched_sig_to_log_sig(bs, d, deg, method=0).sum(), bs),
+        (lambda: torch_api.branched_log_sig(x, deg, planar=True, method=3).sum(), x),
+        (lambda: torch_api.branched_log_sig_join(bls, disp, d, deg).sum(), bls),
+        (lambda: torch_api.sig_kernel(x, y, dyadic_order=0).sum(), x),
+        (lambda: torch_api.sig_kernel_gram(x, y, dyadic_order=0).sum(), x),
+        (lambda: torch_api.branched_sig_kernel(x, y, depth=2, dyadic_order=0).sum(), x),
+        (lambda: torch_api.branched_sig_kernel_gram(x, y, depth=2, dyadic_order=0).sum(), x),
+    ]
+    for fn, inp in cases:
+        out = fn()
+        with pytest.raises(NotImplementedError):
+            torch.autograd.grad(out, inp, create_graph=True)
+
+
+def test_native_errors_raise_runtime_error():
+    pysiglib.clear_cache()
+    with pytest.raises(RuntimeError):
+        pysiglib.branched_sig(np.zeros((3, 2), dtype=np.float64), 3)

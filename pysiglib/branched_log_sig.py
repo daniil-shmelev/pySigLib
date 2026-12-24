@@ -20,7 +20,7 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import (
+from .load_siglib import (
     CPSIG_BRANCHED_LOG_SIG_FROM_PATH,
     CPSIG_BRANCHED_SIG_TO_LOG_SIG,
     CUSIG_BRANCHED_LOG_SIG_FROM_PATH,
@@ -100,7 +100,7 @@ def prepare_branched_log_sig(
         err_code = CPSIG.prepare_branched_log_sig(
             aug_dimension, degree, method, planar, use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_branched_log_sig: "
                 + err_msg(err_code, "cpu"))
 
@@ -112,7 +112,7 @@ def prepare_branched_log_sig(
         err_code = CUSIG.prepare_branched_log_sig_cuda(
             aug_dimension, degree, method, planar, use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_branched_log_sig (CUDA): "
                 + err_msg(err_code, "cuda"))
 
@@ -248,7 +248,7 @@ def branched_sig_to_log_sig(
             data.sig_ptr[0], result.data_ptr, data.batch_size,
             aug_dimension, degree, method, planar, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_to_log_sig: "
             + err_msg(err_code, result.device))
 
@@ -417,7 +417,7 @@ def branched_log_sig(
                 data.data_ptr, result.data_ptr, data.batch_size,
                 data.data_length, data.data_dimension, degree)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.branched_log_sig (method=3): "
                 + err_msg(err_code, result.device))
         return result.data

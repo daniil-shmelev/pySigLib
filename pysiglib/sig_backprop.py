@@ -25,7 +25,12 @@ from .data_handlers import (
     MultipleSigInputHandler, CorrectionInputHandler,
     check_handlers_compatible, call_cuda,
 )
-from .dtypes import CPSIG_SIG_BACKPROP, CPSIG_SIG_COMBINE_BACKPROP, CUSIG_SIG_BACKPROP, CUSIG_SIG_COMBINE_BACKPROP
+from .load_siglib import (
+    CPSIG_SIG_BACKPROP,
+    CPSIG_SIG_COMBINE_BACKPROP,
+    CUSIG_SIG_BACKPROP,
+    CUSIG_SIG_COMBINE_BACKPROP,
+)
 from .sig_length import sig_length, aug_dim, _infer_scalar_term
 from .sig import _check_sig_method
 
@@ -127,7 +132,7 @@ def sig_combine_backprop(
             sig_data.sig_ptr[0], sig_data.sig_ptr[1],
             sig_data.batch_size, aug_dimension, degree, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_combine_backprop: "
             + err_msg(err_code, sig1_deriv.device))
     return sig1_deriv.data, sig2_deriv.data
@@ -263,7 +268,7 @@ def sig_backprop(
             correction_data.data_ptr, correction_data.length,
             correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_backprop: "
             + err_msg(err_code, result.device))
     return result.data

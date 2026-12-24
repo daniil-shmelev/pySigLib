@@ -21,7 +21,7 @@ import torch
 from .data_handlers import PathOutputHandler, PathInputHandler, call_cuda
 from .param_checks import check_type, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import CPSIG_TRANSFORM_PATH, CUSIG_TRANSFORM_PATH
+from .load_siglib import CPSIG_TRANSFORM_PATH, CUSIG_TRANSFORM_PATH
 
 def transform_path(
     path : Union[np.ndarray, torch.Tensor],
@@ -146,7 +146,7 @@ def transform_path(
             data.data_ptr, result.data_ptr, data.batch_size, data.data_dimension,
             data.data_length, data.time_aug, data.lead_lag, data.end_time)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.transform_path: "
             + err_msg(err_code, result.device))
     return result.data

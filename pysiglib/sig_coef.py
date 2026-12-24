@@ -23,7 +23,7 @@ import torch
 from .param_checks import check_word_or_word_list, check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
 from .sig_length import aug_dim
-from .dtypes import CPSIG_SIG_COEF, CUSIG_SIG_COEF
+from .load_siglib import CPSIG_SIG_COEF, CUSIG_SIG_COEF
 from .data_handlers import SigInputHandler, PathInputHandler, SigOutputHandler, call_cuda
 
 
@@ -276,7 +276,7 @@ def sig_coef(
             data.time_aug, data.lead_lag, data.end_time, prefixes, method_code)
     del degrees_arr, multi_indices_arr
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_coef: "
             + err_msg(err_code, result.device))
     return result.data

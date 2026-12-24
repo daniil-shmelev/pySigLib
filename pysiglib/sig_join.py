@@ -20,7 +20,7 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import CPSIG_SIG_JOIN, CUSIG_SIG_JOIN
+from .load_siglib import CPSIG_SIG_JOIN, CUSIG_SIG_JOIN
 from .sig_length import sig_length, _infer_scalar_term
 from .data_handlers import (
     SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
@@ -111,7 +111,7 @@ def sig_join(
             sig_data.data_ptr, disp_data.data_ptr, result.data_ptr,
             sig_data.batch_size, dimension, degree, prepend, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_join: "
             + err_msg(err_code, result.device))
     return result.data
