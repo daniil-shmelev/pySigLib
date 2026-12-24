@@ -17,17 +17,17 @@ from typing import Union
 import numpy as np
 import torch
 
-from ..log_sig import sig_to_log_sig as sig_to_log_sig_forward
-from ..log_sig import log_sig as log_sig_forward
-from ..log_sig_backprop import sig_to_log_sig_backprop, _log_sig_from_path_backprop
-from ..log_sig_combine import log_sig_combine as log_sig_combine_forward
-from ..log_sig_combine import log_sig_combine_backprop
-from ..logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
-from ..logsig_to_sig_backprop import logsig_to_sig_backprop
-from ..log_sig_join import log_sig_join as log_sig_join_forward
-from ..log_sig_join_backprop import log_sig_join_backprop
-from ..linear_log_sig import linear_log_sig as linear_log_sig_forward
-from ..transform_path_backprop import transform_path_backprop
+from ..log_sig.log_sig import sig_to_log_sig as sig_to_log_sig_forward
+from ..log_sig.log_sig import log_sig as log_sig_forward
+from ..log_sig.log_sig_backprop import sig_to_log_sig_backprop, _log_sig_from_path_backprop
+from ..log_sig.log_sig_combine import log_sig_combine as log_sig_combine_forward
+from ..log_sig.log_sig_combine import log_sig_combine_backprop
+from ..log_sig.logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
+from ..log_sig.logsig_to_sig_backprop import logsig_to_sig_backprop
+from ..log_sig.log_sig_join import log_sig_join as log_sig_join_forward
+from ..log_sig.log_sig_join_backprop import log_sig_join_backprop
+from ..log_sig.linear_log_sig import linear_log_sig as linear_log_sig_forward
+from ..sig.transform_path_backprop import transform_path_backprop
 from ._common import _has_non_empty_correction, _require_first_order
 from ._sig import sig, transform_path
 

@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #pragma once
-#include "cppch.h"
+#include "common/cppch.h"
 #include "preparation/cache_io.h"
 
 // Shared disk cache infrastructure used by both log_sig_cache and

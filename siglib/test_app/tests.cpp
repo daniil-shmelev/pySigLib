@@ -17,7 +17,7 @@
 #include "cusig.h"
 #include "tests.h"
 #include "utils.h"
-#include "cu_runtime_utils.h"
+#include "common/cu_runtime_utils.h"
 
 #include <algorithm>
 #include <chrono>

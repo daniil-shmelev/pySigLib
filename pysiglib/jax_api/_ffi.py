@@ -28,9 +28,9 @@ from ..load_siglib import (
     SYSTEM,
     native_lib_filename,
 )
-from ..sig_length import sig_length, log_sig_length
-from ..branched_sig import branched_sig_length
-from ..branched_log_sig import branched_log_sig_length
+from ..basis.sig_length import sig_length, log_sig_length
+from ..branched.branched_sig import branched_sig_length
+from ..branched.branched_log_sig import branched_log_sig_length
 
 import jax
 

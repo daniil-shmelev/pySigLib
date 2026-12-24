@@ -18,14 +18,14 @@ from __future__ import annotations
 from ._common import jnp
 from ._sig import transform_path
 from ._kernels import sig_kernel_gram, branched_sig_kernel_gram
-from ..sig_metrics import (
+from ..kernels.sig_metrics import (
     _sig_score,
     _sig_mmd,
     sig_score as sig_score_forward,
     expected_sig_score as expected_sig_score_forward,
     sig_mmd as sig_mmd_forward,
 )
-from ..branched_sig_metrics import (
+from ..kernels.branched_sig_metrics import (
     _branched_sig_score,
     _branched_sig_mmd,
     branched_sig_score as branched_sig_score_forward,

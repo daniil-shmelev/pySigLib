@@ -28,13 +28,13 @@ from ._common import (
     _validate_sig_shape,
     _prepare_correction_jax,
 )
-from ..sig import sig as sig_forward, _check_sig_method
-from ..sig import sig_combine as sig_combine_forward
-from ..transform_path import transform_path as transform_path_forward
-from ..sig_join import sig_join as sig_join_forward
-from ..linear_sig import linear_sig as linear_sig_forward
-from ..sig_coef import sig_coef as sig_coef_forward, _check_coef_method
-from ..param_checks import check_type, check_non_neg, check_word_or_word_list, check_n_jobs
+from ..sig.sig import sig as sig_forward, _check_sig_method
+from ..sig.sig import sig_combine as sig_combine_forward
+from ..sig.transform_path import transform_path as transform_path_forward
+from ..sig.sig_join import sig_join as sig_join_forward
+from ..sig.linear_sig import linear_sig as linear_sig_forward
+from ..sig.sig_coef import sig_coef as sig_coef_forward, _check_coef_method
+from .._core.param_checks import check_type, check_non_neg, check_word_or_word_list, check_n_jobs
 from ._ffi import (
     _augmented_dim,
     ensure_registered,

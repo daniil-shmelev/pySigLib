@@ -15,7 +15,7 @@
 
 #include <gtest/gtest.h>
 
-#include "cp_bch.h"
+#include "log_sig/cp_bch.h"
 using cpsig::HWY_NAMESPACE::bch_combine_batch_;
 using cpsig::HWY_NAMESPACE::bch_combine_backprop_batch_;
 using cpsig::HWY_NAMESPACE::bch_backward_workspace_size;

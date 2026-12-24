@@ -20,18 +20,18 @@ from functools import partial
 from ._common import jax, jnp, _ensure_3d
 from ._sig import transform_path
 from .static_kernels_jax import LinearKernel as _DefaultKernel
-from ..static_kernels import StaticKernel as _TorchStaticKernel
-from ..sig_kernel import (
+from ..kernels.static_kernels import StaticKernel as _TorchStaticKernel
+from ..kernels.sig_kernel import (
     sig_kernel as sig_kernel_forward,
     sig_kernel_gram as sig_kernel_gram_forward,
     _parse_sig_kernel_method,
 )
-from ..branched_sig_kernel import (
+from ..kernels.branched_sig_kernel import (
     branched_sig_kernel as branched_sig_kernel_forward,
     branched_sig_kernel_gram as branched_sig_kernel_gram_forward,
     _parse_branched_kernel_method,
 )
-from ..param_checks import check_type, check_non_neg, check_n_jobs
+from .._core.param_checks import check_type, check_non_neg, check_n_jobs
 from ._ffi import (
     ensure_registered,
     sig_kernel_pde_ffi_call,

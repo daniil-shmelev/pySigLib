@@ -14,20 +14,20 @@
 # =========================================================================
 
 from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX, BUILT_WITH_JAX_FFI
-from ..words import (
+from ..basis.words import (
     words_of_length, words, lyndon_words_of_length, lyndon_words, is_lyndon,
     word_to_idx, idx_to_word, lyndon_word_to_idx, idx_to_lyndon_word,
 )
-from ..trees import (
+from ..basis.trees import (
     trees, trees_of_order, tree_to_idx, idx_to_tree,
     forests, forest_to_idx, idx_to_forest,
     lyndon_forests, lyndon_forest_to_idx, idx_to_lyndon_forest,
 )
-from ..sig_length import sig_length, log_sig_length
-from ..sig_coef import extract_sig_coef
-from ..branched_sig_coef import extract_branched_sig_coef
-from ..log_sig import set_cache_dir, prepare_log_sig, clear_cache
-from ..static_kernels import (
+from ..basis.sig_length import sig_length, log_sig_length
+from ..sig.sig_coef import extract_sig_coef
+from ..branched.branched_sig_coef import extract_branched_sig_coef
+from ..log_sig.log_sig import set_cache_dir, prepare_log_sig, clear_cache
+from ..kernels.static_kernels import (
     Context, StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel,
     PolynomialKernel, Matern12Kernel, Matern32Kernel, Matern52Kernel,
     RationalQuadraticKernel,

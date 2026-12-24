@@ -86,7 +86,7 @@ kernels, it is very important to make them as efficient as possible, as computat
 of the static kernel makes up a significant proportion of the overall computational
 cost of signature kernels.
 
-.. literalinclude:: ../../../pysiglib/static_kernels.py
+.. literalinclude:: ../../../pysiglib/kernels/static_kernels.py
    :language: python
    :pyobject: LinearKernel
 

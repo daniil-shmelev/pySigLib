@@ -16,7 +16,7 @@
 #pragma once
 
 #include "cu_disk_cache.h"
-#include "cu_utils.h"
+#include "common/cu_utils.h"
 #include "preparation/log_sig/bch_cache.h"
 #include "preparation/log_sig/log_sig_cache.h"
 #include "preparation/log_sig/lyndon_words.h"

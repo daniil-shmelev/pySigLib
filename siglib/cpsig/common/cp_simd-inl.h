@@ -1,0 +1,391 @@
+/* Copyright 2026 Daniil Shmelev
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ * ========================================================================= */
+
+#include "common/cppch.h"
+#include "common/macros.h"
+#include "common/cp_simd_config.h"
+#include "hwy/highway.h"
+
+#if defined(CPSIG_SIMD_INL_H_) == defined(HWY_TARGET_TOGGLE)
+#ifdef CPSIG_SIMD_INL_H_
+#undef CPSIG_SIMD_INL_H_
+#else
+#define CPSIG_SIMD_INL_H_
+#endif
+
+HWY_BEFORE_NAMESPACE();
+namespace cpsig {
+namespace HWY_NAMESPACE {
+namespace hn = hwy::HWY_NAMESPACE;
+
+#if HWY_ARCH_X86
+inline constexpr size_t vec_batch_bytes = 32;
+inline constexpr size_t full_vec_bytes = 64;
+#else
+inline constexpr size_t vec_batch_bytes = 16;
+inline constexpr size_t full_vec_bytes = 16;
+#endif
+template<typename T>
+using Simd = hn::CappedTag<T, vec_batch_bytes / sizeof(T)>;
+template<typename T>
+inline constexpr size_t vec_batch_lanes = hn::MaxLanes(Simd<T>());
+template<typename T>
+using FullSimd = hn::CappedTag<T, full_vec_bytes / sizeof(T)>;
+template<typename T>
+inline constexpr size_t full_vec_lanes = hn::MaxLanes(FullSimd<T>());
+
+template<typename T, size_t Count, size_t Offset = 0, class Op>
+FORCE_INLINE void for_each_fixed_chunk(Op& op) {
+    constexpr size_t rem = Count - Offset;
+    if constexpr (rem == 0) {
+        return;
+    }
+    else if constexpr (full_vec_lanes<T> > 1 && rem >= full_vec_lanes<T>) {
+        op.vec(FullSimd<T>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + full_vec_lanes<T>>(op);
+    }
+    else if constexpr (full_vec_lanes<T> > 8 && rem >= 8) {
+        op.vec(hn::CappedTag<T, 8>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + 8>(op);
+    }
+    else if constexpr (full_vec_lanes<T> > 4 && rem >= 4) {
+        op.vec(hn::CappedTag<T, 4>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + 4>(op);
+    }
+    else if constexpr (full_vec_lanes<T> > 2 && rem >= 2 && (HWY_ARCH_X86 || std::is_same_v<T, double>)) {
+        op.vec(hn::CappedTag<T, 2>{}, Offset);
+        for_each_fixed_chunk<T, Count, Offset + 2>(op);
+    }
+    else {
+        op.scalar(Offset);
+        for_each_fixed_chunk<T, Count, Offset + 1>(op);
+    }
+}
+
+template<typename T>
+struct VecMultAssignOp_ {
+    T* RESTRICT out;
+    const T* RESTRICT other;
+    T s;
+    template<class Tag>
+    FORCE_INLINE void vec(Tag d, size_t off) const {
+        hn::StoreU(hn::Mul(hn::LoadU(d, other + off), hn::Set(d, s)), d, out + off);
+    }
+    FORCE_INLINE void scalar(size_t off) const { out[off] = other[off] * s; }
+};
+
+template<typename T, size_t Count>
+FORCE_INLINE void vec_mult_assign_fixed(T* RESTRICT out, const T* RESTRICT other, T scalar) {
+    VecMultAssignOp_<T> op{ out, other, scalar };
+    for_each_fixed_chunk<T, Count>(op);
+}
+
+template<typename T>
+struct VecMultAddOp_ {
+    T* RESTRICT out;
+    const T* RESTRICT other;
+    T s;
+    template<class Tag>
+    FORCE_INLINE void vec(Tag d, size_t off) const {
+        hn::StoreU(hn::MulAdd(hn::LoadU(d, other + off), hn::Set(d, s), hn::LoadU(d, out + off)), d, out + off);
+    }
+    FORCE_INLINE void scalar(size_t off) const { out[off] += other[off] * s; }
+};
+
+template<typename T, size_t Count>
+FORCE_INLINE void vec_mult_add_fixed(T* RESTRICT out, const T* RESTRICT other, T scalar) {
+    VecMultAddOp_<T> op{ out, other, scalar };
+    for_each_fixed_chunk<T, Count>(op);
+}
+
+template<typename T>
+struct VecDotMultAddOp_ {
+    const T* RESTRICT row;
+    const T* RESTRICT z;
+    T* RESTRICT acc;
+    T s;
+    T sum;
+    template<class Tag>
+    FORCE_INLINE void vec(Tag d, size_t off) {
+        const auto r = hn::LoadU(d, row + off);
+        hn::StoreU(hn::MulAdd(r, hn::Set(d, s), hn::LoadU(d, acc + off)), d, acc + off);
+        sum += hn::ReduceSum(d, hn::Mul(r, hn::LoadU(d, z + off)));
+    }
+    FORCE_INLINE void scalar(size_t off) {
+        const T r = row[off];
+        acc[off] += r * s;
+        sum += r * z[off];
+    }
+};
+
+template<typename T, size_t Count>
+FORCE_INLINE T vec_dot_mult_add_fixed(const T* RESTRICT row, const T* RESTRICT z, T* RESTRICT acc, T scalar) {
+    VecDotMultAddOp_<T> op{ row, z, acc, scalar, static_cast<T>(0) };
+    for_each_fixed_chunk<T, Count>(op);
+    return op.sum;
+}
+
+template<typename T>
+FORCE_INLINE void vec_mult_add(T* out, const T* other, T scalar, uint64_t size) {
+    const Simd<T> d;
+    constexpr size_t lanes = vec_batch_lanes<T>;
+    if constexpr (std::is_same_v<T, float> && lanes >= 4) {
+        if (size > 4 && size < 8) {
+            const hn::CappedTag<T, 4> d4;
+            const auto s = hn::Set(d4, scalar);
+            const auto a = hn::LoadU(d4, other);
+            const auto b = hn::LoadU(d4, other + size - 4);
+            const auto x = hn::LoadU(d4, out);
+            const auto y = hn::LoadU(d4, out + size - 4);
+            hn::StoreU(hn::MulAdd(a, s, x), d4, out);
+            hn::StoreU(hn::MulAdd(b, s, y), d4, out + size - 4);
+            return;
+        }
+    }
+    const auto s = hn::Set(d, scalar);
+    const uint64_t vectors = size / lanes;
+    const uint64_t tail4 = size & (lanes - 1) & 4;
+    const uint64_t tail2 = size & (lanes - 1) & 2;
+    const uint64_t tail1 = size & (lanes - 1) & 1;
+    for (uint64_t k = 0; k < vectors; ++k) {
+        hn::StoreU(hn::MulAdd(hn::LoadU(d, other), s, hn::LoadU(d, out)), d, out);
+        other += lanes;
+        out += lanes;
+    }
+    if constexpr (std::is_same_v<T, float> && lanes > 4) {
+        if (tail4) {
+            const hn::CappedTag<T, 4> d4;
+            hn::StoreU(hn::MulAdd(hn::LoadU(d4, other), hn::Set(d4, scalar), hn::LoadU(d4, out)), d4, out);
+            other += 4;
+            out += 4;
+        }
+    }
+    if constexpr (HWY_ARCH_X86 && lanes > 2) {
+        if (tail2) {
+            const hn::CappedTag<T, 2> d2;
+            hn::StoreU(hn::MulAdd(hn::LoadU(d2, other), hn::Set(d2, scalar), hn::LoadU(d2, out)), d2, out);
+            other += 2;
+            out += 2;
+        }
+    }
+    else if constexpr (lanes > 2) {
+        if (tail2) {
+            out[0] += other[0] * scalar;
+            out[1] += other[1] * scalar;
+            other += 2;
+            out += 2;
+        }
+    }
+    if (tail1) *out += *other * scalar;
+}
+
+template<typename T>
+FORCE_INLINE void vec_mult_assign(T* out, const T* other, T scalar, uint64_t size) {
+    const Simd<T> d;
+    constexpr size_t lanes = vec_batch_lanes<T>;
+    if constexpr (std::is_same_v<T, float> && lanes >= 4) {
+        if (size > 4 && size < 8) {
+            const hn::CappedTag<T, 4> d4;
+            const auto s = hn::Set(d4, scalar);
+            hn::StoreU(hn::Mul(hn::LoadU(d4, other), s), d4, out);
+            hn::StoreU(hn::Mul(hn::LoadU(d4, other + size - 4), s), d4, out + size - 4);
+            return;
+        }
+    }
+    const auto s = hn::Set(d, scalar);
+    const uint64_t vectors = size / lanes;
+    const uint64_t tail_half = size & (lanes - 1) & (16 / sizeof(T));
+    const uint64_t tail2 = size & (lanes - 1) & 2;
+    const uint64_t tail1 = size & (lanes - 1) & 1;
+    for (uint64_t k = 0; k < vectors; ++k) {
+        hn::StoreU(hn::Mul(hn::LoadU(d, other), s), d, out);
+        other += lanes;
+        out += lanes;
+    }
+    if constexpr (lanes * sizeof(T) > 16) {
+        const hn::CappedTag<T, 16 / sizeof(T)> dh;
+        constexpr size_t half = 16 / sizeof(T);
+        if (tail_half) {
+            hn::StoreU(hn::Mul(hn::LoadU(dh, other), hn::Set(dh, scalar)), dh, out);
+            other += half;
+            out += half;
+        }
+    }
+    if constexpr (std::is_same_v<T, float> && lanes > 2) {
+        if (tail2) {
+            out[0] = other[0] * scalar;
+            out[1] = other[1] * scalar;
+            other += 2;
+            out += 2;
+        }
+    }
+    if (tail1) *out = *other * scalar;
+}
+
+template<typename T>
+FORCE_INLINE T reduce_sum(hn::Vec<Simd<T>> value) {
+    const Simd<T> d;
+#if HWY_TARGET != HWY_SCALAR
+    if constexpr (std::is_same_v<T, float> && vec_batch_lanes<T> == 8) {
+        const hn::Half<Simd<T>> dh;
+        auto sum = hn::Add(hn::LowerHalf(dh, value), hn::UpperHalf(dh, value));
+        sum = hn::Add(sum, hn::Shuffle2301(sum));
+        return hn::GetLane(hn::Add(sum, hn::Shuffle1032(sum)));
+    }
+    else if constexpr (std::is_same_v<T, float> && vec_batch_lanes<T> == 4) {
+        const auto sum = hn::Add(value, hn::Shuffle2301(value));
+        return hn::GetLane(hn::Add(sum, hn::Shuffle1032(sum)));
+    }
+    else
+#endif
+    {
+        return hn::ReduceSum(d, value);
+    }
+}
+
+template<typename T>
+FORCE_INLINE T dot_product(const T* a, const T* b, size_t size) {
+    const Simd<T> d;
+    constexpr size_t n = vec_batch_lanes<T>;
+    auto s0 = hn::Zero(d);
+    size_t k = 0;
+    if constexpr (n > 1) {
+        auto s1 = s0, s2 = s0, s3 = s0;
+        for (; k + 4 * n <= size; k += 4 * n) {
+            s0 = hn::MulAdd(hn::LoadU(d, a + k), hn::LoadU(d, b + k), s0);
+            s1 = hn::MulAdd(hn::LoadU(d, a + k + n), hn::LoadU(d, b + k + n), s1);
+            s2 = hn::MulAdd(hn::LoadU(d, a + k + 2 * n), hn::LoadU(d, b + k + 2 * n), s2);
+            s3 = hn::MulAdd(hn::LoadU(d, a + k + 3 * n), hn::LoadU(d, b + k + 3 * n), s3);
+        }
+        s0 = hn::Add(hn::Add(s0, s1), hn::Add(s2, s3));
+    }
+    for (; k + n <= size; k += n)
+        s0 = hn::MulAdd(hn::LoadU(d, a + k), hn::LoadU(d, b + k), s0);
+    T result = reduce_sum<T>(s0);
+    for (; k < size; ++k) result += a[k] * b[k];
+    return result;
+}
+
+template<typename T>
+FORCE_INLINE void dot_product_pair(const T* weights, const T* a, const T* b, size_t size, T& result_a, T& result_b) {
+    if (vec_batch_lanes<T> == 1 || (HWY_ARCH_ARM && size < 4 * vec_batch_lanes<T>)) {
+        result_a = result_b = T(0);
+        for (size_t k = 0; k < size; ++k) {
+            result_a += weights[k] * a[k];
+            result_b += weights[k] * b[k];
+        }
+        return;
+    }
+    const Simd<T> d;
+    constexpr size_t n = vec_batch_lanes<T>;
+    auto sa = hn::Zero(d), sb = sa;
+    size_t k = 0;
+    for (; k + n <= size; k += n) {
+        const auto w = hn::LoadU(d, weights + k);
+        sa = hn::MulAdd(w, hn::LoadU(d, a + k), sa);
+        sb = hn::MulAdd(w, hn::LoadU(d, b + k), sb);
+    }
+    result_a = reduce_sum<T>(sa);
+    result_b = reduce_sum<T>(sb);
+    for (; k < size; ++k) {
+        result_a += weights[k] * a[k];
+        result_b += weights[k] * b[k];
+    }
+}
+
+template<typename T>
+FORCE_INLINE T dot_product_mult_add(const T* a, const T* b, T* out, T scalar, size_t size) {
+    const Simd<T> d;
+    constexpr size_t n = vec_batch_lanes<T>;
+    auto sum = hn::Zero(d);
+    size_t k = 0;
+    const auto scale = hn::Set(d, scalar);
+    if constexpr (n > 1) {
+        auto s1 = sum, s2 = sum, s3 = sum;
+        for (; k + 4 * n <= size; k += 4 * n) {
+            const auto b0 = hn::LoadU(d, b + k);
+            const auto b1 = hn::LoadU(d, b + k + n);
+            const auto b2 = hn::LoadU(d, b + k + 2 * n);
+            const auto b3 = hn::LoadU(d, b + k + 3 * n);
+            sum = hn::MulAdd(hn::LoadU(d, a + k), b0, sum);
+            s1 = hn::MulAdd(hn::LoadU(d, a + k + n), b1, s1);
+            s2 = hn::MulAdd(hn::LoadU(d, a + k + 2 * n), b2, s2);
+            s3 = hn::MulAdd(hn::LoadU(d, a + k + 3 * n), b3, s3);
+            hn::StoreU(hn::MulAdd(b0, scale, hn::LoadU(d, out + k)), d, out + k);
+            hn::StoreU(hn::MulAdd(b1, scale, hn::LoadU(d, out + k + n)), d, out + k + n);
+            hn::StoreU(hn::MulAdd(b2, scale, hn::LoadU(d, out + k + 2 * n)), d, out + k + 2 * n);
+            hn::StoreU(hn::MulAdd(b3, scale, hn::LoadU(d, out + k + 3 * n)), d, out + k + 3 * n);
+        }
+        sum = hn::Add(hn::Add(sum, s1), hn::Add(s2, s3));
+    }
+    for (; k + n <= size; k += n) {
+        const auto vb = hn::LoadU(d, b + k);
+        sum = hn::MulAdd(hn::LoadU(d, a + k), vb, sum);
+        hn::StoreU(hn::MulAdd(vb, scale, hn::LoadU(d, out + k)), d, out + k);
+    }
+    T result = reduce_sum<T>(sum);
+    for (; k < size; ++k) {
+        result += a[k] * b[k];
+        out[k] += b[k] * scalar;
+    }
+    return result;
+}
+
+template<typename T>
+FORCE_INLINE void vec_add_scaled(T* out, const T* a, const T* b, T scalar, uint64_t size) {
+    const Simd<T> d;
+    uint64_t k = 0;
+    for (; k + hn::Lanes(d) <= size; k += hn::Lanes(d))
+        hn::StoreU(hn::Mul(hn::Add(hn::LoadU(d, a + k), hn::LoadU(d, b + k)), hn::Set(d, scalar)), d, out + k);
+    for (; k < size; ++k) out[k] = (a[k] + b[k]) * scalar;
+}
+
+template<typename T>
+FORCE_INLINE void vec_batch_fill(T* out, T value) { const Simd<T> d; hn::Store(hn::Set(d, value), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_copy(T* out, const T* value) { const Simd<T> d; hn::Store(hn::Load(d, value), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_add(T* out, const T* left, const T* right) { const Simd<T> d; hn::Store(hn::Add(hn::Load(d, left), hn::Load(d, right)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_add_inplace(T* out, const T* value) { vec_batch_add(out, out, value); }
+template<typename T>
+FORCE_INLINE void vec_batch_subtract(T* out, const T* left, const T* right) { const Simd<T> d; hn::Store(hn::Sub(hn::Load(d, left), hn::Load(d, right)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_subtract_inplace(T* out, const T* value) { vec_batch_subtract(out, out, value); }
+template<typename T>
+FORCE_INLINE void vec_batch_multiply(T* out, const T* left, const T* right) { const Simd<T> d; hn::Store(hn::Mul(hn::Load(d, left), hn::Load(d, right)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_multiply_inplace(T* out, const T* value) { vec_batch_multiply(out, out, value); }
+template<typename T>
+FORCE_INLINE void vec_batch_scale(T* out, const T* value, T scalar) { const Simd<T> d; hn::Store(hn::Mul(hn::Load(d, value), hn::Set(d, scalar)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_negate_inplace(T* out) { const Simd<T> d; hn::Store(hn::Neg(hn::Load(d, out)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_multiply_add(T* out, const T* left, const T* right) { const Simd<T> d; hn::Store(hn::MulAdd(hn::Load(d, left), hn::Load(d, right), hn::Load(d, out)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_scaled_add(T* out, const T* value, T scalar) { const Simd<T> d; hn::Store(hn::MulAdd(hn::Load(d, value), hn::Set(d, scalar), hn::Load(d, out)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_multiply_add_scaled(T* out, const T* left, const T* right, T scalar) { const Simd<T> d; hn::Store(hn::MulAdd(hn::Mul(hn::Load(d, left), hn::Load(d, right)), hn::Set(d, scalar), hn::Load(d, out)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_multiply_add3(T* out, const T* first, const T* second, const T* third) { const Simd<T> d; hn::Store(hn::MulAdd(hn::Mul(hn::Load(d, first), hn::Load(d, second)), hn::Load(d, third), hn::Load(d, out)), d, out); }
+template<typename T>
+FORCE_INLINE void vec_batch_subtract_product(T* out, const T* left, const T* right) { const Simd<T> d; hn::Store(hn::NegMulAdd(hn::Load(d, left), hn::Load(d, right), hn::Load(d, out)), d, out); }
+template<typename T>
+FORCE_INLINE bool vec_batch_is_zero(const T* value) { const Simd<T> d; return hn::AllTrue(d, hn::Eq(hn::Load(d, value), hn::Zero(d))); }
+
+}  // namespace HWY_NAMESPACE
+}  // namespace cpsig
+HWY_AFTER_NAMESPACE();
+#endif

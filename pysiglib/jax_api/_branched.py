@@ -30,25 +30,25 @@ from ._common import (
     _displacement_to_path,
 )
 from ._sig import transform_path
-from ..branched_sig import (
+from ..branched.branched_sig import (
     branched_sig as branched_sig_forward,
     branched_sig_combine as branched_sig_combine_forward,
 )
-from ..branched_sig_coef import (
+from ..branched.branched_sig_coef import (
     _branched_coef_data,
     branched_sig_coef as branched_sig_coef_forward,
 )
-from ..branched_log_sig import (
+from ..branched.branched_log_sig import (
     _resolve_branched_log_sig_method,
     branched_log_sig as branched_log_sig_forward,
     branched_log_sig_length,
     branched_sig_to_log_sig as branched_sig_to_log_sig_forward,
 )
-from ..linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
-from ..linear_branched_log_sig import linear_branched_log_sig as linear_branched_log_sig_forward
-from ..branched_sig_join import branched_sig_join as branched_sig_join_forward
-from ..branched_log_sig_join import branched_log_sig_join as branched_log_sig_join_forward
-from ..param_checks import check_type, check_non_neg, check_n_jobs
+from ..branched.linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
+from ..branched.linear_branched_log_sig import linear_branched_log_sig as linear_branched_log_sig_forward
+from ..branched.branched_sig_join import branched_sig_join as branched_sig_join_forward
+from ..branched.branched_log_sig_join import branched_log_sig_join as branched_log_sig_join_forward
+from .._core.param_checks import check_type, check_non_neg, check_n_jobs
 from ._ffi import (
     _augmented_dim,
     ensure_registered,

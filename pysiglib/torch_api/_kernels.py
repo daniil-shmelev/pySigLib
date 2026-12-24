@@ -17,19 +17,19 @@ from typing import Union, Optional
 import numpy as np
 import torch
 
-from ..static_kernels import StaticKernel
-from ..sig_kernel import (
+from ..kernels.static_kernels import StaticKernel
+from ..kernels.sig_kernel import (
     sig_kernel as sig_kernel_forward,
     sig_kernel_gram as sig_kernel_gram_forward,
     _should_save_kernel_grid,
     _safe_normalize,
 )
-from ..sig_kernel_backprop import sig_kernel_backprop, sig_kernel_gram_backprop
-from ..branched_sig_kernel import (
+from ..kernels.sig_kernel_backprop import sig_kernel_backprop, sig_kernel_gram_backprop
+from ..kernels.branched_sig_kernel import (
     branched_sig_kernel as branched_sig_kernel_forward,
     branched_sig_kernel_gram as branched_sig_kernel_gram_forward,
 )
-from ..branched_sig_kernel_backprop import (
+from ..kernels.branched_sig_kernel_backprop import (
     branched_sig_kernel_backprop,
     branched_sig_kernel_gram_backprop,
 )

@@ -23,10 +23,10 @@ except ModuleNotFoundError as exc:
         "pysiglib.jax_api requires JAX. Install jax/jaxlib before importing this module."
     ) from exc
 
-from ..branched_sig import branched_sig_length
-from ..data_handlers import _infer_correction_degree
-from ..param_checks import check_type, check_non_neg
-from ..sig_length import sig_length as _sig_length
+from ..branched.branched_sig import branched_sig_length
+from .._core.data_handlers import _infer_correction_degree
+from .._core.param_checks import check_type, check_non_neg
+from ..basis.sig_length import sig_length as _sig_length
 from ._ffi import _augmented_dim
 
 

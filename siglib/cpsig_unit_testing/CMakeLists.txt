@@ -27,7 +27,7 @@ set(_pysiglib_cpsig_test_sources
     cp_test_c_abi_coverage.cpp
 )
 if(NOT PYSIGLIB_CPSIG_PREBUILT_LIBRARY)
-    list(APPEND _pysiglib_cpsig_test_sources ../cpsig/cp_utils.cpp)
+    list(APPEND _pysiglib_cpsig_test_sources ../cpsig/common/cp_utils.cpp)
 endif()
 add_executable(cpsig_tests ${_pysiglib_cpsig_test_sources})
 

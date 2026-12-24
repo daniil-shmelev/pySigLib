@@ -28,16 +28,16 @@ from ._common import (
     _prepare_correction_jax,
 )
 from ._sig import sig, transform_path
-from ..log_sig import (
+from ..log_sig.log_sig import (
     sig_to_log_sig as sig_to_log_sig_forward,
     log_sig as log_sig_forward,
 )
-from ..logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
-from ..log_sig_combine import log_sig_combine as log_sig_combine_forward
-from ..log_sig_join import log_sig_join as log_sig_join_forward
-from ..linear_log_sig import linear_log_sig as linear_log_sig_forward, _linear_log_sig_length
-from ..param_checks import check_type, check_non_neg, check_n_jobs
-from ..sig_length import log_sig_length as _log_sig_length
+from ..log_sig.logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
+from ..log_sig.log_sig_combine import log_sig_combine as log_sig_combine_forward
+from ..log_sig.log_sig_join import log_sig_join as log_sig_join_forward
+from ..log_sig.linear_log_sig import linear_log_sig as linear_log_sig_forward, _linear_log_sig_length
+from .._core.param_checks import check_type, check_non_neg, check_n_jobs
+from ..basis.sig_length import log_sig_length as _log_sig_length
 from ._ffi import (
     _augmented_dim,
     ensure_registered,

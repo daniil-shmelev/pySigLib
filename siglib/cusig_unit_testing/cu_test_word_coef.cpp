@@ -16,7 +16,7 @@
 #include <gtest/gtest.h>
 #include <cuda_runtime.h>
 #include "cusig.h"
-#include "cu_runtime_utils.h"
+#include "common/cu_runtime_utils.h"
 #include <algorithm>
 #include <cmath>
 #include <random>
