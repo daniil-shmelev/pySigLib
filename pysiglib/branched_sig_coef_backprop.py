@@ -24,7 +24,7 @@ from .data_handlers import (
     CorrectionInputHandler, MultipleSigInputHandler, PathInputHandler,
     PathOutputHandler, check_handlers_compatible, call_cuda,
 )
-from .dtypes import CPSIG_BRANCHED_SIG_COEF_BACKPROP, CUSIG_BRANCHED_SIG_COEF_BACKPROP
+from .load_siglib import CPSIG_BRANCHED_SIG_COEF_BACKPROP, CUSIG_BRANCHED_SIG_COEF_BACKPROP
 from .error_codes import err_msg
 from .param_checks import check_n_jobs, check_type
 
@@ -137,7 +137,7 @@ def branched_sig_coef_backprop(
             correction_data.batch_stride, correction_data.segment_stride,
         )
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_coef_backprop: "
             + err_msg(err_code, result.device))
     return result.data

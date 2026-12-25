@@ -30,12 +30,12 @@ from .data_handlers import (
     check_handlers_compatible,
     call_cuda,
 )
-from .dtypes import (
+from .dtypes import DTYPES
+from .load_siglib import (
     CPSIG_BRANCHED_SIG_KERNEL_BACKPROP,
     CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
     CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
     CUSIG_BRANCHED_SIG_KERNEL_BACKPROP,
-    DTYPES,
 )
 from .error_codes import err_msg
 from .param_checks import check_non_neg, check_n_jobs, check_type, dyadic_grid_length
@@ -81,7 +81,7 @@ def branched_gram_deriv(
             data.batch_size, data.dimension, data.length[0], data.length[1],
             depth, dyadic_order_1, dyadic_order_2, return_grid)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_kernel_backprop: "
             + err_msg(err_code, result.device))
     return torch.as_tensor(result.data)

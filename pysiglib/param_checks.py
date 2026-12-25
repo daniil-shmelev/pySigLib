@@ -158,12 +158,3 @@ def check_word_or_word_list(param, max_val, param_name):
         raise type(e)("Error processing words: " + str(e)) from e
 
     raise TypeError(param_name + " must be a tuple of integers or a list of tuples of integers.")
-
-
-def prepend_scalar(arr, value):
-    """Prepend a scalar value (0 or 1) along the last axis. Works with numpy and torch."""
-    if isinstance(arr, np.ndarray):
-        fill = np.full((*arr.shape[:-1], 1), value, dtype=arr.dtype)
-        return np.concatenate([fill, arr], axis=-1)
-    fill = torch.full((*arr.shape[:-1], 1), value, dtype=arr.dtype, device=arr.device)
-    return torch.cat([fill, arr], dim=-1)

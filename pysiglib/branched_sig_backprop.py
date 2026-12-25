@@ -20,10 +20,12 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import (CPSIG_BRANCHED_SIG_BACKPROP,
-                     CPSIG_BRANCHED_SIG_COMBINE_BACKPROP,
-                     CUSIG_BRANCHED_SIG_BACKPROP,
-                     CUSIG_BRANCHED_SIG_COMBINE_BACKPROP)
+from .load_siglib import (
+    CPSIG_BRANCHED_SIG_BACKPROP,
+    CPSIG_BRANCHED_SIG_COMBINE_BACKPROP,
+    CUSIG_BRANCHED_SIG_BACKPROP,
+    CUSIG_BRANCHED_SIG_COMBINE_BACKPROP,
+)
 from .data_handlers import (
     PathInputHandler, PathOutputHandler, MultipleSigInputHandler,
     SigOutputHandler, CorrectionInputHandler, check_handlers_compatible, call_cuda,
@@ -150,7 +152,7 @@ def branched_sig_backprop(
             correction_data.data_ptr, correction_data.length,
             correction_data.batch_stride, correction_data.segment_stride)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_backprop: "
             + err_msg(err_code, result.device))
     return result.data
@@ -218,7 +220,7 @@ def branched_sig_combine_backprop(
             result1.data_ptr, result2.data_ptr,
             data.batch_size, dimension, degree, planar, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_combine_backprop: "
             + err_msg(err_code, result1.device))
     return result1.data, result2.data

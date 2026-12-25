@@ -21,7 +21,7 @@ import torch
 from .data_handlers import PathOutputHandler, PathInputHandler, call_cuda
 from .param_checks import check_type, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import CPSIG_TRANSFORM_PATH_BACKPROP, CUSIG_TRANSFORM_PATH_BACKPROP
+from .load_siglib import CPSIG_TRANSFORM_PATH_BACKPROP, CUSIG_TRANSFORM_PATH_BACKPROP
 
 def transform_path_backprop(
     derivs : Union[np.ndarray, torch.Tensor],
@@ -100,7 +100,7 @@ def transform_path_backprop(
             data.data_ptr, result.data_ptr, data.batch_size, dimension, length,
             time_aug, lead_lag, end_time)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.transform_path_backprop: "
             + err_msg(err_code, result.device))
     return result.data

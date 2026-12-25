@@ -21,9 +21,12 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_log_sig_method, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import (CPSIG_SIG_TO_LOG_SIG,
-                     CUSIG_SIG_TO_LOG_SIG,
-                     CPSIG_LOG_SIG_FROM_PATH, CUSIG_LOG_SIG_FROM_PATH)
+from .load_siglib import (
+    CPSIG_SIG_TO_LOG_SIG,
+    CUSIG_SIG_TO_LOG_SIG,
+    CPSIG_LOG_SIG_FROM_PATH,
+    CUSIG_LOG_SIG_FROM_PATH,
+)
 from .sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
 from .sig import sig
 from .data_handlers import SigOutputHandler, SigInputHandler, PathInputHandler, CorrectionInputHandler, call_cuda
@@ -81,13 +84,13 @@ def set_cache_dir(
 
     err_code = CPSIG.set_cache_dir(dir.encode("utf-8"))
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.set_cache_dir: " + err_msg(err_code, "cpu"))
 
     if BUILT_WITH_CUDA:
         err_code = CUSIG.set_cache_dir_cuda(dir.encode("utf-8"))
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.set_cache_dir (CUDA): "
                 + err_msg(err_code, "cuda"))
 
@@ -176,14 +179,14 @@ def prepare_log_sig(
         )
 
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_log_sig: "
                 + err_msg(err_code, "cpu"))
 
     if BUILT_WITH_CUDA and device in ("cuda", "both"):
         err_code = CUSIG.prepare_log_sig_cuda(aug_dimension, degree, method, use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_log_sig (CUDA): "
                 + err_msg(err_code, "cuda"))
 
@@ -227,14 +230,14 @@ def clear_cache(
     if device in ("cpu", "both"):
         err_code = CPSIG.clear_cache(use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.clear_cache: "
                 + err_msg(err_code, "cpu"))
 
     if BUILT_WITH_CUDA and device in ("cuda", "both"):
         err_code = CUSIG.clear_cache_cuda(use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.clear_cache (CUDA): "
                 + err_msg(err_code, "cuda"))
 
@@ -324,7 +327,7 @@ def sig_to_log_sig(
             data.data_ptr, result.data_ptr, data.batch_size,
             aug_dimension, degree, method, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_to_log_sig: "
             + err_msg(err_code, result.device))
     return result.data
@@ -461,7 +464,7 @@ def log_sig(
                 data.data_ptr, result.data_ptr, data.batch_size,
                 data.data_length, aug_dim, degree)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.log_sig (method=3): "
                 + err_msg(err_code, result.device))
         return result.data

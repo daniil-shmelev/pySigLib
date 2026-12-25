@@ -20,8 +20,7 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import (CPSIG_LOGSIG_TO_SIG,
-                     CUSIG_LOGSIG_TO_SIG)
+from .load_siglib import CPSIG_LOGSIG_TO_SIG, CUSIG_LOGSIG_TO_SIG
 from .sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
 from .data_handlers import SigOutputHandler, SigInputHandler, call_cuda
 
@@ -121,7 +120,7 @@ def logsig_to_sig(
             data.data_ptr, result.data_ptr, data.batch_size,
             aug_dimension, degree, method, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.logsig_to_sig: "
             + err_msg(err_code, result.device))
     return result.data

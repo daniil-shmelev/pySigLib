@@ -20,7 +20,8 @@ import torch
 
 import pysiglib
 import pysiglib.torch_api as pt
-from pysiglib.dtypes import CUSIG_SIG_KERNEL_PATHS, CUSIG_SIG_KERNEL_PATHS_BACKPROP, DTYPES
+from pysiglib.dtypes import DTYPES
+from pysiglib.load_siglib import CUSIG_SIG_KERNEL_PATHS, CUSIG_SIG_KERNEL_PATHS_BACKPROP
 
 
 pytestmark = pytest.mark.skipif(

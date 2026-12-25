@@ -20,7 +20,12 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import CPSIG_LOG_SIG_COMBINE, CUSIG_LOG_SIG_COMBINE, CPSIG_LOG_SIG_COMBINE_BACKPROP, CUSIG_LOG_SIG_COMBINE_BACKPROP
+from .load_siglib import (
+    CPSIG_LOG_SIG_COMBINE,
+    CUSIG_LOG_SIG_COMBINE,
+    CPSIG_LOG_SIG_COMBINE_BACKPROP,
+    CUSIG_LOG_SIG_COMBINE_BACKPROP,
+)
 from .sig_length import log_sig_length, aug_dim
 from .data_handlers import MultipleSigInputHandler, SigOutputHandler, call_cuda
 
@@ -100,7 +105,7 @@ def log_sig_combine(
             data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
             data.batch_size, aug_dimension, degree)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.log_sig_combine: "
             + err_msg(err_code, result.device))
     return result.data
@@ -172,7 +177,7 @@ def log_sig_combine_backprop(
             data.sig_ptr[0], data.sig_ptr[1],
             data.batch_size, aug_dimension, degree)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.log_sig_combine_backprop: "
             + err_msg(err_code, result1.device))
     return result1.data, result2.data

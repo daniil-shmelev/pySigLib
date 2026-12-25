@@ -22,6 +22,17 @@ import torch
 from .transform_path import transform_path
 from .param_checks import check_type, parse_dyadic_order, dyadic_grid_length, check_n_jobs
 from .error_codes import err_msg
+from .dtypes import DTYPES
+from .load_siglib import (
+    CPSIG_SIG_KERNEL_POLY,
+    CPSIG_SIG_KERNEL,
+    CPSIG_SIG_KERNEL_PATHS,
+    CUSIG_SIG_KERNEL_POLY,
+    CUSIG_SIG_KERNEL,
+    CUSIG_SIG_KERNEL_PATHS,
+)
+from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
+from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
 
 
 def _ensure_3d(t):
@@ -86,17 +97,6 @@ def _safe_normalize(result, k1, k2, func_name, stacklevel=2):
         warnings.warn(func_name + ": " + _NORMALIZE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
     safe = torch.sqrt(torch.clamp(denom, min=1e-30))
     return torch.where(bad, float('nan'), result / safe)
-from .dtypes import (
-    CPSIG_SIG_KERNEL_POLY,
-    CPSIG_SIG_KERNEL,
-    CPSIG_SIG_KERNEL_PATHS,
-    CUSIG_SIG_KERNEL_POLY,
-    CUSIG_SIG_KERNEL,
-    CUSIG_SIG_KERNEL_PATHS,
-    DTYPES,
-)
-from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
-from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
 
 
 _AUTO_GRAM_BUDGET_BYTES = 128 << 20
@@ -427,7 +427,7 @@ def sig_kernel(
                 data.length[0], data.length[1],
                 dyadic_order_1, dyadic_order_2, return_grid)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_kernel: "
             + err_msg(err_code, result.device))
 
@@ -656,7 +656,7 @@ def sig_kernel_gram(
                         p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
                         do1, do2, k_type, k_param)
                 if err_code:
-                    raise Exception("Error in pysiglib.sig_kernel_gram: " + err_msg(err_code, data.device))
+                    raise RuntimeError("Error in pysiglib.sig_kernel_gram: " + err_msg(err_code, data.device))
                 _warn_if_non_finite(res, stacklevel=2)
                 if normalize:
                     d1 = sig_kernel(p1_arr, p1_arr, dyadic_order=dyadic_order, method=method,

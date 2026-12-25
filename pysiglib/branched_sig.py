@@ -21,8 +21,12 @@ import torch
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
 from .sig_length import aug_dim
-from .dtypes import (CPSIG_BRANCHED_SIG, CPSIG_BRANCHED_SIG_COMBINE,
-                     CUSIG_BRANCHED_SIG, CUSIG_BRANCHED_SIG_COMBINE)
+from .load_siglib import (
+    CPSIG_BRANCHED_SIG,
+    CPSIG_BRANCHED_SIG_COMBINE,
+    CUSIG_BRANCHED_SIG,
+    CUSIG_BRANCHED_SIG_COMBINE,
+)
 from .data_handlers import PathInputHandler, SigOutputHandler, MultipleSigInputHandler, CorrectionInputHandler, call_cuda
 from .load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
 
@@ -85,7 +89,7 @@ def prepare_branched_sig(
         err_code = CPSIG.prepare_branched_sig(
             aug_dimension, degree, planar, use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_branched_sig: "
                 + err_msg(err_code, "cpu"))
 
@@ -93,7 +97,7 @@ def prepare_branched_sig(
         err_code = CUSIG.prepare_branched_sig_cuda(
             aug_dimension, degree, planar, use_disk)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.prepare_branched_sig (CUDA): "
                 + err_msg(err_code, "cuda"))
 
@@ -288,7 +292,7 @@ def branched_sig(
             correction_data.data_ptr, correction_data.length,
             correction_data.batch_stride, correction_data.segment_stride)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig: "
             + err_msg(err_code, result.device))
     return result.data
@@ -346,7 +350,7 @@ def branched_sig_combine(
             data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
             data.batch_size, dimension, degree, planar, scalar_term)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_combine: "
             + err_msg(err_code, result.device))
     return result.data

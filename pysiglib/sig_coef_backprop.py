@@ -20,7 +20,7 @@ import torch
 
 from .param_checks import check_word_or_word_list, check_type, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import CPSIG_SIG_COEF_BACKPROP, CUSIG_SIG_COEF_BACKPROP
+from .load_siglib import CPSIG_SIG_COEF_BACKPROP, CUSIG_SIG_COEF_BACKPROP
 from .sig_coef import _check_coef_method, _pack_words
 from .data_handlers import (
     PathInputHandler, MultipleSigInputHandler, PathOutputHandler,
@@ -162,7 +162,7 @@ def sig_coef_backprop(
             data.time_aug, data.lead_lag, data.end_time, method_code)
     del degrees_arr, multi_indices_arr
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_coef_backprop: "
             + err_msg(err_code, result.device))
     return result.data

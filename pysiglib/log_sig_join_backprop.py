@@ -20,7 +20,7 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_n_jobs
 from .error_codes import err_msg
-from .dtypes import CPSIG_LOG_SIG_JOIN_BACKPROP, CUSIG_LOG_SIG_JOIN_BACKPROP
+from .load_siglib import CPSIG_LOG_SIG_JOIN_BACKPROP, CUSIG_LOG_SIG_JOIN_BACKPROP
 from .sig_length import log_sig_length
 from .data_handlers import (
     SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
@@ -126,7 +126,7 @@ def log_sig_join_backprop(
             logsig_data.data_ptr, disp_data.data_ptr,
             d_out_data.batch_size, dimension, degree)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.log_sig_join_backprop: "
             + err_msg(err_code, d_logsig.device))
     return d_logsig.data, d_disp.data

@@ -29,12 +29,12 @@ from .sig_kernel import (
 )
 from .param_checks import check_type, check_n_jobs, dyadic_grid_length
 from .error_codes import err_msg
-from .dtypes import (
+from .dtypes import DTYPES
+from .load_siglib import (
     CPSIG_SIG_KERNEL,
     CPSIG_SIG_KERNEL_POLY_BACKPROP,
     CPSIG_SIG_KERNEL_BACKPROP,
     CPSIG_SIG_KERNEL_PATHS_BACKPROP,
-    DTYPES,
     CUSIG_SIG_KERNEL,
     CUSIG_SIG_KERNEL_POLY_BACKPROP,
     CUSIG_SIG_KERNEL_BACKPROP,
@@ -72,7 +72,7 @@ def _fused_sig_kernel_paths_backprop(
             p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
             do1, do2, k_type, k_param)
     if err_code:
-        raise Exception("Error in pysiglib." + func_name + ": " + err_msg(err_code, device))
+        raise RuntimeError("Error in pysiglib." + func_name + ": " + err_msg(err_code, device))
     if lead_lag or time_aug:
         ld = transform_path_backprop(ld, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if left_deriv else None
         rd = transform_path_backprop(rd, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if right_deriv else None
@@ -121,7 +121,7 @@ def gram_deriv(
             data.batch_size, data.dimension, data.length[0], data.length[1],
             dyadic_order_1, dyadic_order_2, return_grid)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.sig_kernel_backprop: "
             + err_msg(err_code, result.device))
     return torch.as_tensor(result.data)
@@ -394,7 +394,7 @@ def sig_kernel_backprop(
                 gram_ptr, k_grid_out.data_ptr, data.batch_size, data.dimension,
                 data.length[0], data.length[1], dyadic_order_1, dyadic_order_2, True)
         if err_code:
-            raise Exception(
+            raise RuntimeError(
                 "Error in pysiglib.sig_kernel_backprop: "
                 + err_msg(err_code, data.device))
         k_grid_data = k_grid_out

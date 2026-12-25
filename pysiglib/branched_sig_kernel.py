@@ -21,12 +21,12 @@ import numpy as np
 import torch
 
 from .data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
-from .dtypes import (
+from .dtypes import DTYPES
+from .load_siglib import (
     CPSIG_BRANCHED_SIG_KERNEL,
     CPSIG_BRANCHED_SIG_KERNEL_POLY,
     CUSIG_BRANCHED_SIG_KERNEL_POLY,
     CUSIG_BRANCHED_SIG_KERNEL,
-    DTYPES,
 )
 from .error_codes import err_msg
 from .param_checks import (
@@ -175,7 +175,7 @@ def branched_sig_kernel(
             data.length[0], data.length[1], depth,
             dyadic_order_1, dyadic_order_2, return_grid)
     if err_code:
-        raise Exception(
+        raise RuntimeError(
             "Error in pysiglib.branched_sig_kernel: "
             + err_msg(err_code, result.device))
 
