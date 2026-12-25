@@ -20,4 +20,4 @@
 #   - docs/conf.py (Sphinx release tag)
 #   - _pin_provider.py (dynamic wheel dependency pins)
 #   - pysiglib/load_siglib.py (runtime ABI guard)
-__version__ = "4.2.0"
+__version__ = "4.3.0"
