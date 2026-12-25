@@ -20,7 +20,10 @@ import numpy as np
 import torch
 
 from ..sig.transform_path import transform_path
-from .._core.param_checks import check_type, parse_dyadic_order, dyadic_grid_length, check_n_jobs
+from .._core.param_checks import (
+    check_type, parse_dyadic_order, dyadic_grid_length, check_n_jobs,
+    should_check_cuda_warnings,
+)
 from .._core.error_codes import err_msg
 from .._core.dtypes import DTYPES
 from ..load_siglib import (
@@ -115,7 +118,7 @@ def _safe_normalize(result, k1, k2, func_name, stacklevel=2):
             warnings.warn(func_name + ": " + _NORMALIZE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
         return np.where(bad, np.nan, result / np.sqrt(np.maximum(denom, 1e-30)))
     bad = denom <= 0
-    if bad.any():
+    if should_check_cuda_warnings(bad) and bad.any():
         warnings.warn(func_name + ": " + _NORMALIZE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
     safe = torch.sqrt(torch.clamp(denom, min=1e-30))
     return torch.where(bad, float('nan'), result / safe)
@@ -167,6 +170,8 @@ def _has_non_finite(arr):
         return not np.isfinite(arr).all()
     if arr.device.type == "cpu":
         return not np.isfinite(arr.detach().numpy()).all()
+    if not should_check_cuda_warnings(arr):
+        return False
     return not torch.isfinite(arr).all().item()
 
 
@@ -175,6 +180,8 @@ def _has_negative(arr):
         return bool((arr < 0).any())
     if arr.device.type == "cpu":
         return bool((arr.detach().numpy() < 0).any())
+    if not should_check_cuda_warnings(arr):
+        return False
     return (arr < 0).any().item()
 
 

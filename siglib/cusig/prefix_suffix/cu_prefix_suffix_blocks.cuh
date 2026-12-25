@@ -198,6 +198,5 @@ bool blocked(const T* path, const T* seed, T* out, const Layout& l, int device, 
             CUDA_CHECK(cudaGetLastError());
         }
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
     return true;
 }

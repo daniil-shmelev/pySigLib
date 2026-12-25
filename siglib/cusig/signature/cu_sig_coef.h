@@ -87,10 +87,10 @@ struct SigCoefCudaWorkspace {
 		return true;
 	}
 
-	uint64_t* acquire_meta(uint64_t elements, cudaStream_t stream) {
+	uint64_t* acquire_meta(uint64_t elements, CudaStreamFence& fence) {
 		if (elements > (512u << 10)) return nullptr;
 		if (elements > meta_capacity) {
-			if (meta_device.get()) { (void)cudaStreamSynchronize(stream); release_meta(); }
+			if (meta_device.get()) { fence.sync_before_free(); release_meta(); }
 			const uint64_t alloc_elems = std::max<uint64_t>(elements, 1024);
 			void* ptr = nullptr;
 			const auto st = cudaMalloc(&ptr, alloc_elems * sizeof(uint64_t));
@@ -102,10 +102,10 @@ struct SigCoefCudaWorkspace {
 		return meta_device.get();
 	}
 
-	void* small_scratch(uint64_t bytes, cudaStream_t stream) {
+	void* small_scratch(uint64_t bytes, CudaStreamFence& fence) {
 		if (bytes > (4u << 20)) return nullptr;
 		if (bytes > scratch_bytes) {
-			if (scratch.get()) { (void)cudaStreamSynchronize(stream); release_scratch(); }
+			if (scratch.get()) { fence.sync_before_free(); release_scratch(); }
 			void* ptr = nullptr;
 			const auto st = cudaMalloc(&ptr, bytes);
 			if (st == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return nullptr; }
@@ -135,4 +135,4 @@ template<class T, bool Backward>
 bool prefix_suffix_coef_cuda(const T* path, T* out, const T* coefs, const T* seeds, const uint64_t* indices,
 	const uint64_t* degrees, const uint64_t* metadata, uint64_t count, uint64_t batch, uint64_t dimension,
 	uint64_t length, uint64_t width, bool prefixes, bool time_aug, bool lead_lag, T end_time,
-	SigCoefCudaWorkspace& ws, cudaStream_t stream);
+	SigCoefCudaWorkspace& ws, CudaStreamFence& fence, cudaStream_t stream);

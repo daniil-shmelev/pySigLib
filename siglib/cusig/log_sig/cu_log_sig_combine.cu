@@ -240,11 +240,12 @@ void log_sig_combine_cuda_(
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (degree < 2) {
 		uint64_t total = batch_size * m;
 		unsigned int threads = 256;
 		unsigned int blocks = make_cuda_1d_grid(total, threads);
-		batch_log_sig_add_kernel_<T><<<blocks, threads>>>(log_sig1, log_sig2, out, total);
+		batch_log_sig_add_kernel_<T><<<blocks, threads, 0, stream>>>(log_sig1, log_sig2, out, total);
 		check_cuda_kernel_launch();
 		return;
 	}
@@ -262,8 +263,8 @@ void log_sig_combine_cuda_(
 	uint64_t chunk_size = std::min(
 		std::min(batch_size, max_batch), CUDA_GRID_X_LIMIT);
 
-	CudaBuf<T> d_memo(checked_cuda_size_mul(
-		chunk_size, memo_row_bytes, "log_sig_combine_cuda"));
+	StreamCudaBuf<T> d_memo(checked_cuda_size_mul(
+		chunk_size, memo_row_bytes, "log_sig_combine_cuda"), stream);
 
 	unsigned int threads = static_cast<unsigned int>(std::min(static_cast<uint64_t>(256), m));
 	threads = ((threads + 31) / 32) * 32;
@@ -281,7 +282,7 @@ void log_sig_combine_cuda_(
 				batch_log_sig_combine_kernel_<
 					T, use_balanced_rows, use_shared_operands><<<
 					static_cast<unsigned int>(current_batch), threads,
-					use_shared_operands ? shared_size : 0>>>(
+					use_shared_operands ? shared_size : 0, stream>>>(
 					log_sig1 + offset * m, log_sig2 + offset * m,
 					out + offset * m, d_memo.get(),
 					cache.d_bch_operations,
@@ -462,14 +463,15 @@ void log_sig_combine_backprop_cuda_(
 	if (batch_size == 0)
 		return;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (degree < 2) {
 		// d_ls1 = d_out, d_ls2 = d_out
 		const size_t copy_bytes = checked_cuda_size_mul(
 			checked_cuda_size_mul(batch_size, m, "log_sig_combine_backprop_cuda"),
 			sizeof(T),
 			"log_sig_combine_backprop_cuda");
-		CUDA_CHECK(cudaMemcpy(d_ls1, d_out, copy_bytes, cudaMemcpyDeviceToDevice));
-		CUDA_CHECK(cudaMemcpy(d_ls2, d_out, copy_bytes, cudaMemcpyDeviceToDevice));
+		CUDA_CHECK(cudaMemcpyAsync(d_ls1, d_out, copy_bytes, cudaMemcpyDeviceToDevice, stream));
+		CUDA_CHECK(cudaMemcpyAsync(d_ls2, d_out, copy_bytes, cudaMemcpyDeviceToDevice, stream));
 		return;
 	}
 
@@ -483,6 +485,7 @@ void log_sig_combine_backprop_cuda_(
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
 	std::lock_guard<std::mutex> lock(s_bp_workspaces.mutex);
+	DeviceWorkspacePool<GrowableCudaBuf>::ScopedStreamLease lease(s_bp_workspaces, device, stream);
 	auto& ws = s_bp_workspaces.devices[device];
 
 	if (needed_bytes > ws.bytes) {
@@ -494,6 +497,7 @@ void log_sig_combine_backprop_cuda_(
 		const uint64_t alloc_batch = std::min(batch_size, max_batch);
 		const size_t alloc_bytes = checked_cuda_size_mul(
 			alloc_batch, row_bytes, "log_sig_combine_backprop_cuda");
+		if (alloc_bytes > ws.bytes) lease.sync_before_free();
 		ws.ensure(alloc_bytes);
 	}
 
@@ -516,7 +520,7 @@ void log_sig_combine_backprop_cuda_(
 		uint64_t current_batch = std::min(chunk_size, batch_size - offset);
 
 		if (use_shmem) {
-			batch_log_sig_combine_backprop_kernel_<T, true><<<static_cast<unsigned int>(current_batch), threads, shared_size>>>(
+			batch_log_sig_combine_backprop_kernel_<T, true><<<static_cast<unsigned int>(current_batch), threads, shared_size, stream>>>(
 				d_out + offset * m,
 				d_ls1 + offset * m,
 				d_ls2 + offset * m,
@@ -528,7 +532,7 @@ void log_sig_combine_backprop_cuda_(
 				m, m2
 			);
 		} else {
-			batch_log_sig_combine_backprop_kernel_<T, false><<<static_cast<unsigned int>(current_batch), threads>>>(
+			batch_log_sig_combine_backprop_kernel_<T, false><<<static_cast<unsigned int>(current_batch), threads, 0, stream>>>(
 				d_out + offset * m,
 				d_ls1 + offset * m,
 				d_ls2 + offset * m,
@@ -655,6 +659,7 @@ void log_sig_from_path_cuda_(
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (degree < 2) {
 		unsigned int threads = static_cast<unsigned int>(std::min(static_cast<uint64_t>(256), m));
 		threads = ((threads + 31) / 32) * 32;
@@ -663,7 +668,7 @@ void log_sig_from_path_cuda_(
 			const uint64_t current_batch = std::min(
 				CUDA_GRID_X_LIMIT, batch_size - offset);
 			batch_log_sig_from_path_deg1_kernel_<T><<<
-				static_cast<unsigned int>(current_batch), threads>>>(
+				static_cast<unsigned int>(current_batch), threads, 0, stream>>>(
 					path + offset * length * dimension,
 					out + offset * m, m, length, dimension
 				);
@@ -686,7 +691,7 @@ void log_sig_from_path_cuda_(
 			[&](const T* chunk_path, T* chunk_out, T* workspace,
 				uint64_t count, uint64_t) {
 				const dim3 grid = make_cuda_batch_grid_chunk(1, (count + 7) / 8, 0).grid;
-				batch_log_sig_from_path_grouped_kernel_<T><<<grid, 32, 8 * shared_size>>>(
+				batch_log_sig_from_path_grouped_kernel_<T><<<grid, 32, 8 * shared_size, stream>>>(
 					chunk_path, chunk_out, workspace, cache.d_bch_operations,
 					cache.d_linear_range, cache.commutator_view(), cache.linear_forward,
 					m, m2, length, dimension, count);
@@ -1053,10 +1058,11 @@ void log_sig_from_path_backprop_cuda_(
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (degree < 2) {
 		// Forward: out[k] = path[last][k] - path[first][k]
 		// Backward: d_path[last][k] = +d_out[k], d_path[first][k] = -d_out[k], rest = 0
-		cudaMemset(d_path, 0, batch_size * length * dimension * sizeof(T));
+		CUDA_CHECK(cudaMemsetAsync(d_path, 0, batch_size * length * dimension * sizeof(T), stream));
 		unsigned int deg1_threads = static_cast<unsigned int>(std::min(static_cast<uint64_t>(256), m));
 		deg1_threads = ((deg1_threads + 31) / 32) * 32;
 		if (deg1_threads < 32) deg1_threads = 32;
@@ -1064,7 +1070,7 @@ void log_sig_from_path_backprop_cuda_(
 			const uint64_t current_batch = std::min(
 				CUDA_GRID_X_LIMIT, batch_size - offset);
 			batch_log_sig_from_path_deg1_backprop_kernel_<T><<<
-				static_cast<unsigned int>(current_batch), deg1_threads>>>(
+				static_cast<unsigned int>(current_batch), deg1_threads, 0, stream>>>(
 					d_out + offset * m,
 					d_path + offset * length * dimension,
 					m, length, dimension
@@ -1157,13 +1163,13 @@ void log_sig_from_path_backprop_cuda_(
 
 #define LAUNCH_LOG_SIG_PATH_BACKPROP(USE_RANGE, SAVE_STATES, USE_REVERSE, RANGE_PTR, A_PTR, A_IDX) do { \
 	if (use_shared_operands) { \
-		batch_log_sig_from_path_backprop_kernel_<T, USE_RANGE, SAVE_STATES, USE_REVERSE, true><<<static_cast<unsigned int>(current_batch), threads, shared_size>>>( \
+		batch_log_sig_from_path_backprop_kernel_<T, USE_RANGE, SAVE_STATES, USE_REVERSE, true><<<static_cast<unsigned int>(current_batch), threads, shared_size, stream>>>( \
 			d_out + offset * m, d_path + offset * path_stride, path + offset * path_stride, workspace.get(), \
 			cache.d_bch_operations, RANGE_PTR, commutator, cache.linear_forward, \
 			cache.d_comm_a_ptr, cache.d_comm_a_k, cache.d_comm_a_partner, cache.d_comm_a_signed_c, \
 			A_PTR, A_IDX, m, m2, length, dimension); \
 	} else { \
-		batch_log_sig_from_path_backprop_kernel_<T, USE_RANGE, SAVE_STATES, USE_REVERSE, false><<<static_cast<unsigned int>(current_batch), threads, 0>>>( \
+		batch_log_sig_from_path_backprop_kernel_<T, USE_RANGE, SAVE_STATES, USE_REVERSE, false><<<static_cast<unsigned int>(current_batch), threads, 0, stream>>>( \
 			d_out + offset * m, d_path + offset * path_stride, path + offset * path_stride, workspace.get(), \
 			cache.d_bch_operations, RANGE_PTR, commutator, cache.linear_forward, \
 			cache.d_comm_a_ptr, cache.d_comm_a_k, cache.d_comm_a_partner, cache.d_comm_a_signed_c, \
@@ -1233,13 +1239,14 @@ void log_sig_join_cuda_(
 	const size_t disp_row_bytes = checked_cuda_size_mul(dimension, sizeof(T), "log_sig_join_cuda");
 	const size_t linear_bytes = checked_cuda_size_mul(batch_size, row_bytes, "log_sig_join_cuda");
 
-	CudaBuf<T> d_linear(linear_bytes);
-	CUDA_CHECK(cudaMemset(d_linear.get(), 0, linear_bytes));
-	CUDA_CHECK(cudaMemcpy2D(
+	const cudaStream_t stream = cusig_active_stream();
+	StreamCudaBuf<T> d_linear(linear_bytes, stream);
+	CUDA_CHECK(cudaMemsetAsync(d_linear.get(), 0, linear_bytes, stream));
+	CUDA_CHECK(cudaMemcpy2DAsync(
 		d_linear.get(), row_bytes,
 		displacement, disp_row_bytes,
 		disp_row_bytes, batch_size,
-		cudaMemcpyDeviceToDevice));
+		cudaMemcpyDeviceToDevice, stream));
 	log_sig_combine_cuda_<T>(log_sig, d_linear.get(), out, batch_size, dimension, degree);
 }
 
@@ -1271,24 +1278,25 @@ void log_sig_join_backprop_cuda_(
 	const size_t disp_row_bytes = checked_cuda_size_mul(dimension, sizeof(T), "log_sig_join_backprop_cuda");
 	const size_t linear_bytes = checked_cuda_size_mul(batch_size, row_bytes, "log_sig_join_backprop_cuda");
 
-	CudaBuf<T> d_linear(linear_bytes);
-	CUDA_CHECK(cudaMemset(d_linear.get(), 0, linear_bytes));
-	CUDA_CHECK(cudaMemcpy2D(
+	const cudaStream_t stream = cusig_active_stream();
+	StreamCudaBuf<T> d_linear(linear_bytes, stream);
+	CUDA_CHECK(cudaMemsetAsync(d_linear.get(), 0, linear_bytes, stream));
+	CUDA_CHECK(cudaMemcpy2DAsync(
 		d_linear.get(), row_bytes,
 		displacement, disp_row_bytes,
 		disp_row_bytes, batch_size,
-		cudaMemcpyDeviceToDevice));
+		cudaMemcpyDeviceToDevice, stream));
 
-	CudaBuf<T> d_ls2(linear_bytes);
+	StreamCudaBuf<T> d_ls2(linear_bytes, stream);
 	log_sig_combine_backprop_cuda_<T>(
 		d_out, d_logsig, d_ls2.get(), log_sig, d_linear.get(),
 		batch_size, dimension, degree);
 
-	CUDA_CHECK(cudaMemcpy2D(
+	CUDA_CHECK(cudaMemcpy2DAsync(
 		d_displacement, disp_row_bytes,
 		d_ls2.get(), row_bytes,
 		disp_row_bytes, batch_size,
-		cudaMemcpyDeviceToDevice));
+		cudaMemcpyDeviceToDevice, stream));
 }
 
 // =========================================================================

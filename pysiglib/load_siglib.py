@@ -20,7 +20,7 @@ import sys
 import platform
 import ctypes
 import warnings
-from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, POINTER
+from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, c_void_p, POINTER
 from collections.abc import Callable
 
 ######################################################
@@ -205,6 +205,12 @@ if BUILT_WITH_CUDA:
 
     CUSIG.prepare_branched_sig_coef_cuda.argtypes = (POINTER(c_uint64), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_bool)
     CUSIG.prepare_branched_sig_coef_cuda.restype = c_int
+
+    CUSIG.cusig_set_stream.argtypes = (c_void_p,)
+    CUSIG.cusig_set_stream.restype = None
+
+    CUSIG.cusig_get_stream.argtypes = ()
+    CUSIG.cusig_get_stream.restype = c_void_p
 
 
 # CPU floating-point operations.

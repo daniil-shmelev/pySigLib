@@ -28,7 +28,7 @@ from pysiglib._core.data_handlers import (
     SigOutputHandler,
 )
 from pysiglib._core.error_codes import err_msg
-from pysiglib._core.param_checks import ensure_contiguous_storage
+from pysiglib._core.param_checks import ensure_contiguous_storage, should_check_cuda_warnings
 from pysiglib.log_sig.log_sig_backprop import _log_sig_from_path_backprop
 from conftest import DEVICES, CUDA_AVAILABLE, check_close, skip_no_cuda
 
@@ -876,3 +876,163 @@ def test_scalar_strip_single_copy_and_extract_coef_validation():
         pysiglib.extract_branched_sig_coef(bs_nc, [(0,), ((0,), 1)], dimension=2),
         pysiglib.extract_branched_sig_coef(bs_batch, [(0,), ((0,), 1)], dimension=2),
     )
+
+
+@skip_no_cuda
+def test_cuda_non_default_streams_and_cross_stream_reuse():
+    from pysiglib.load_siglib import CUSIG
+
+    rng = np.random.default_rng(89)
+    d, deg = 2, 3
+    pysiglib.prepare_log_sig(d, deg, method=2, device="cuda")
+    pysiglib.prepare_log_sig(d, deg, method=3, device="cuda")
+    pysiglib.prepare_branched_sig(d, deg, device="cuda")
+
+    x1 = torch.tensor(rng.normal(scale=0.3, size=(4, 6, d)), dtype=torch.float64, device="cuda")
+    x2 = torch.tensor(rng.normal(scale=0.3, size=(4, 6, d)), dtype=torch.float64, device="cuda")
+    y1 = torch.tensor(rng.normal(scale=0.3, size=(4, 5, d)), dtype=torch.float64, device="cuda")
+    y2 = torch.tensor(rng.normal(scale=0.3, size=(4, 5, d)), dtype=torch.float64, device="cuda")
+
+    # Reference outputs on the default stream
+    s1_ref = pysiglib.sig(x1, deg)
+    s2_ref = pysiglib.sig(x2, deg)
+    d_sig = torch.ones_like(s1_ref)
+    bp1_ref = pysiglib.sig_backprop(x1, s1_ref, d_sig, deg)
+    bp2_ref = pysiglib.sig_backprop(x2, s2_ref, d_sig, deg)
+    comb1_ref = pysiglib.sig_combine(s1_ref, s2_ref, d, deg)
+    ls1_ref = pysiglib.log_sig(x1, deg, method=3)
+    ls2_ref = pysiglib.log_sig(x2, deg, method=3)
+    bs1_ref = pysiglib.branched_sig(x1, deg)
+    bs2_ref = pysiglib.branched_sig(x2, deg)
+    k1_ref = pysiglib.sig_kernel(x1, y1, dyadic_order=1)
+    k2_ref = pysiglib.sig_kernel(x2, y2, dyadic_order=1)
+    k1_poly_ref = pysiglib.sig_kernel(x1, y1, method="polynomial", order=3)
+    bk1_ref = pysiglib.branched_sig_kernel(x1, y1, depth=2, dyadic_order=0)
+    torch.cuda.synchronize()
+
+    stream1 = torch.cuda.Stream()
+    stream2 = torch.cuda.Stream()
+
+    # Alternate launches across two non-blocking streams without host syncs
+    for _ in range(3):
+        with torch.cuda.stream(stream1):
+            s1 = pysiglib.sig(x1, deg)
+            bp1 = pysiglib.sig_backprop(x1, s1, d_sig, deg)
+            comb1 = pysiglib.sig_combine(s1, s2_ref, d, deg)
+            ls1 = pysiglib.log_sig(x1, deg, method=3)
+            bs1 = pysiglib.branched_sig(x1, deg)
+            k1 = pysiglib.sig_kernel(x1, y1, dyadic_order=1)
+            k1_poly = pysiglib.sig_kernel(x1, y1, method="polynomial", order=3)
+            bk1 = pysiglib.branched_sig_kernel(x1, y1, depth=2, dyadic_order=0)
+        with torch.cuda.stream(stream2):
+            s2 = pysiglib.sig(x2, deg)
+            bp2 = pysiglib.sig_backprop(x2, s2, d_sig, deg)
+            ls2 = pysiglib.log_sig(x2, deg, method=3)
+            bs2 = pysiglib.branched_sig(x2, deg)
+            k2 = pysiglib.sig_kernel(x2, y2, dyadic_order=1)
+
+    stream1.synchronize()
+    stream2.synchronize()
+
+    assert CUSIG.cusig_get_stream() is None
+    check_close(s1, s1_ref)
+    check_close(s2, s2_ref)
+    check_close(bp1, bp1_ref)
+    check_close(bp2, bp2_ref)
+    check_close(comb1, comb1_ref)
+    check_close(ls1, ls1_ref)
+    check_close(ls2, ls2_ref)
+    check_close(bs1, bs1_ref)
+    check_close(bs2, bs2_ref)
+    check_close(k1, k1_ref)
+    check_close(k2, k2_ref)
+    check_close(k1_poly, k1_poly_ref)
+    check_close(bk1, bk1_ref)
+
+
+@skip_no_cuda
+def test_cuda_graph_capture_and_replay():
+    rng = np.random.default_rng(97)
+    d, deg = 2, 3
+    x_static = torch.tensor(rng.normal(scale=0.3, size=(4, 6, d)), dtype=torch.float64, device="cuda")
+    y_static = torch.tensor(rng.normal(scale=0.3, size=(4, 5, d)), dtype=torch.float64, device="cuda")
+
+    # Warmup on a side stream before CUDA graph capture
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _ = pysiglib.sig(x_static, deg)
+        _ = pysiglib.sig(x_static, deg, time_aug=True)
+        _ = pysiglib.sig_kernel(x_static, y_static, dyadic_order=0)
+        _ = pysiglib.sig_kernel(x_static, y_static, method="polynomial", order=3)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sig_out = pysiglib.sig(x_static, deg)
+        sig_ta_out = pysiglib.sig(x_static, deg, time_aug=True)
+        k_out = pysiglib.sig_kernel(x_static, y_static, dyadic_order=0)
+        k_poly_out = pysiglib.sig_kernel(x_static, y_static, method="polynomial", order=3)
+
+    # Update static inputs and replay graph
+    x_new = torch.tensor(rng.normal(scale=0.3, size=(4, 6, d)), dtype=torch.float64, device="cuda")
+    y_new = torch.tensor(rng.normal(scale=0.3, size=(4, 5, d)), dtype=torch.float64, device="cuda")
+    x_static.copy_(x_new)
+    y_static.copy_(y_new)
+    g.replay()
+    torch.cuda.synchronize()
+
+    check_close(sig_out, pysiglib.sig(x_new, deg))
+    check_close(sig_ta_out, pysiglib.sig(x_new, deg, time_aug=True))
+    check_close(k_out, pysiglib.sig_kernel(x_new, y_new, dyadic_order=0))
+    check_close(k_poly_out, pysiglib.sig_kernel(x_new, y_new, method="polynomial", order=3))
+
+
+@skip_no_cuda
+def test_cuda_warning_checks_skipped_by_default_and_opt_in(monkeypatch):
+    monkeypatch.delenv("PYSIGLIB_CUDA_CHECK_FINITE", raising=False)
+
+    # Path with huge increments overflows float32 degree-4 signature
+    huge_cpu = torch.tensor([[[0.0, 0.0], [1e15, -1e15], [2e15, 2e15]]], dtype=torch.float32)
+    huge_gpu = huge_cpu.cuda()
+
+    # CPU still emits RuntimeWarning by default
+    with pytest.warns(RuntimeWarning, match="NaN or Inf"):
+        s_cpu = pysiglib.sig(huge_cpu, 4)
+    assert not torch.isfinite(s_cpu).all()
+
+    # CUDA skips the host-syncing warning check by default
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        s_gpu = pysiglib.sig(huge_gpu, 4)
+    assert not torch.isfinite(s_gpu).all()
+
+    # PolynomialKernel negative base warning: CPU warns, CUDA skips by default
+    x_neg_cpu = torch.tensor([[[1.0, 0.0], [1.0, 0.0]]], dtype=torch.float32)
+    x_neg_gpu = x_neg_cpu.cuda()
+    with pytest.warns(RuntimeWarning, match="negative base"):
+        pysiglib.sig_kernel(x_neg_cpu, x_neg_cpu, dyadic_order=0, static_kernel=pysiglib.PolynomialKernel(degree=2.5, gamma=-5.0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pysiglib.sig_kernel(x_neg_gpu, x_neg_gpu, dyadic_order=0, static_kernel=pysiglib.PolynomialKernel(degree=2.5, gamma=-5.0))
+
+    # Opt-in via PYSIGLIB_CUDA_CHECK_FINITE=1 re-enables CUDA warning checks
+    monkeypatch.setenv("PYSIGLIB_CUDA_CHECK_FINITE", "1")
+    with pytest.warns(RuntimeWarning, match="NaN or Inf"):
+        pysiglib.sig(huge_gpu, 4)
+    with pytest.warns(RuntimeWarning, match="negative base"):
+        pysiglib.sig_kernel(x_neg_gpu, x_neg_gpu, dyadic_order=0, static_kernel=pysiglib.PolynomialKernel(degree=2.5, gamma=-5.0))
+
+    # Even with PYSIGLIB_CUDA_CHECK_FINITE=1, CUDA graph capture must not sync
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        with pytest.warns(RuntimeWarning, match="NaN or Inf"):
+            _ = pysiglib.sig(huge_gpu, 4)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        assert not should_check_cuda_warnings(huge_gpu)
+        _ = pysiglib.sig(huge_gpu, 4)

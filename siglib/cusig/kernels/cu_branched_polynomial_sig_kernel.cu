@@ -164,12 +164,13 @@ void forward(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim,
         if (error) throw std::runtime_error(get_pysiglib_last_error());
         return;
     }
+    const cudaStream_t stream = cusig_active_stream();
     CudaBatchWorkspace<T> work(batch, d.scratch, "branched polynomial kernel");
     const T* tables = get_branched_poly_tables_<T>(order);
     for (uint64_t offset = 0; offset < batch;) {
         const auto count = std::min<uint64_t>(work.capacity(), batch-offset);
         const auto chunk = make_cuda_batch_grid_chunk(1, count, 0);
-        forward_kernel<T><<<chunk.grid, 256>>>(gram, out, state,
+        forward_kernel<T><<<chunk.grid, 256, 0, stream>>>(gram, out, state,
             work.get(), d, depth, grid, tables, offset, chunk.size);
         offset += chunk.size;
     }
@@ -194,13 +195,14 @@ void backprop(const T* gram, T* grad, const T* derivs, const T* state,
         if (error) throw std::runtime_error(get_pysiglib_last_error());
         return;
     }
+    const cudaStream_t stream = cusig_active_stream();
     const auto elements = branched_poly_add(d.scratch, state ? 0 : d.state);
     CudaBatchWorkspace<T> work(batch, elements, "branched polynomial kernel backprop");
     const T* tables = get_branched_poly_tables_<T>(order);
     for (uint64_t offset = 0; offset < batch;) {
         const auto count = std::min<uint64_t>(work.capacity(), batch-offset);
         const auto chunk = make_cuda_batch_grid_chunk(1, count, 0);
-        backprop_kernel<T><<<chunk.grid, 256>>>(gram, grad, derivs, state,
+        backprop_kernel<T><<<chunk.grid, 256, 0, stream>>>(gram, grad, derivs, state,
             work.get(), d, depth, grid, tables, elements, offset, chunk.size);
         offset += chunk.size;
     }

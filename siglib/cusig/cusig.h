@@ -42,6 +42,17 @@ extern "C" {
 	*/
 	CUSIG_API const char* cusig_last_error_message() noexcept;
 
+	/**
+	* @brief Sets the active CUDA stream for subsequent cusig calls on the calling thread.
+	* Pass nullptr (default) to use the legacy default stream (stream 0).
+	*/
+	CUSIG_API void cusig_set_stream(void* stream) noexcept;
+
+	/**
+	* @brief Returns the active CUDA stream for the calling thread (nullptr = default stream).
+	*/
+	CUSIG_API void* cusig_get_stream() noexcept;
+
 	
 	/** @defgroup transform_path_cuda_functions Transform path CUDA functions
 	* @{

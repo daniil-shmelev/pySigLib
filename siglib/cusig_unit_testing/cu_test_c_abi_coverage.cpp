@@ -313,3 +313,180 @@ TEST(cAbiCoverageCudaTest, LogSigOpsFloat) { check_cuda_log_sig_ops<float>(); }
 TEST(cAbiCoverageCudaTest, LogSigOpsDouble) { check_cuda_log_sig_ops<double>(); }
 TEST(cAbiCoverageCudaTest, KernelsAndBranchedFloat) { check_cuda_kernels_and_branched<float>(); }
 TEST(cAbiCoverageCudaTest, KernelsAndBranchedDouble) { check_cuda_kernels_and_branched<double>(); }
+
+TEST(cAbiCoverageCudaTest, StreamGetSetAndNonBlockingCrossStreamReuse) {
+    struct ScopedStreamCleanup {
+        cudaStream_t s1 = nullptr;
+        cudaStream_t s2 = nullptr;
+        ~ScopedStreamCleanup() {
+            cusig_set_stream(nullptr);
+            if (s1) (void)cudaStreamDestroy(s1);
+            if (s2) (void)cudaStreamDestroy(s2);
+        }
+    } cleanup;
+
+    EXPECT_EQ(nullptr, cusig_get_stream());
+    ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&cleanup.s1, cudaStreamNonBlocking));
+    ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&cleanup.s2, cudaStreamNonBlocking));
+
+    cusig_set_stream(cleanup.s1);
+    EXPECT_EQ(static_cast<void*>(cleanup.s1), cusig_get_stream());
+    cusig_set_stream(nullptr);
+    EXPECT_EQ(nullptr, cusig_get_stream());
+
+    const uint64_t batch = 4, dim = 2, len = 6, deg = 3;
+    const uint64_t sl = sig_length_(dim, deg);
+    const uint64_t lsl = log_sig_length_(dim, deg);
+    const uint64_t bsl = compute_branched_sig_length(dim, deg, false);
+    ASSERT_EQ(0, prepare_log_sig_cuda(dim, deg, 3, false));
+    ASSERT_EQ(0, prepare_branched_sig_cuda(dim, deg, false, false));
+
+    std::vector<double> p1(batch * len * dim), p2(batch * len * dim);
+    for (size_t i = 0; i < p1.size(); ++i) {
+        p1[i] = 0.1 * std::sin(static_cast<double>(i + 1));
+        p2[i] = 0.1 * std::cos(static_cast<double>(i + 2));
+    }
+    std::vector<double> g1, g2;
+    for (uint64_t b = 0; b < batch; ++b) {
+        std::vector<double> sub1(p1.begin() + b * len * dim, p1.begin() + (b + 1) * len * dim);
+        std::vector<double> sub2(p2.begin() + b * len * dim, p2.begin() + (b + 1) * len * dim);
+        auto gb1 = make_gram(sub1, sub2, dim, len, len);
+        auto gb2 = make_gram(sub2, sub1, dim, len, len);
+        g1.insert(g1.end(), gb1.begin(), gb1.end());
+        g2.insert(g2.end(), gb2.begin(), gb2.end());
+    }
+
+    DeviceBuffer<double> d_p1(p1), d_p2(p2), d_g1(g1), d_g2(g2);
+    DeviceBuffer<double> d_sig1_ref(batch * sl), d_sig2_ref(batch * sl);
+    DeviceBuffer<double> d_k1_ref(batch), d_k2_ref(batch);
+    DeviceBuffer<double> d_ls1_ref(batch * lsl), d_ls2_ref(batch * lsl);
+    DeviceBuffer<double> d_bs1_ref(batch * bsl), d_bs2_ref(batch * bsl);
+
+    // Reference on default stream
+    ASSERT_EQ(0, signature_cuda_d(d_p1.data(), d_sig1_ref.data(), batch, dim, len, deg, false, false, 1., true));
+    ASSERT_EQ(0, signature_cuda_d(d_p2.data(), d_sig2_ref.data(), batch, dim, len, deg, false, false, 1., true));
+    ASSERT_EQ(0, sig_kernel_cuda_d(d_g1.data(), d_k1_ref.data(), batch, dim, len, len, 1, 1, false));
+    ASSERT_EQ(0, sig_kernel_cuda_d(d_g2.data(), d_k2_ref.data(), batch, dim, len, len, 1, 1, false));
+    ASSERT_EQ(0, log_sig_from_path_cuda_d(d_p1.data(), d_ls1_ref.data(), batch, len, dim, deg));
+    ASSERT_EQ(0, log_sig_from_path_cuda_d(d_p2.data(), d_ls2_ref.data(), batch, len, dim, deg));
+    ASSERT_EQ(0, branched_sig_cuda_d(d_p1.data(), d_bs1_ref.data(), batch, dim, len, deg, false, false, 1., false, true));
+    ASSERT_EQ(0, branched_sig_cuda_d(d_p2.data(), d_bs2_ref.data(), batch, dim, len, deg, false, false, 1., false, true));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+    // Alternate launches across two non-blocking streams without host syncs in between
+    DeviceBuffer<double> d_sig1(batch * sl), d_sig2(batch * sl);
+    DeviceBuffer<double> d_k1(batch), d_k2(batch);
+    DeviceBuffer<double> d_ls1(batch * lsl), d_ls2(batch * lsl);
+    DeviceBuffer<double> d_bs1(batch * bsl), d_bs2(batch * bsl);
+
+    for (int iter = 0; iter < 3; ++iter) {
+        cusig_set_stream(cleanup.s1);
+        ASSERT_EQ(0, signature_cuda_d(d_p1.data(), d_sig1.data(), batch, dim, len, deg, false, false, 1., true));
+        ASSERT_EQ(0, sig_kernel_cuda_d(d_g1.data(), d_k1.data(), batch, dim, len, len, 1, 1, false));
+        ASSERT_EQ(0, log_sig_from_path_cuda_d(d_p1.data(), d_ls1.data(), batch, len, dim, deg));
+        ASSERT_EQ(0, branched_sig_cuda_d(d_p1.data(), d_bs1.data(), batch, dim, len, deg, false, false, 1., false, true));
+
+        cusig_set_stream(cleanup.s2);
+        ASSERT_EQ(0, signature_cuda_d(d_p2.data(), d_sig2.data(), batch, dim, len, deg, false, false, 1., true));
+        ASSERT_EQ(0, sig_kernel_cuda_d(d_g2.data(), d_k2.data(), batch, dim, len, len, 1, 1, false));
+        ASSERT_EQ(0, log_sig_from_path_cuda_d(d_p2.data(), d_ls2.data(), batch, len, dim, deg));
+        ASSERT_EQ(0, branched_sig_cuda_d(d_p2.data(), d_bs2.data(), batch, dim, len, deg, false, false, 1., false, true));
+    }
+    cusig_set_stream(nullptr);
+
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(cleanup.s1));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(cleanup.s2));
+
+    auto sig1 = d_sig1.download(), sig1_ref = d_sig1_ref.download();
+    auto sig2 = d_sig2.download(), sig2_ref = d_sig2_ref.download();
+    for (size_t i = 0; i < sig1.size(); ++i) {
+        EXPECT_NEAR(sig1[i], sig1_ref[i], 1e-11);
+        EXPECT_NEAR(sig2[i], sig2_ref[i], 1e-11);
+    }
+    auto k1 = d_k1.download(), k1_ref = d_k1_ref.download();
+    auto k2 = d_k2.download(), k2_ref = d_k2_ref.download();
+    for (size_t i = 0; i < k1.size(); ++i) {
+        EXPECT_NEAR(k1[i], k1_ref[i], 1e-11);
+        EXPECT_NEAR(k2[i], k2_ref[i], 1e-11);
+    }
+    auto ls1 = d_ls1.download(), ls1_ref = d_ls1_ref.download();
+    auto ls2 = d_ls2.download(), ls2_ref = d_ls2_ref.download();
+    for (size_t i = 0; i < ls1.size(); ++i) {
+        EXPECT_NEAR(ls1[i], ls1_ref[i], 1e-11);
+        EXPECT_NEAR(ls2[i], ls2_ref[i], 1e-11);
+    }
+    auto bs1 = d_bs1.download(), bs1_ref = d_bs1_ref.download();
+    auto bs2 = d_bs2.download(), bs2_ref = d_bs2_ref.download();
+    for (size_t i = 0; i < bs1.size(); ++i) {
+        EXPECT_NEAR(bs1[i], bs1_ref[i], 1e-11);
+        EXPECT_NEAR(bs2[i], bs2_ref[i], 1e-11);
+    }
+}
+
+TEST(cAbiCoverageCudaTest, CudaGraphCaptureAndReplay) {
+    struct ScopedGraphCleanup {
+        cudaStream_t stream = nullptr;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ~ScopedGraphCleanup() {
+            cusig_set_stream(nullptr);
+            if (exec) (void)cudaGraphExecDestroy(exec);
+            if (graph) (void)cudaGraphDestroy(graph);
+            if (stream) (void)cudaStreamDestroy(stream);
+        }
+    } cleanup;
+
+    ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&cleanup.stream, cudaStreamNonBlocking));
+
+    const uint64_t batch = 2, dim = 2, len = 5, deg = 3;
+    const uint64_t sl = sig_length_(dim, deg);
+    std::vector<double> p_warm(batch * len * dim, 0.1), p_run(batch * len * dim);
+    for (size_t i = 0; i < p_run.size(); ++i)
+        p_run[i] = 0.15 * std::sin(static_cast<double>(i + 3));
+
+    std::vector<double> g_warm, g_run;
+    for (uint64_t b = 0; b < batch; ++b) {
+        std::vector<double> sw(p_warm.begin() + b * len * dim, p_warm.begin() + (b + 1) * len * dim);
+        std::vector<double> sr(p_run.begin() + b * len * dim, p_run.begin() + (b + 1) * len * dim);
+        auto gw = make_gram(sw, sw, dim, len, len);
+        auto gr = make_gram(sr, sr, dim, len, len);
+        g_warm.insert(g_warm.end(), gw.begin(), gw.end());
+        g_run.insert(g_run.end(), gr.begin(), gr.end());
+    }
+
+    DeviceBuffer<double> d_path(p_warm), d_gram(g_warm);
+    DeviceBuffer<double> d_sig(batch * sl), d_k(batch);
+    DeviceBuffer<double> d_sig_ref(batch * sl), d_k_ref(batch);
+
+    // Warmup allocates any persistent workspace before graph capture
+    cusig_set_stream(cleanup.stream);
+    ASSERT_EQ(0, signature_cuda_d(d_path.data(), d_sig.data(), batch, dim, len, deg, false, false, 1., true));
+    ASSERT_EQ(0, sig_kernel_cuda_d(d_gram.data(), d_k.data(), batch, dim, len, len, 0, 0, false));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(cleanup.stream));
+
+    // Capture graph on non-blocking stream
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(cleanup.stream, cudaStreamCaptureModeGlobal));
+    ASSERT_EQ(0, signature_cuda_d(d_path.data(), d_sig.data(), batch, dim, len, deg, false, false, 1., true));
+    ASSERT_EQ(0, sig_kernel_cuda_d(d_gram.data(), d_k.data(), batch, dim, len, len, 0, 0, false));
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(cleanup.stream, &cleanup.graph));
+    cusig_set_stream(nullptr);
+
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiateWithFlags(&cleanup.exec, cleanup.graph, 0));
+
+    // Upload new inputs, replay graph, and compare against eager execution
+    ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(d_path.data(), p_run.data(), p_run.size() * sizeof(double), cudaMemcpyHostToDevice, cleanup.stream));
+    ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(d_gram.data(), g_run.data(), g_run.size() * sizeof(double), cudaMemcpyHostToDevice, cleanup.stream));
+    ASSERT_EQ(cudaSuccess, cudaGraphLaunch(cleanup.exec, cleanup.stream));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(cleanup.stream));
+
+    ASSERT_EQ(0, signature_cuda_d(d_path.data(), d_sig_ref.data(), batch, dim, len, deg, false, false, 1., true));
+    ASSERT_EQ(0, sig_kernel_cuda_d(d_gram.data(), d_k_ref.data(), batch, dim, len, len, 0, 0, false));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+    auto sig_g = d_sig.download(), sig_r = d_sig_ref.download();
+    for (size_t i = 0; i < sig_g.size(); ++i)
+        EXPECT_NEAR(sig_g[i], sig_r[i], 1e-11);
+    auto k_g = d_k.download(), k_r = d_k_ref.download();
+    for (size_t i = 0; i < k_g.size(); ++i)
+        EXPECT_NEAR(k_g[i], k_r[i], 1e-11);
+}

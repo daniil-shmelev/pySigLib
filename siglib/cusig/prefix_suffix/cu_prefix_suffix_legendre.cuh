@@ -398,7 +398,10 @@ bool compute(const T* path, const T* seed, T* out, const Layout& l, int device, 
                 CUDA_CHECK(cudaGetLastError());
             } else map_final();
         }
-        if constexpr (Backward) CUDA_CHECK(cudaMemcpyAsync(&unsafe, flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+        if constexpr (Backward) {
+            CUDA_CHECK(cudaMemcpyAsync(&unsafe, flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }, packed_metadata.data(), reserved_bytes);
     return !unsafe;
 }
