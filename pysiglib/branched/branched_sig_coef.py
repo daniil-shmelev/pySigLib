@@ -13,13 +13,13 @@
 # limitations under the License.
 # =========================================================================
 
-from ctypes import POINTER, c_uint64, cast
+from ctypes import POINTER, c_uint64
 from typing import Union
 
 import numpy as np
 import torch
 
-from .._core.data_handlers import CorrectionInputHandler, PathInputHandler, SigInputHandler, SigOutputHandler, call_cuda
+from .._core.data_handlers import CorrectionInputHandler, PathInputHandler, SigOutputHandler, validate_sig_array, call_cuda
 from ..load_siglib import CPSIG_BRANCHED_SIG_COEF, CUSIG_BRANCHED_SIG_COEF
 from .._core.error_codes import err_msg
 from ..load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
@@ -145,8 +145,7 @@ def extract_branched_sig_coef(
     basis_elements, degree, _ = _branched_coef_data(
         trees, augmented_dimension, planar)
 
-    sig_length = bsig.shape[-1]
-    SigInputHandler(bsig, sig_length, "bsig")
+    validate_sig_array(bsig, "bsig")
 
     indices = [
         (forest_to_idx if planar else tree_to_idx)(
@@ -213,8 +212,8 @@ def prepare_branched_sig_coef(
     augmented_dimension = aug_dim(dimension, time_aug, lead_lag)
     _, degree, tree_data = _branched_coef_data(
         trees, augmented_dimension, planar)
-    tree_data_tensor = torch.tensor(tree_data, dtype=torch.uint64)
-    tree_data_ptr = cast(tree_data_tensor.data_ptr(), POINTER(c_uint64))
+    tree_data_arr = np.asarray(tree_data, dtype=np.uint64)
+    tree_data_ptr = tree_data_arr.ctypes.data_as(POINTER(c_uint64))
     if device in ("cpu", "both"):
         err_code = CPSIG.prepare_branched_sig_coef(
             tree_data_ptr, len(tree_data), dimension, augmented_dimension,
@@ -307,8 +306,8 @@ def branched_sig_coef(
     basis_elements, degree, tree_data = _branched_coef_data(
         trees, data.dimension, planar)
     correction_data = CorrectionInputHandler(correction, data, degree)
-    tree_data_tensor = torch.tensor(tree_data, dtype=torch.uint64)
-    tree_data_ptr = cast(tree_data_tensor.data_ptr(), POINTER(c_uint64))
+    tree_data_arr = np.asarray(tree_data, dtype=np.uint64)
+    tree_data_ptr = tree_data_arr.ctypes.data_as(POINTER(c_uint64))
     result = SigOutputHandler(data, len(basis_elements))
 
     if data.batch_size == 0:

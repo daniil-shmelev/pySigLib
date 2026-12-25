@@ -44,6 +44,28 @@ def _ensure_3d(t):
     return t
 
 
+def _validate_gram_tensor(gram, data):
+    """Validate a StaticKernel output tensor and ensure C-contiguous layout."""
+    if not isinstance(gram, torch.Tensor):
+        raise TypeError("static_kernel must return a torch.Tensor, got " + type(gram).__name__)
+    expected_dtype = torch.float32 if data.dtype == "float32" else torch.float64
+    if gram.dtype != expected_dtype:
+        raise ValueError(
+            f"static_kernel returned dtype {gram.dtype}, expected {expected_dtype}"
+        )
+    expected_device = data.torch_device if data.torch_device is not None else torch.device("cpu")
+    if gram.device != expected_device:
+        raise ValueError(
+            f"static_kernel returned tensor on device {gram.device}, expected {expected_device}"
+        )
+    expected_shape = (data.batch_size, max(data.length[0] - 1, 0), max(data.length[1] - 1, 0))
+    if tuple(gram.shape) != expected_shape:
+        raise ValueError(
+            f"static_kernel returned shape {tuple(gram.shape)}, expected {expected_shape}"
+        )
+    return gram.contiguous()
+
+
 _NORMALIZE_WARNING = (
     "encountered non-positive K(x,x)*K(y,y). "
     "This indicates the PDE solver has not converged. Increase the solver order, "
@@ -396,8 +418,8 @@ def sig_kernel(
 
         ctx = Context()
         sk = LinearKernel() if static_kernel is None else static_kernel
-        gram = sk(ctx, torch_path1, torch_path2)
-        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+        gram = _validate_gram_tensor(sk(ctx, torch_path1, torch_path2), data)
+        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
 
         if method == "polynomial":
             state = gram.new_empty(

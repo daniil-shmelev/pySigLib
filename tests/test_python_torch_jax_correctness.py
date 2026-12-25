@@ -759,3 +759,120 @@ def test_numpy_views_unaligned_and_readonly_no_warning():
         check_close(pysiglib.sig(view_x, 3), pysiglib.sig(view_x.copy(), 3))
         check_close(pysiglib.sig_kernel(view_x, view_y, dyadic_order=0), pysiglib.sig_kernel(view_x.copy(), view_y.copy(), dyadic_order=0))
         check_close(pysiglib.sig_score(view_x, view_y[0], dyadic_order=0), pysiglib.sig_score(view_x.copy(), view_y[0].copy(), dyadic_order=0))
+
+
+class _NonContiguousLinearKernel(pysiglib.StaticKernel):
+    """Custom StaticKernel that intentionally returns a non-contiguous gram tensor."""
+
+    def __init__(self):
+        self._inner = pysiglib.LinearKernel()
+
+    def __call__(self, ctx, x, y):
+        g = self._inner(ctx, x, y)
+        # Transpose twice via a padded view so storage is strided / non-contiguous
+        nc = g.transpose(1, 2).contiguous().transpose(1, 2)
+        assert not nc.is_contiguous()
+        return nc
+
+    def grad_x(self, ctx, derivs):
+        return self._inner.grad_x(ctx, derivs)
+
+    def grad_y(self, ctx, derivs):
+        return self._inner.grad_y(ctx, derivs)
+
+
+class _BadStaticKernel(pysiglib.StaticKernel):
+    def __init__(self, transform):
+        self._inner = pysiglib.LinearKernel()
+        self._transform = transform
+
+    def __call__(self, ctx, x, y):
+        return self._transform(self._inner(ctx, x, y))
+
+    def grad_x(self, ctx, derivs):
+        return self._inner.grad_x(ctx, derivs)
+
+    def grad_y(self, ctx, derivs):
+        return self._inner.grad_y(ctx, derivs)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_custom_static_kernel_non_contiguous_and_invalid_gram(device):
+    rng = np.random.default_rng(79)
+    x = torch.tensor(rng.normal(scale=0.3, size=(3, 5, 2)), dtype=torch.float64, device=device)
+    y = torch.tensor(rng.normal(scale=0.3, size=(3, 6, 2)), dtype=torch.float64, device=device)
+
+    nc_sk = _NonContiguousLinearKernel()
+    ref_sk = pysiglib.LinearKernel()
+
+    k_nc = pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=nc_sk)
+    k_ref = pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=ref_sk)
+    check_close(k_nc, k_ref)
+
+    d = torch.ones_like(k_ref)
+    ld_nc, rd_nc = pysiglib.sig_kernel_backprop(d, x, y, dyadic_order=0, static_kernel=nc_sk, left_deriv=True, right_deriv=True)
+    ld_ref, rd_ref = pysiglib.sig_kernel_backprop(d, x, y, dyadic_order=0, static_kernel=ref_sk, left_deriv=True, right_deriv=True)
+    check_close(ld_nc, ld_ref)
+    check_close(rd_nc, rd_ref)
+
+    bk_nc = pysiglib.branched_sig_kernel(x, y, depth=2, dyadic_order=0, static_kernel=nc_sk)
+    bk_ref = pysiglib.branched_sig_kernel(x, y, depth=2, dyadic_order=0, static_kernel=ref_sk)
+    check_close(bk_nc, bk_ref)
+
+    bld_nc, brd_nc = pysiglib.branched_sig_kernel_backprop(d, x, y, depth=2, dyadic_order=0, static_kernel=nc_sk, left_deriv=True, right_deriv=True)
+    bld_ref, brd_ref = pysiglib.branched_sig_kernel_backprop(d, x, y, depth=2, dyadic_order=0, static_kernel=ref_sk, left_deriv=True, right_deriv=True)
+    check_close(bld_nc, bld_ref)
+    check_close(brd_nc, brd_ref)
+
+    # Invalid gram outputs raise cleanly instead of passing corrupt pointers
+    with pytest.raises(TypeError):
+        pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=_BadStaticKernel(lambda g: g.cpu().numpy()))
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=_BadStaticKernel(lambda g: g.to(torch.float32)))
+    with pytest.raises(ValueError):
+        pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=_BadStaticKernel(lambda g: g[:, :-1, :]))
+    if device == "cuda":
+        with pytest.raises(ValueError):
+            pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=_BadStaticKernel(lambda g: g.cpu()))
+
+
+def test_scalar_strip_single_copy_and_extract_coef_validation():
+    rng = np.random.default_rng(83)
+    sig_len = pysiglib.sig_length(2, 2, scalar_term=False)
+
+    # 1D contiguous scalar-stripped view stays zero-copy
+    s1d = torch.tensor(rng.normal(size=(sig_len + 1,)), dtype=torch.float64)
+    h1d = SigInputHandler(s1d, sig_len, "sig", allow_scalar_strip=True)
+    assert h1d.sig.data_ptr() == s1d.data_ptr() + s1d.element_size()
+
+    # 2D non-contiguous input with allow_scalar_strip produces exact stripped contiguous values
+    s2d_base = torch.tensor(rng.normal(size=(sig_len + 1, 4)), dtype=torch.float64)
+    s2d_nc = s2d_base.transpose(0, 1)
+    assert not s2d_nc.is_contiguous()
+    h2d = SigInputHandler(s2d_nc, sig_len, "sig", allow_scalar_strip=True)
+    assert h2d.sig.is_contiguous()
+    torch.testing.assert_close(h2d.sig, s2d_nc[:, 1:])
+
+    # extract_sig_coef / extract_branched_sig_coef validate type cleanly and accept non-contiguous inputs
+    with pytest.raises(TypeError):
+        pysiglib.extract_sig_coef([[1.0, 2.0]], [(0,)], dimension=2)
+    with pytest.raises(TypeError):
+        pysiglib.extract_branched_sig_coef([[1.0, 2.0]], [(0,)], dimension=2)
+
+    path = rng.normal(size=(3, 5, 2))
+    s_batch = pysiglib.sig(path, 2)
+    s_nc = np.asfortranarray(s_batch)
+    assert not s_nc.flags["C_CONTIGUOUS"]
+    check_close(
+        pysiglib.extract_sig_coef(s_nc, [(0,), (0, 1)], dimension=2),
+        pysiglib.extract_sig_coef(s_batch, [(0,), (0, 1)], dimension=2),
+    )
+
+    pysiglib.prepare_branched_sig(2, 2)
+    bs_batch = pysiglib.branched_sig(path, 2)
+    bs_nc = np.asfortranarray(bs_batch)
+    assert not bs_nc.flags["C_CONTIGUOUS"]
+    check_close(
+        pysiglib.extract_branched_sig_coef(bs_nc, [(0,), ((0,), 1)], dimension=2),
+        pysiglib.extract_branched_sig_coef(bs_batch, [(0,), ((0,), 1)], dimension=2),
+    )
