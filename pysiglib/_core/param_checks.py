@@ -13,9 +13,6 @@
 # limitations under the License.
 # =========================================================================
 
-import inspect
-import warnings
-
 import numpy as np
 import torch
 
@@ -66,42 +63,16 @@ def check_dtype(arr, arr_name):
     if arr.dtype not in SUPPORTED_DTYPES:
         raise TypeError(arr_name + ".dtype must be " + SUPPORTED_DTYPES_STR + ", got " + str(arr.dtype) + " instead")
 
-def warn(msg):
-    frame = inspect.currentframe().f_back
-    depth = 2
-    while frame and frame.f_globals.get("__name__", "").startswith("pysiglib"):
-        frame = frame.f_back
-        depth += 1
-    warnings.warn(msg, stacklevel=depth)
-
-WARNED_ONCE_ABOUT_MEMORY = False
-MEMORY_WARNING = "Detected a non-contiguous or view-based array. Such arrays will be cloned to ensure safe access. To avoid this overhead, pass arrays that are both contiguous and own their data. This warning will only appear once per session."
-
-def ensure_own_contiguous_storage(arr):
-    global WARNED_ONCE_ABOUT_MEMORY
-
+def ensure_contiguous_storage(arr):
     if isinstance(arr, torch.Tensor):
-        is_view = arr._base is not None
-        has_stride_0 = any(s == 0 for s in arr.stride())
-        is_contiguous = arr.is_contiguous()
-        if is_view or not is_contiguous or has_stride_0:
-            if not WARNED_ONCE_ABOUT_MEMORY:
-                warn(MEMORY_WARNING)
-                WARNED_ONCE_ABOUT_MEMORY = True
-            return arr.clone().contiguous()
-        return arr
+        return arr.contiguous()
 
     if isinstance(arr, np.ndarray):
-        owns_data = arr.base is None
-        is_contiguous = arr.flags['C_CONTIGUOUS']
-        if not owns_data or not is_contiguous:
-            if not WARNED_ONCE_ABOUT_MEMORY:
-                warn(MEMORY_WARNING)
-                WARNED_ONCE_ABOUT_MEMORY = True
-            return np.ascontiguousarray(arr.copy())
-        return arr
+        if arr.flags['C_CONTIGUOUS'] and arr.flags['ALIGNED'] and arr.flags['WRITEABLE']:
+            return arr
+        return np.array(arr, order='C', copy=True)
 
-    raise TypeError("Unexpected error in ensure_own_contiguous_storage: arr must be of type torch.Tensor or numpy.ndarray")
+    raise TypeError("Unexpected error in ensure_contiguous_storage: arr must be of type torch.Tensor or numpy.ndarray")
 
 def parse_dyadic_order(dyadic_order):
     if isinstance(dyadic_order, tuple) and len(dyadic_order) == 2:

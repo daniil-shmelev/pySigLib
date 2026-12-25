@@ -17,14 +17,14 @@ from typing import Union, Optional
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type_multiple, ensure_own_contiguous_storage
+from .._core.param_checks import check_type_multiple, ensure_contiguous_storage
 from .static_kernels import StaticKernel
 from .sig_kernel import sig_kernel_gram, _ensure_3d
 
 
 def _as_tensor_safe(data):
     if isinstance(data, np.ndarray):
-        data = ensure_own_contiguous_storage(data)
+        data = ensure_contiguous_storage(data)
     return torch.as_tensor(data)
 
 

@@ -19,7 +19,7 @@ from math import prod
 import numpy as np
 import torch
 
-from .param_checks import check_type, check_non_neg, check_type_multiple, check_dtype, ensure_own_contiguous_storage
+from .param_checks import check_type, check_non_neg, check_type_multiple, check_dtype, ensure_contiguous_storage
 from .dtypes import DTYPES
 from ..load_siglib import BUILT_WITH_CUDA
 
@@ -112,7 +112,7 @@ class SigInputHandler:
     """
     def __init__(self, sig_, sig_len, param_name, allow_scalar_strip=False):
         check_type_multiple(sig_, param_name, (np.ndarray, torch.Tensor))
-        self.sig = ensure_own_contiguous_storage(sig_)
+        self.sig = ensure_contiguous_storage(sig_)
         check_dtype(self.sig, param_name)
 
         if len(self.sig.shape) < 1:
@@ -123,7 +123,7 @@ class SigInputHandler:
         length = self.sig.shape[-1]
 
         if allow_scalar_strip and length == sig_len + 1:
-            self.sig = ensure_own_contiguous_storage(self.sig[..., 1:])
+            self.sig = ensure_contiguous_storage(self.sig[..., 1:])
             length = sig_len
 
         if length != sig_len:
@@ -194,7 +194,7 @@ class PathInputHandler:
     def __init__(self, path_, time_aug, lead_lag, end_time, param_name):
         self.param_name = param_name
         check_type_multiple(path_, param_name, (np.ndarray, torch.Tensor))
-        self.path = ensure_own_contiguous_storage(path_)
+        self.path = ensure_contiguous_storage(path_)
         check_dtype(self.path, param_name)
 
         self.time_aug = time_aug
@@ -258,7 +258,7 @@ class CorrectionInputHandler:
         if isinstance(correction, np.ndarray) != (path_data.type_ == "numpy"):
             raise ValueError("correction must have the same array type as path")
 
-        self.correction = ensure_own_contiguous_storage(correction)
+        self.correction = ensure_contiguous_storage(correction)
         check_dtype(self.correction, "correction")
 
         if isinstance(self.correction, np.ndarray):
@@ -374,7 +374,7 @@ class ScalarInputHandler:
     def __init__(self, data_, is_batch = False, data_name = "scalars"):
         self.data_name = data_name
         check_type_multiple(data_, data_name, (np.ndarray, torch.Tensor))
-        self.data = ensure_own_contiguous_storage(data_)
+        self.data = ensure_contiguous_storage(data_)
         check_dtype(self.data, data_name)
 
         self.batch_shape = tuple(self.data.shape) if is_batch else ()

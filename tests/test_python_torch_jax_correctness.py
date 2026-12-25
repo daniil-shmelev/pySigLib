@@ -13,6 +13,8 @@
 # limitations under the License.
 # =========================================================================
 
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -26,6 +28,7 @@ from pysiglib._core.data_handlers import (
     SigOutputHandler,
 )
 from pysiglib._core.error_codes import err_msg
+from pysiglib._core.param_checks import ensure_contiguous_storage
 from pysiglib.log_sig.log_sig_backprop import _log_sig_from_path_backprop
 from conftest import DEVICES, CUDA_AVAILABLE, check_close, skip_no_cuda
 
@@ -650,3 +653,109 @@ def test_native_errors_raise_runtime_error():
     pysiglib.clear_cache()
     with pytest.raises(RuntimeError):
         pysiglib.branched_sig(np.zeros((3, 2), dtype=np.float64), 3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_contiguous_views_are_zero_copy_and_no_warning(device):
+    rng = np.random.default_rng(71)
+    base_t = torch.tensor(rng.normal(size=(6, 5, 3)), dtype=torch.float64, device=device)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Contiguous Torch views pass zero-copy
+        for view in (base_t[2:5], base_t[3], base_t.view(2, 3, 5, 3), base_t.detach()):
+            out = ensure_contiguous_storage(view)
+            assert out is view
+            assert out.data_ptr() == view.data_ptr()
+
+        # Non-contiguous Torch views still copy cleanly without warning
+        for nc in (base_t[:, 1:, :], base_t.transpose(-1, -2), base_t[:1].expand(3, 5, 3)):
+            out = ensure_contiguous_storage(nc)
+            assert out is not nc
+            assert out.is_contiguous()
+            torch.testing.assert_close(out, nc)
+
+        # End-to-end check on offset view vs owned clone (CPU & CUDA)
+        view_x = base_t[2:5]
+        view_y = base_t[1:4]
+        assert view_x.storage_offset() > 0
+        assert PathInputHandler(view_x, False, False, 1.0, "path").path is view_x
+
+        sig_view = pysiglib.sig(view_x, 3)
+        sig_copy = pysiglib.sig(view_x.clone(), 3)
+        check_close(sig_view, sig_copy)
+
+        d_sig = torch.ones_like(sig_view)
+        bp_view = pysiglib.sig_backprop(view_x, sig_view, d_sig, 3)
+        bp_copy = pysiglib.sig_backprop(view_x.clone(), sig_copy.clone(), d_sig.clone(), 3)
+        check_close(bp_view, bp_copy)
+
+        comb_view = pysiglib.sig_combine(sig_view[1:], sig_view[:-1], 3, 3)
+        comb_copy = pysiglib.sig_combine(sig_copy[1:].clone(), sig_copy[:-1].clone(), 3, 3)
+        check_close(comb_view, comb_copy)
+
+        k_view = pysiglib.sig_kernel(view_x, view_y, dyadic_order=0)
+        k_copy = pysiglib.sig_kernel(view_x.clone(), view_y.clone(), dyadic_order=0)
+        check_close(k_view, k_copy)
+
+        ld_view, rd_view = pysiglib.sig_kernel_backprop(
+            torch.ones_like(k_view), view_x, view_y, dyadic_order=0, left_deriv=True, right_deriv=True,
+        )
+        ld_copy, rd_copy = pysiglib.sig_kernel_backprop(
+            torch.ones_like(k_copy), view_x.clone(), view_y.clone(), dyadic_order=0, left_deriv=True, right_deriv=True,
+        )
+        check_close(ld_view, ld_copy)
+        check_close(rd_view, rd_copy)
+
+        # Non-contiguous input end-to-end emits no warning
+        nc_x = base_t[:, 1:, :]
+        check_close(pysiglib.sig(nc_x, 2), pysiglib.sig(nc_x.contiguous(), 2))
+
+
+def test_numpy_views_unaligned_and_readonly_no_warning():
+    rng = np.random.default_rng(73)
+    base = rng.normal(size=(6, 5, 3))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Contiguous NumPy views pass zero-copy
+        for view in (base[2:5], base[3], base.reshape(2, 3, 5, 3)):
+            out = ensure_contiguous_storage(view)
+            assert out is view
+
+        # Non-contiguous views copy without warning
+        for nc in (base[:, 1:, :], base.transpose(0, 2, 1), base[:, ::-1, :], np.broadcast_to(base[:1], (3, 5, 3))):
+            out = ensure_contiguous_storage(nc)
+            assert out is not nc
+            assert out.flags["C_CONTIGUOUS"] and out.flags["ALIGNED"] and out.flags["WRITEABLE"]
+            np.testing.assert_array_equal(out, nc)
+
+        # Unaligned C-contiguous view is copied into an aligned buffer
+        raw = bytearray(1 + 2 * 4 * 2 * 8)
+        unaligned = np.frombuffer(raw, dtype=np.float64, count=2 * 4 * 2, offset=1).reshape(2, 4, 2)
+        unaligned[:] = rng.normal(size=(2, 4, 2))
+        assert unaligned.flags["C_CONTIGUOUS"] and not unaligned.flags["ALIGNED"]
+        aligned = ensure_contiguous_storage(unaligned)
+        assert aligned is not unaligned
+        assert aligned.flags["C_CONTIGUOUS"] and aligned.flags["ALIGNED"]
+        check_close(pysiglib.sig(unaligned, 2), pysiglib.sig(aligned, 2))
+
+        # Read-only NumPy array works without PyTorch non-writable warnings
+        ro = base[2:5].copy()
+        ro.setflags(write=False)
+        out_ro = ensure_contiguous_storage(ro)
+        assert out_ro is not ro
+        assert out_ro.flags["WRITEABLE"]
+        check_close(pysiglib.sig(ro, 2), pysiglib.sig(base[2:5].copy(), 2))
+        check_close(pysiglib.sig_kernel(ro, ro, dyadic_order=0), pysiglib.sig_kernel(base[2:5].copy(), base[2:5].copy(), dyadic_order=0))
+        check_close(pysiglib.sig_score(ro, ro[0], dyadic_order=0), pysiglib.sig_score(base[2:5].copy(), base[2].copy(), dyadic_order=0))
+
+        # Offset NumPy view matches owned copy end-to-end
+        view_x = base[2:5]
+        view_y = base[1:4]
+        assert PathInputHandler(view_x, False, False, 1.0, "path").path is view_x
+        check_close(pysiglib.sig(view_x, 3), pysiglib.sig(view_x.copy(), 3))
+        check_close(pysiglib.sig_kernel(view_x, view_y, dyadic_order=0), pysiglib.sig_kernel(view_x.copy(), view_y.copy(), dyadic_order=0))
+        check_close(pysiglib.sig_score(view_x, view_y[0], dyadic_order=0), pysiglib.sig_score(view_x.copy(), view_y[0].copy(), dyadic_order=0))

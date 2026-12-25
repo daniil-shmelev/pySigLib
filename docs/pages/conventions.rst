@@ -53,9 +53,10 @@ Paths have shape ``(..., length, dimension)``. The leading dimensions identify i
 Non-Contiguous Arrays
 ----------------------
 
-Ideally, any array passed to ``pysiglib`` functions should be both contiguous and own its data.
-If this is not the case, ``pysiglib`` will internally create a contiguous copy, which may be
-inefficient in some cases. When this happens, ``pysiglib`` will issue a one-time warning.
+Contiguous arrays and contiguous views (such as leading-axis slices or reshaped views) are
+passed directly to the native backends without copying. If a non-contiguous array (for example,
+a transposed or strided slice) is passed, ``pysiglib`` internally makes a contiguous copy
+before calling the native code.
 
 
 Combinatorial coordinate labels
