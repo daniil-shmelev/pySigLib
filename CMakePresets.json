@@ -7,30 +7,33 @@
   },
   "configurePresets": [
     {
-      "name": "windows-msvc-base",
+      "name": "base",
       "hidden": true,
-      "generator": "Visual Studio 17 2022",
-      "architecture": {
-        "value": "x64",
-        "strategy": "set"
-      },
       "binaryDir": "${sourceDir}/out/build/${presetName}",
       "cacheVariables": {
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
         "PYSIGLIB_BENCHMARKS": "OFF",
-        "PYSIGLIB_JAX_FFI": "OFF"
+        "PYSIGLIB_JAX_FFI": "OFF",
+        "PYSIGLIB_TESTS": "ON",
+        "PYSIGLIB_CUDA": "OFF",
+        "PYSIGLIB_TEST_APP": "OFF"
+      }
+    },
+    {
+      "name": "windows-msvc-base",
+      "hidden": true,
+      "inherits": "base",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
       }
     },
     {
       "name": "windows-cpu",
       "displayName": "Windows: CPU Tests",
       "description": "Build cpsig and the CPU GoogleTest target.",
-      "inherits": "windows-msvc-base",
-      "cacheVariables": {
-        "PYSIGLIB_TESTS": "ON",
-        "PYSIGLIB_CUDA": "OFF",
-        "PYSIGLIB_TEST_APP": "OFF"
-      }
+      "inherits": "windows-msvc-base"
     },
     {
       "name": "windows-cuda",
@@ -38,11 +41,9 @@
       "description": "Build cpsig, cusig, and both CPU/CUDA GoogleTest targets.",
       "inherits": "windows-msvc-base",
       "cacheVariables": {
-        "PYSIGLIB_TESTS": "ON",
         "PYSIGLIB_CUDA": "ON",
         "PYSIGLIB_CUDA_ARCH": "native",
-        "PYSIGLIB_CUDA_SPLIT_COMPILE": "2",
-        "PYSIGLIB_TEST_APP": "OFF"
+        "PYSIGLIB_CUDA_SPLIT_COMPILE": "2"
       }
     },
     {
@@ -57,13 +58,8 @@
     {
       "name": "linux-make-base",
       "hidden": true,
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/out/build/${presetName}",
-      "cacheVariables": {
-        "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
-        "PYSIGLIB_BENCHMARKS": "OFF",
-        "PYSIGLIB_JAX_FFI": "OFF"
-      }
+      "inherits": "base",
+      "generator": "Unix Makefiles"
     },
     {
       "name": "linux-cpu-debug",
@@ -71,10 +67,7 @@
       "description": "Build cpsig and the CPU GoogleTest target on Linux/WSL.",
       "inherits": "linux-make-base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "PYSIGLIB_TESTS": "ON",
-        "PYSIGLIB_CUDA": "OFF",
-        "PYSIGLIB_TEST_APP": "OFF"
+        "CMAKE_BUILD_TYPE": "Debug"
       }
     },
     {
@@ -90,14 +83,11 @@
       "name": "linux-cuda-debug",
       "displayName": "Linux/WSL: CPU + CUDA Tests Debug",
       "description": "Build cpsig, cusig, and both CPU/CUDA GoogleTest targets on Linux/WSL.",
-      "inherits": "linux-make-base",
+      "inherits": "linux-cpu-debug",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "PYSIGLIB_TESTS": "ON",
         "PYSIGLIB_CUDA": "ON",
         "PYSIGLIB_CUDA_ARCH": "native",
-        "PYSIGLIB_CUDA_SPLIT_COMPILE": "2",
-        "PYSIGLIB_TEST_APP": "OFF"
+        "PYSIGLIB_CUDA_SPLIT_COMPILE": "2"
       }
     },
     {
@@ -130,13 +120,8 @@
     {
       "name": "macos-ninja-base",
       "hidden": true,
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/out/build/${presetName}",
-      "cacheVariables": {
-        "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
-        "PYSIGLIB_BENCHMARKS": "OFF",
-        "PYSIGLIB_JAX_FFI": "OFF"
-      }
+      "inherits": "base",
+      "generator": "Ninja"
     },
     {
       "name": "macos-cpu-debug",
@@ -144,10 +129,7 @@
       "description": "Build cpsig and the CPU GoogleTest target on macOS.",
       "inherits": "macos-ninja-base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "PYSIGLIB_TESTS": "ON",
-        "PYSIGLIB_CUDA": "OFF",
-        "PYSIGLIB_TEST_APP": "OFF"
+        "CMAKE_BUILD_TYPE": "Debug"
       }
     },
     {
@@ -162,328 +144,284 @@
   ],
   "buildPresets": [
     {
+      "name": "build-base",
+      "hidden": true,
+      "jobs": 4
+    },
+    {
+      "name": "windows-debug-base",
+      "hidden": true,
+      "inherits": "build-base",
+      "configuration": "Debug"
+    },
+    {
+      "name": "windows-release-base",
+      "hidden": true,
+      "inherits": "build-base",
+      "configuration": "Release"
+    },
+    {
       "name": "windows-cpsig-debug",
       "displayName": "Windows: cpsig Debug",
+      "inherits": "windows-debug-base",
       "configurePreset": "windows-cpu",
-      "configuration": "Debug",
-      "jobs": 4,
-      "targets": [
-        "cpsig"
-      ]
+      "targets": ["cpsig"]
     },
     {
       "name": "windows-cpsig-release",
       "displayName": "Windows: cpsig Release",
+      "inherits": "windows-release-base",
       "configurePreset": "windows-cpu",
-      "configuration": "Release",
-      "jobs": 4,
-      "targets": [
-        "cpsig"
-      ]
+      "targets": ["cpsig"]
     },
     {
       "name": "windows-cusig-debug",
       "displayName": "Windows: cusig Debug",
+      "inherits": "windows-debug-base",
       "configurePreset": "windows-cuda",
-      "configuration": "Debug",
-      "jobs": 4,
-      "targets": [
-        "cusig"
-      ]
+      "targets": ["cusig"]
     },
     {
       "name": "windows-cusig-release",
       "displayName": "Windows: cusig Release",
+      "inherits": "windows-release-base",
       "configurePreset": "windows-cuda",
-      "configuration": "Release",
-      "jobs": 4,
-      "targets": [
-        "cusig"
-      ]
+      "targets": ["cusig"]
     },
     {
       "name": "windows-test-app-debug",
       "displayName": "Windows: Test App Debug",
+      "inherits": "windows-debug-base",
       "configurePreset": "windows-cpp-solution",
-      "configuration": "Debug",
-      "jobs": 4,
-      "targets": [
-        "test_app"
-      ]
+      "targets": ["test_app"]
     },
     {
       "name": "windows-test-app-release",
       "displayName": "Windows: Test App Release",
+      "inherits": "windows-release-base",
       "configurePreset": "windows-cpp-solution",
-      "configuration": "Release",
-      "jobs": 4,
-      "targets": [
-        "test_app"
-      ]
+      "targets": ["test_app"]
     },
     {
       "name": "windows-cpu-debug",
       "displayName": "Windows: CPU Tests Debug",
-      "configurePreset": "windows-cpu",
-      "configuration": "Debug",
-      "jobs": 4
+      "inherits": "windows-debug-base",
+      "configurePreset": "windows-cpu"
     },
     {
       "name": "windows-cpu-release",
       "displayName": "Windows: CPU Tests Release",
-      "configurePreset": "windows-cpu",
-      "configuration": "Release",
-      "jobs": 4
+      "inherits": "windows-release-base",
+      "configurePreset": "windows-cpu"
     },
     {
       "name": "windows-cuda-debug",
       "displayName": "Windows: CPU + CUDA Tests Debug",
-      "configurePreset": "windows-cuda",
-      "configuration": "Debug",
-      "jobs": 4
+      "inherits": "windows-debug-base",
+      "configurePreset": "windows-cuda"
     },
     {
       "name": "windows-cuda-release",
       "displayName": "Windows: CPU + CUDA Tests Release",
-      "configurePreset": "windows-cuda",
-      "configuration": "Release",
-      "jobs": 4
+      "inherits": "windows-release-base",
+      "configurePreset": "windows-cuda"
     },
     {
       "name": "windows-cpp-solution-debug",
       "displayName": "Windows: Full C++ Solution Debug",
       "description": "Build cpsig, cusig, cpsig_tests, cusig_tests, and test_app.",
+      "inherits": "windows-debug-base",
       "configurePreset": "windows-cpp-solution",
-      "configuration": "Debug",
-      "jobs": 4,
-      "targets": [
-        "pysiglib_cpp_solution"
-      ]
+      "targets": ["pysiglib_cpp_solution"]
     },
     {
       "name": "windows-cpp-solution-release",
       "displayName": "Windows: Full C++ Solution Release",
       "description": "Build cpsig, cusig, cpsig_tests, cusig_tests, and test_app.",
+      "inherits": "windows-release-base",
       "configurePreset": "windows-cpp-solution",
-      "configuration": "Release",
-      "jobs": 4,
-      "targets": [
-        "pysiglib_cpp_solution"
-      ]
+      "targets": ["pysiglib_cpp_solution"]
     },
     {
       "name": "linux-cpu-debug",
       "displayName": "Linux/WSL: CPU Tests Debug",
-      "configurePreset": "linux-cpu-debug",
-      "jobs": 4
+      "inherits": "build-base",
+      "configurePreset": "linux-cpu-debug"
     },
     {
       "name": "linux-cpu-release",
       "displayName": "Linux/WSL: CPU Tests Release",
-      "configurePreset": "linux-cpu-release",
-      "jobs": 4
+      "inherits": "build-base",
+      "configurePreset": "linux-cpu-release"
     },
     {
       "name": "linux-cpsig-debug",
       "displayName": "Linux/WSL: cpsig Debug",
+      "inherits": "build-base",
       "configurePreset": "linux-cpu-debug",
-      "jobs": 4,
-      "targets": [
-        "cpsig"
-      ]
+      "targets": ["cpsig"]
     },
     {
       "name": "linux-cpsig-release",
       "displayName": "Linux/WSL: cpsig Release",
+      "inherits": "build-base",
       "configurePreset": "linux-cpu-release",
-      "jobs": 4,
-      "targets": [
-        "cpsig"
-      ]
+      "targets": ["cpsig"]
     },
     {
       "name": "linux-cuda-debug",
       "displayName": "Linux/WSL: CPU + CUDA Tests Debug",
-      "configurePreset": "linux-cuda-debug",
-      "jobs": 4
+      "inherits": "build-base",
+      "configurePreset": "linux-cuda-debug"
     },
     {
       "name": "linux-cuda-release",
       "displayName": "Linux/WSL: CPU + CUDA Tests Release",
-      "configurePreset": "linux-cuda-release",
-      "jobs": 4
+      "inherits": "build-base",
+      "configurePreset": "linux-cuda-release"
     },
     {
       "name": "linux-cusig-debug",
       "displayName": "Linux/WSL: cusig Debug",
+      "inherits": "build-base",
       "configurePreset": "linux-cuda-debug",
-      "jobs": 4,
-      "targets": [
-        "cusig"
-      ]
+      "targets": ["cusig"]
     },
     {
       "name": "linux-cusig-release",
       "displayName": "Linux/WSL: cusig Release",
+      "inherits": "build-base",
       "configurePreset": "linux-cuda-release",
-      "jobs": 4,
-      "targets": [
-        "cusig"
-      ]
+      "targets": ["cusig"]
     },
     {
       "name": "linux-test-app-debug",
       "displayName": "Linux/WSL: Test App Debug",
+      "inherits": "build-base",
       "configurePreset": "linux-cpp-solution-debug",
-      "jobs": 4,
-      "targets": [
-        "test_app"
-      ]
+      "targets": ["test_app"]
     },
     {
       "name": "linux-test-app-release",
       "displayName": "Linux/WSL: Test App Release",
+      "inherits": "build-base",
       "configurePreset": "linux-cpp-solution-release",
-      "jobs": 4,
-      "targets": [
-        "test_app"
-      ]
+      "targets": ["test_app"]
     },
     {
       "name": "linux-cpp-solution-debug",
       "displayName": "Linux/WSL: Full C++ Solution Debug",
       "description": "Build cpsig, cusig, cpsig_tests, cusig_tests, and test_app.",
+      "inherits": "build-base",
       "configurePreset": "linux-cpp-solution-debug",
-      "jobs": 4,
-      "targets": [
-        "pysiglib_cpp_solution"
-      ]
+      "targets": ["pysiglib_cpp_solution"]
     },
     {
       "name": "linux-cpp-solution-release",
       "displayName": "Linux/WSL: Full C++ Solution Release",
       "description": "Build cpsig, cusig, cpsig_tests, cusig_tests, and test_app.",
+      "inherits": "build-base",
       "configurePreset": "linux-cpp-solution-release",
-      "jobs": 4,
-      "targets": [
-        "pysiglib_cpp_solution"
-      ]
+      "targets": ["pysiglib_cpp_solution"]
     },
     {
       "name": "macos-cpu-debug",
       "displayName": "macOS: CPU Tests Debug",
-      "configurePreset": "macos-cpu-debug",
-      "jobs": 4
+      "inherits": "build-base",
+      "configurePreset": "macos-cpu-debug"
     },
     {
       "name": "macos-cpu-release",
       "displayName": "macOS: CPU Tests Release",
-      "configurePreset": "macos-cpu-release",
-      "jobs": 4
+      "inherits": "build-base",
+      "configurePreset": "macos-cpu-release"
     },
     {
       "name": "macos-cpsig-debug",
       "displayName": "macOS: cpsig Debug",
+      "inherits": "build-base",
       "configurePreset": "macos-cpu-debug",
-      "jobs": 4,
-      "targets": [
-        "cpsig"
-      ]
+      "targets": ["cpsig"]
     },
     {
       "name": "macos-cpsig-release",
       "displayName": "macOS: cpsig Release",
+      "inherits": "build-base",
       "configurePreset": "macos-cpu-release",
-      "jobs": 4,
-      "targets": [
-        "cpsig"
-      ]
+      "targets": ["cpsig"]
     }
   ],
   "testPresets": [
     {
-      "name": "windows-cpu-debug",
-      "displayName": "Windows: CPU Tests Debug",
-      "configurePreset": "windows-cpu",
-      "configuration": "Debug",
+      "name": "test-base",
+      "hidden": true,
       "output": {
         "outputOnFailure": true
       }
+    },
+    {
+      "name": "windows-cpu-debug",
+      "displayName": "Windows: CPU Tests Debug",
+      "inherits": "test-base",
+      "configurePreset": "windows-cpu",
+      "configuration": "Debug"
     },
     {
       "name": "windows-cpu-release",
       "displayName": "Windows: CPU Tests Release",
+      "inherits": "test-base",
       "configurePreset": "windows-cpu",
-      "configuration": "Release",
-      "output": {
-        "outputOnFailure": true
-      }
+      "configuration": "Release"
     },
     {
       "name": "windows-cuda-debug",
       "displayName": "Windows: CPU + CUDA Tests Debug",
+      "inherits": "test-base",
       "configurePreset": "windows-cuda",
-      "configuration": "Debug",
-      "output": {
-        "outputOnFailure": true
-      }
+      "configuration": "Debug"
     },
     {
       "name": "windows-cuda-release",
       "displayName": "Windows: CPU + CUDA Tests Release",
+      "inherits": "test-base",
       "configurePreset": "windows-cuda",
-      "configuration": "Release",
-      "output": {
-        "outputOnFailure": true
-      }
+      "configuration": "Release"
     },
     {
       "name": "linux-cpu-debug",
       "displayName": "Linux/WSL: CPU Tests Debug",
-      "configurePreset": "linux-cpu-debug",
-      "output": {
-        "outputOnFailure": true
-      }
+      "inherits": "test-base",
+      "configurePreset": "linux-cpu-debug"
     },
     {
       "name": "linux-cpu-release",
       "displayName": "Linux/WSL: CPU Tests Release",
-      "configurePreset": "linux-cpu-release",
-      "output": {
-        "outputOnFailure": true
-      }
+      "inherits": "test-base",
+      "configurePreset": "linux-cpu-release"
     },
     {
       "name": "linux-cuda-debug",
       "displayName": "Linux/WSL: CPU + CUDA Tests Debug",
-      "configurePreset": "linux-cuda-debug",
-      "output": {
-        "outputOnFailure": true
-      }
+      "inherits": "test-base",
+      "configurePreset": "linux-cuda-debug"
     },
     {
       "name": "linux-cuda-release",
       "displayName": "Linux/WSL: CPU + CUDA Tests Release",
-      "configurePreset": "linux-cuda-release",
-      "output": {
-        "outputOnFailure": true
-      }
+      "inherits": "test-base",
+      "configurePreset": "linux-cuda-release"
     },
     {
       "name": "macos-cpu-debug",
       "displayName": "macOS: CPU Tests Debug",
-      "configurePreset": "macos-cpu-debug",
-      "output": {
-        "outputOnFailure": true
-      }
+      "inherits": "test-base",
+      "configurePreset": "macos-cpu-debug"
     },
     {
       "name": "macos-cpu-release",
       "displayName": "macOS: CPU Tests Release",
-      "configurePreset": "macos-cpu-release",
-      "output": {
-        "outputOnFailure": true
-      }
+      "inherits": "test-base",
+      "configurePreset": "macos-cpu-release"
     }
   ]
 }

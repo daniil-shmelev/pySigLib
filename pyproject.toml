@@ -75,11 +75,12 @@ sdist.exclude = [
     "tests/",
     "docs/",
     ".github/",
-    "*.psd",
-    "*.vcxproj",
-    "*.vcxproj.filters",
     ".readthedocs.yaml",
     "codecov.yml",
+    "CMakePresets.json",
+    "Dockerfile.*",
+    "scripts/",
+    "siglib/test_app/",
 ]
 
 # Single source of truth for version: pysiglib/_version.py.
