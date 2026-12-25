@@ -114,10 +114,13 @@ void with_sk_workspace_(
 	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
+	const cudaStream_t stream = cusig_active_stream();
+	DeviceWorkspacePool<CudaBatchWorkspaceSlot>::ScopedStreamLease lease(workspaces, device, stream);
 	auto& entry = workspaces.devices[device];
 	if (!entry.buffer || requested_bytes > entry.requested_bytes || row_bytes > entry.allocated_bytes()) {
+		lease.sync_before_free();
 		entry.buffer.reset();
-		entry.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(want_cap, row_bytes, op_name);
+		entry.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(want_cap, row_bytes, op_name, 0, true);
 		entry.requested_bytes = requested_bytes;
 	}
 	const uint64_t cap = std::min<uint64_t>(want_cap, std::max<uint64_t>(1, entry.allocated_bytes() / row_bytes));
@@ -1199,11 +1202,12 @@ void launch_gram_kernel_(
 	const size_t ic_bytes = static_cast<size_t>(is_bwd ? (lay.odl1 + 2 * lay.steps_rows) : lay.odl1) * sizeof(T);
 	args.use_sm_ic = multi_strip && (bridge_bytes + ic_bytes <= k_max_smem_bytes);
 	const size_t smem = bridge_bytes + (args.use_sm_ic ? ic_bytes : 0);
+	const cudaStream_t stream = cusig_active_stream();
 	const dim3 grid = make_cuda_batch_grid_chunk(1, args.task_count, 0).grid;
 	if (!is_bwd)
-		sig_kernel_gram_fwd_kernel<T, R, NW><<<grid, W, smem>>>(gram, out, ws_ic, args);
+		sig_kernel_gram_fwd_kernel<T, R, NW><<<grid, W, smem, stream>>>(gram, out, ws_ic, args);
 	else
-		sig_kernel_gram_bwd_kernel<T, R, NW><<<grid, W, smem>>>(gram, derivs, k_grid, out, ws_ic, args);
+		sig_kernel_gram_bwd_kernel<T, R, NW><<<grid, W, smem, stream>>>(gram, derivs, k_grid, out, ws_ic, args);
 }
 
 template<typename T, int R>
@@ -1246,7 +1250,7 @@ void sig_kernel_gram_launch_(
 	};
 	if (args.use_atomic) {
 		const size_t gram_elems = static_cast<size_t>(lay.n1 * lay.n2);
-		CUDA_CHECK(cudaMemsetAsync(out + task_offset * gram_elems, 0, task_count * gram_elems * sizeof(T)));
+		CUDA_CHECK(cudaMemsetAsync(out + task_offset * gram_elems, 0, task_count * gram_elems * sizeof(T), cusig_active_stream()));
 	}
 	if (lay.coarse && do1 == 1) dispatch_gram_nw_<T, 2>(lay.nw, is_bwd, gram, derivs, k_grid, out, ws_ic, args, lay);
 	else if (lay.coarse && do1 == 2) dispatch_gram_nw_<T, 4>(lay.nw, is_bwd, gram, derivs, k_grid, out, ws_ic, args, lay);
@@ -1300,6 +1304,7 @@ void launch_paths_fused_(
 	const size_t sm_x_bytes = static_cast<size_t>(x_rows) * padded_dim_(p.D) * sizeof(T);
 	const size_t br_bytes = (NW > 1) ? static_cast<size_t>(NW * BR_W) * sizeof(T) : 0;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (!is_bwd) {
 		const bool multi_strip = (n2 > W);
 		size_t smem = br_bytes;
@@ -1312,7 +1317,7 @@ void launch_paths_fused_(
 			for (uint64_t off = 0; off < total_tasks;) {
 				const auto chunk = make_cuda_batch_grid_chunk(1, total_tasks, off);
 				p.task_offset = chunk.offset; p.task_count = chunk.size;
-				paths_fwd_kernel<T, R, NW, IS_RBF, false><<<chunk.grid, W, smem>>>(path1, path2, out, nullptr, nullptr, nullptr, p);
+				paths_fwd_kernel<T, R, NW, IS_RBF, false><<<chunk.grid, W, smem, stream>>>(path1, path2, out, nullptr, nullptr, nullptr, p);
 				off += chunk.size;
 			}
 			check_cuda_kernel_launch();
@@ -1323,7 +1328,7 @@ void launch_paths_fused_(
 					for (uint64_t off = 0; off < total_tasks; off += cap) {
 						const uint64_t sz = std::min<uint64_t>(cap, total_tasks - off);
 						p.task_offset = off; p.task_count = sz;
-						paths_fwd_kernel<T, R, NW, IS_RBF, false><<<make_cuda_batch_grid_chunk(1, sz, 0).grid, W, smem>>>(
+						paths_fwd_kernel<T, R, NW, IS_RBF, false><<<make_cuda_batch_grid_chunk(1, sz, 0).grid, W, smem, stream>>>(
 							path1, path2, out, nullptr, nullptr, ws_ic, p);
 					}
 				});
@@ -1356,8 +1361,8 @@ void launch_paths_fused_(
 				pf.task_offset = off; pf.task_count = sz;
 				pb.task_offset = off; pb.task_count = sz;
 				const dim3 grid = make_cuda_batch_grid_chunk(1, sz, 0).grid;
-				paths_fwd_kernel<T, R, NW, IS_RBF, true><<<grid, W, smem_f>>>(path1, path2, nullptr, ws_k, ws_p, ws_ic, pf);
-				paths_bwd_wave_ws_kernel<T, R, NW, IS_RBF><<<grid, W, smem_b>>>(path1, path2, derivs, ws_k, ws_p, ws_ic, grad1, grad2, pb);
+				paths_fwd_kernel<T, R, NW, IS_RBF, true><<<grid, W, smem_f, stream>>>(path1, path2, nullptr, ws_k, ws_p, ws_ic, pf);
+				paths_bwd_wave_ws_kernel<T, R, NW, IS_RBF><<<grid, W, smem_b, stream>>>(path1, path2, derivs, ws_k, ws_p, ws_ic, grad1, grad2, pb);
 			}
 		});
 }
@@ -1413,7 +1418,7 @@ void sig_kernel_cuda_(
 	const uint64_t dl1 = ((length1 - 1) << do1) + 1, dl2 = ((length2 - 1) << do2) + 1;
 	if (!gram || length1 == 1 || length2 == 1) {
 		const uint64_t fill_n = batch_size * (return_grid ? (dl1 * dl2) : 1);
-		fill_kernel<<<make_cuda_1d_grid(fill_n, 256), 256U>>>(out, static_cast<T>(1), fill_n);
+		fill_kernel<<<make_cuda_1d_grid(fill_n, 256), 256U, 0, cusig_active_stream()>>>(out, static_cast<T>(1), fill_n);
 		check_cuda_kernel_launch();
 		return;
 	}
@@ -1445,9 +1450,10 @@ void sig_kernel_paths_cuda_(
 ) {
 	validate_path_kernel_args_(dimension, length1, length2, do1, do2, kernel_type, kernel_param);
 	if (batch1 == 0 || batch2 == 0) return;
+	const cudaStream_t stream = cusig_active_stream();
 	if (length1 == 1 || length2 == 1) {
 		const uint64_t fill_n = is_gram ? (batch1 * batch2) : batch1;
-		fill_kernel<<<make_cuda_1d_grid(fill_n, 256), 256U>>>(out, static_cast<T>(1), fill_n);
+		fill_kernel<<<make_cuda_1d_grid(fill_n, 256), 256U, 0, stream>>>(out, static_cast<T>(1), fill_n);
 		check_cuda_kernel_launch();
 		return;
 	}
@@ -1485,12 +1491,12 @@ void sig_kernel_paths_cuda_(
 				const uint64_t sz = std::min<uint64_t>(cap, total_tasks - off);
 				T* d_gram = ws, *d_tmp_out = d_gram + sz * gram_elems, *d_ic = ic_elems ? (d_tmp_out + sz) : nullptr;
 				const dim3 grid = make_cuda_batch_grid_chunk(1, sz, 0).grid;
-				compute_gram_batch_kernel<T><<<grid, 256U>>>(
+				compute_gram_batch_kernel<T><<<grid, 256U, 0, stream>>>(
 					path1, path2, d_gram, off, sz, batch1, batch2, is_gram, symmetric,
 					length1, length2, static_cast<int>(dimension), kernel_type, kernel_param);
 				sig_kernel_gram_launch_<T>(false, d_gram, nullptr, nullptr, d_tmp_out, d_ic, 0, sz,
 					length1, length2, do1, do2, false);
-				scatter_or_gather_paths_scalar_kernel<T><<<make_cuda_1d_grid(sz, 256), 256U>>>(
+				scatter_or_gather_paths_scalar_kernel<T><<<make_cuda_1d_grid(sz, 256), 256U, 0, stream>>>(
 					d_tmp_out, out, off, sz, batch1, batch2, is_gram, symmetric, transposed_out, false);
 			}
 		});
@@ -1506,8 +1512,9 @@ void sig_kernel_paths_backprop_cuda_(
 	validate_path_kernel_args_(dimension, length1, length2, do1, do2, kernel_type, kernel_param);
 	if (batch1 == 0 || batch2 == 0 || (!grad1 && !grad2)) return;
 
-	if (grad1) CUDA_CHECK(cudaMemsetAsync(grad1, 0, batch1 * length1 * dimension * sizeof(T)));
-	if (grad2) CUDA_CHECK(cudaMemsetAsync(grad2, 0, batch2 * length2 * dimension * sizeof(T)));
+	const cudaStream_t stream = cusig_active_stream();
+	if (grad1) CUDA_CHECK(cudaMemsetAsync(grad1, 0, batch1 * length1 * dimension * sizeof(T), stream));
+	if (grad2) CUDA_CHECK(cudaMemsetAsync(grad2, 0, batch2 * length2 * dimension * sizeof(T), stream));
 	if (length1 == 1 || length2 == 1) { check_cuda_kernel_launch(); return; }
 
 	bool transposed_out = false;
@@ -1566,16 +1573,16 @@ void sig_kernel_paths_backprop_cuda_(
 				T* d_tmp_derivs = d_kgrid + sz * grid_elems;
 				T* d_ic = ic_bwd_elems ? (d_tmp_derivs + sz) : nullptr;
 				const dim3 grid = make_cuda_batch_grid_chunk(1, sz, 0).grid;
-				compute_gram_batch_kernel<T><<<grid, 256U>>>(
+				compute_gram_batch_kernel<T><<<grid, 256U, 0, stream>>>(
 					path1, path2, d_gram, off, sz, batch1, batch2, is_gram, symmetric,
 					length1, length2, static_cast<int>(dimension), kernel_type, kernel_param);
 				sig_kernel_gram_launch_<T>(false, d_gram, nullptr, nullptr, d_kgrid, nullptr, 0, sz,
 					length1, length2, do1, do2, true);
-				scatter_or_gather_paths_scalar_kernel<T><<<make_cuda_1d_grid(sz, 256), 256U>>>(
+				scatter_or_gather_paths_scalar_kernel<T><<<make_cuda_1d_grid(sz, 256), 256U, 0, stream>>>(
 					derivs, d_tmp_derivs, off, sz, batch1, batch2, is_gram, symmetric, transposed_out, true);
 				sig_kernel_gram_launch_<T>(true, d_gram, d_tmp_derivs, d_kgrid, d_dg, d_ic, 0, sz,
 					length1, length2, do1, do2, false);
-				scatter_gram_grad_to_paths_kernel<T><<<grid, 256U>>>(
+				scatter_gram_grad_to_paths_kernel<T><<<grid, 256U, 0, stream>>>(
 					path1, path2, derivs, d_dg, grad1, grad2, off, sz, batch1, batch2,
 					is_gram, symmetric, length1, length2, static_cast<int>(dimension), kernel_type, kernel_param);
 			}

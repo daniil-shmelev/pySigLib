@@ -418,12 +418,13 @@ static void branched_sig_to_log_sig_cuda_method_(
 	}
 	const uint64_t max_chunk_size = use_shared_scratch
 		? CUDA_BATCH_GRID_CAPACITY : workspace->capacity();
+	const cudaStream_t stream = cusig_active_stream();
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset, max_chunk_size);
 		if (use_shared_scratch) {
 			branched_sig_to_log_sig_horner_ker<T, Method, Planar, true>
-				<<<batch_chunk.grid, block, smem>>>(
+				<<<batch_chunk.grid, block, smem, stream>>>(
 				bsig, out, plan.total_length, plan.product_count,
 				plan.d_product_offsets, plan.d_product_factors,
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
@@ -435,7 +436,7 @@ static void branched_sig_to_log_sig_cuda_method_(
 				nullptr, 0, batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_to_log_sig_horner_ker<T, Method, Planar, false>
-				<<<batch_chunk.grid, std::min(block, 256u)>>>(
+				<<<batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				bsig, out, plan.total_length, plan.product_count,
 				plan.d_product_offsets, plan.d_product_factors,
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
@@ -449,8 +450,7 @@ static void branched_sig_to_log_sig_cuda_method_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 template<typename T>
@@ -504,12 +504,13 @@ static void branched_sig_to_log_sig_backprop_cuda_method_(
 	const uint32_t compact_len = basis == nullptr ? 0 : basis->compact_length;
 	if (batch_size == 0)
 		return;
+	const cudaStream_t stream = cusig_active_stream();
 	if (Method != BranchedLogSigMethod::Expanded && compact_len == 0) {
 		const uint64_t input_stride = scalar_term
 			? plan.total_length : plan.total_length - 1;
 		if (input_stride != 0) {
-			CUDA_CHECK(cudaMemset(
-				out, 0, batch_size * input_stride * sizeof(T)));
+			CUDA_CHECK(cudaMemsetAsync(
+				out, 0, batch_size * input_stride * sizeof(T), stream));
 			check_cuda_kernel_launch();
 		}
 		return;
@@ -552,7 +553,7 @@ static void branched_sig_to_log_sig_backprop_cuda_method_(
 			1, batch_size, batch_offset, workspace.capacity());
 		if (use_shared_scratch) {
 			branched_sig_to_log_sig_backprop_horner_ker<
-				T, Method, Planar, true><<<batch_chunk.grid, block, smem>>>(
+				T, Method, Planar, true><<<batch_chunk.grid, block, smem, stream>>>(
 				bsig, derivs, out, plan.total_length, plan.product_count,
 				plan.d_product_offsets, plan.d_product_factors,
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
@@ -566,7 +567,7 @@ static void branched_sig_to_log_sig_backprop_cuda_method_(
 		} else {
 			branched_sig_to_log_sig_backprop_horner_ker<
 				T, Method, Planar, false><<<
-					batch_chunk.grid, std::min(block, 256u)>>>(
+					batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				bsig, derivs, out, plan.total_length, plan.product_count,
 				plan.d_product_offsets, plan.d_product_factors,
 				plan.d_coproduct_offsets, plan.d_coproduct_pairs,
@@ -580,8 +581,7 @@ static void branched_sig_to_log_sig_backprop_cuda_method_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 template<typename T>

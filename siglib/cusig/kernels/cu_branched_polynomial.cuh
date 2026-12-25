@@ -26,7 +26,6 @@
 // One bounded buffer per device, shared by the kernels with and without corrections.
 DeviceWorkspacePool<CudaBatchWorkspaceSlot>& branched_poly_workspaces();
 
-// fn must finish all work on the buffer before it returns.
 template<typename T, typename Fn>
 void with_branched_poly_buffer(uint64_t tasks, size_t row_elements, const char* op_name, Fn&& fn) {
     constexpr size_t budget = 128ULL << 20;
@@ -40,10 +39,13 @@ void with_branched_poly_buffer(uint64_t tasks, size_t row_elements, const char* 
     std::lock_guard lock(workspaces.mutex);
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
+    const cudaStream_t stream = cusig_active_stream();
+    DeviceWorkspacePool<CudaBatchWorkspaceSlot>::ScopedStreamLease lease(workspaces, device, stream);
     auto& slot = workspaces.devices[device];
     if (!slot.buffer || requested > slot.requested_bytes || row_bytes > slot.allocated_bytes()) {
+        lease.sync_before_free();
         slot.buffer.reset();
-        slot.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(rows, row_bytes, op_name);
+        slot.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(rows, row_bytes, op_name, 0, true);
         slot.requested_bytes = requested;
     }
     fn(reinterpret_cast<T*>(slot.buffer->get()),
@@ -55,7 +57,8 @@ void with_branched_poly_buffer(uint64_t tasks, size_t row_elements, const char* 
 // values and those of every thread.
 template<class Kernel, class Launch>
 void run_branched_poly(Kernel kernel, uint64_t batch, uint64_t width, uint64_t ring, uint64_t saved,
-               cudaStream_t stream, Launch launch, uint64_t per_thread = 0) {
+               Launch launch, uint64_t per_thread = 0) {
+    const cudaStream_t stream = cusig_active_stream();
     const size_t bytes = ring*sizeof(double);
     const size_t shared = try_configure_dynamic_smem(kernel, bytes) ? bytes : 0;
     cudaFuncAttributes attributes{};
@@ -71,13 +74,18 @@ void run_branched_poly(Kernel kernel, uint64_t batch, uint64_t width, uint64_t r
             CUDA_CHECK(cudaMemsetAsync(status, 0, sizeof(int), stream));
             for (uint64_t offset = 0; offset < batch;) {
                 const auto chunk = make_cuda_batch_grid_chunk(1, batch, offset, elements ? capacity : batch);
-                launch(chunk, threads, shared, buffer+1, elements, status);
+                launch(chunk, threads, shared, buffer+1, elements, status, stream);
                 offset += chunk.size;
             }
-            int error = 0;
             CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaMemcpyAsync(&error, status, sizeof(int), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            branched_poly_check_status(error);
+            cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+            const bool capturing = cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess
+                && capture_status != cudaStreamCaptureStatusNone;
+            if (!capturing) {
+                int error = 0;
+                CUDA_CHECK(cudaMemcpyAsync(&error, status, sizeof(int), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                branched_poly_check_status(error);
+            }
         });
 }

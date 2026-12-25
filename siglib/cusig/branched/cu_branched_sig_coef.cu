@@ -104,6 +104,7 @@ void launch_branched_sig_coef_forward_(
 		? CUDA_BATCH_GRID_CAPACITY
 		: (owned_workspace == nullptr
 			? batch_count : owned_workspace->capacity());
+	const cudaStream_t stream = cusig_active_stream();
 	uint64_t local_offset = 0;
 	for (uint64_t batch_offset = batch_offset_start;
 		batch_offset < batch_offset_start + batch_count;) {
@@ -119,7 +120,7 @@ void launch_branched_sig_coef_forward_(
 				? local_offset * external_workspace_stride : 0);
 		if (use_shared_storage) {
 			branched_sig_coef_forward_kernel_<T, true><<<
-				batch_chunk.grid, block, smem>>>(
+				batch_chunk.grid, block, smem, stream>>>(
 				path, chunk_state, out, static_cast<uint32_t>(dimension),
 				length == 0 ? 0 : static_cast<uint32_t>(length - 1),
 				length * dimension, cache.cache_size, cache.d_target_indices,
@@ -132,7 +133,7 @@ void launch_branched_sig_coef_forward_(
 				state_stride, nullptr, 0, batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_coef_forward_kernel_<T, false><<<
-				batch_chunk.grid, std::min(block, 256u)>>>(
+				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				path, chunk_state, out, static_cast<uint32_t>(dimension),
 				length == 0 ? 0 : static_cast<uint32_t>(length - 1),
 				length * dimension, cache.cache_size, cache.d_target_indices,
@@ -178,8 +179,7 @@ void branched_sig_coef_cuda_core_(
 	launch_branched_sig_coef_forward_(path, static_cast<T*>(nullptr), out, batch_size,
 		dimension, length, cache, correction, correction_len, correction_batch_stride,
 		correction_segment_stride);
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 template<typename T>
@@ -287,10 +287,9 @@ void branched_sig_coef_backprop_cuda_core_(
 		tree_data, tree_data_len, data_dimension, dimension, max_nodes, planar);
 	if (batch_size == 0)
 		return;
+	const cudaStream_t stream = cusig_active_stream();
 	if (length <= 1) {
-		CUDA_CHECK(cudaMemset(out, 0, batch_size * length * dimension * sizeof(T)));
-		cudaDeviceSynchronize();
-		check_cuda_error();
+		CUDA_CHECK(cudaMemsetAsync(out, 0, batch_size * length * dimension * sizeof(T), stream));
 		return;
 	}
 
@@ -389,7 +388,7 @@ void branched_sig_coef_backprop_cuda_core_(
 			workspace_stride);
 		if (use_shared_backprop) {
 			branched_sig_coef_backprop_kernel_<T, true><<<
-				batch_chunk.grid, block, smem>>>(
+				batch_chunk.grid, block, smem, stream>>>(
 				path, out, state, coefs, derivs,
 				static_cast<uint32_t>(dimension),
 				static_cast<uint32_t>(length - 1), path_stride,
@@ -403,7 +402,7 @@ void branched_sig_coef_backprop_cuda_core_(
 				batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_coef_backprop_kernel_<T, false><<<
-				batch_chunk.grid, std::min(block, 256u)>>>(
+				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				path, out, state, coefs, derivs,
 				static_cast<uint32_t>(dimension),
 				static_cast<uint32_t>(length - 1), path_stride,
@@ -418,8 +417,7 @@ void branched_sig_coef_backprop_cuda_core_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 template<typename T>
@@ -505,8 +503,7 @@ void branched_sig_coef_backprop_cuda_(
 				dimension, length, time_aug, lead_lag, end_time);
 			batch_offset += chunk.size;
 		}
-		cudaDeviceSynchronize();
-		check_cuda_error();
+		check_cuda_kernel_launch();
 	}
 	else {
 		branched_sig_coef_backprop_cuda_core_(path, out, coefs, derivs, tree_data,

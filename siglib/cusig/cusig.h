@@ -42,6 +42,17 @@ extern "C" {
 	*/
 	CUSIG_API const char* cusig_last_error_message() noexcept;
 
+	/**
+	* @brief Sets the active CUDA stream for subsequent cusig calls on the calling thread.
+	* Pass nullptr (default) to use the legacy default stream (stream 0).
+	*/
+	CUSIG_API void cusig_set_stream(void* stream) noexcept;
+
+	/**
+	* @brief Returns the active CUDA stream for the calling thread (nullptr = default stream).
+	*/
+	CUSIG_API void* cusig_get_stream() noexcept;
+
 	
 	/** @defgroup transform_path_cuda_functions Transform path CUDA functions
 	* @{
@@ -193,12 +204,11 @@ extern "C" {
 	* @param fit Output, size = `batch * 2`: the scale and the index of the active prefix.
 	* @param batch Number of paths.
 	* @param segments Number of segments per path.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_cuda_f(const float* gram, float* fit, uint64_t batch, uint64_t segments, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_cuda_f(const float* gram, float* fit, uint64_t batch, uint64_t segments) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_scale_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_cuda_d(const double* gram, double* fit, uint64_t batch, uint64_t segments, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_cuda_d(const double* gram, double* fit, uint64_t batch, uint64_t segments) noexcept;
 
 	/**
 	* @brief Fits the same scales directly from the increments of linear features, on the GPU.
@@ -208,12 +218,11 @@ extern "C" {
 	* @param batch Number of paths.
 	* @param segments Number of segments per path.
 	* @param dimension Dimension of the paths.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_linear_cuda_f(const float* increments, float* fit, uint64_t batch, uint64_t segments, uint64_t dimension, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_linear_cuda_f(const float* increments, float* fit, uint64_t batch, uint64_t segments, uint64_t dimension) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_scale_linear_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_linear_cuda_d(const double* increments, double* fit, uint64_t batch, uint64_t segments, uint64_t dimension, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_scale_linear_cuda_d(const double* increments, double* fit, uint64_t batch, uint64_t segments, uint64_t dimension) noexcept;
 
 	/**
 	* @brief Computes the infinite-depth branched kernel from scaled increments, on the GPU.
@@ -226,12 +235,11 @@ extern "C" {
 	* @param length1 Length of the first paths.
 	* @param length2 Length of the second paths.
 	* @param return_grid Whether to return values at all path vertices.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_cuda_f(const float* gram, float* out, float* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_cuda_f(const float* gram, float* out, float* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_cuda_d(const double* gram, double* out, double* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_cuda_d(const double* gram, double* out, double* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid) noexcept;
 
 	/**
 	* @brief Backpropagates through branched_sig_kernel_polynomial_cuda_f.
@@ -245,12 +253,11 @@ extern "C" {
 	* @param length1 Length of the first paths.
 	* @param length2 Length of the second paths.
 	* @param return_grid Whether derivs holds values at all path vertices.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_backprop_cuda_f(const float* gram, float* grad, const float* derivs, const float* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_backprop_cuda_f(const float* gram, float* grad, const float* derivs, const float* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_backprop_cuda_d(const double* gram, double* grad, const double* derivs, const double* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_backprop_cuda_d(const double* gram, double* grad, const double* derivs, const double* state, uint64_t batch, uint64_t dimension, uint64_t length1, uint64_t length2, bool return_grid) noexcept;
 	/** @} */
 
 	/** @defgroup branched_sig_kernel_polynomial_corrected_cuda_functions Corrected infinite-depth branched kernel functions
@@ -270,12 +277,11 @@ extern "C" {
 	* @param dimension Dimension of the paths.
 	* @param levels Highest corrected level.
 	* @param order Polynomial order in each pair of segments, from 0 to 15.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_scale_cuda_f(const float* gen, float* fit, uint64_t batch, uint64_t segments, uint64_t dimension, uint64_t levels, uint64_t order, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_scale_cuda_f(const float* gen, float* fit, uint64_t batch, uint64_t segments, uint64_t dimension, uint64_t levels, uint64_t order) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_corrected_scale_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_scale_cuda_d(const double* gen, double* fit, uint64_t batch, uint64_t segments, uint64_t dimension, uint64_t levels, uint64_t order, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_scale_cuda_d(const double* gen, double* fit, uint64_t batch, uint64_t segments, uint64_t dimension, uint64_t levels, uint64_t order) noexcept;
 
 	/**
 	* @brief Computes the infinite-depth branched kernel of corrected paths, on the GPU.
@@ -290,12 +296,11 @@ extern "C" {
 	* @param segments2 Number of segments of the second paths.
 	* @param order Polynomial order in each pair of segments, from 0 to 15.
 	* @param return_grid Whether to return values at all path vertices.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_cuda_f(const float* gen1, const float* gen2, float* out, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_cuda_f(const float* gen1, const float* gen2, float* out, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_corrected_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_cuda_d(const double* gen1, const double* gen2, double* out, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_cuda_d(const double* gen1, const double* gen2, double* out, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid) noexcept;
 
 	/**
 	* @brief Backpropagates through branched_sig_kernel_polynomial_corrected_cuda_f.
@@ -316,12 +321,11 @@ extern "C" {
 	* @param segments2 Number of segments of the second paths.
 	* @param order Polynomial order in each pair of segments, from 0 to 15.
 	* @param return_grid Whether derivs holds values at all path vertices.
-	* @param stream CUDA stream of the caller (`cudaStream_t`). It is synchronized before returning, to report errors.
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_backprop_cuda_f(const float* gen1, const float* gen2, const float* derivs, float* grad1, float* grad2, float* pull1, float* pull2, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_backprop_cuda_f(const float* gen1, const float* gen2, const float* derivs, float* grad1, float* grad2, float* pull1, float* pull2, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid) noexcept;
 	/** @copydoc branched_sig_kernel_polynomial_corrected_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_backprop_cuda_d(const double* gen1, const double* gen2, const double* derivs, double* grad1, double* grad2, double* pull1, double* pull2, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid, void* stream = nullptr) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_kernel_polynomial_corrected_backprop_cuda_d(const double* gen1, const double* gen2, const double* derivs, double* grad1, double* grad2, double* pull1, double* pull2, uint64_t batch, uint64_t dimension, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool return_grid) noexcept;
 	/** @} */
 
 	/** @defgroup branched_sig_kernel_cuda_functions Branched sig kernel CUDA functions

@@ -65,7 +65,7 @@ inline void cuda_stage_prepend_scalar(
 	const uint64_t total = batch_size * full_len;
 	const unsigned int grid = static_cast<unsigned int>(std::min<uint64_t>(
 		(total + block - 1) / block, CUDA_BATCH_GRID_LIMIT));
-	cuda_prepend_scalar_kernel<T><<<grid, block>>>(
+	cuda_prepend_scalar_kernel<T><<<grid, block, 0, cusig_active_stream()>>>(
 		in_stripped, out_full, full_len, total, leading_value);
 	check_cuda_error();
 }
@@ -82,7 +82,7 @@ inline void cuda_stage_strip_scalar(
 	const uint64_t total = batch_size * (full_len - 1);
 	const unsigned int grid = static_cast<unsigned int>(std::min<uint64_t>(
 		(total + block - 1) / block, CUDA_BATCH_GRID_LIMIT));
-	cuda_strip_scalar_kernel<T><<<grid, block>>>(
+	cuda_strip_scalar_kernel<T><<<grid, block, 0, cusig_active_stream()>>>(
 		in_full, out_stripped, full_len, total);
 	check_cuda_error();
 }

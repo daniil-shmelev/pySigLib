@@ -240,14 +240,16 @@ void signature_cuda_core_(
 	const uint64_t sig_stride = scalar_term ? full_sig_len : full_sig_len - 1;
 	const uint64_t path_flat_len = dimension * length;
 
+	const cudaStream_t stream = cusig_active_stream();
+
 	if (t_length <= 1 || degree <= 1 || (t_dimension == 1 && correction_len == 0)) {
 		const size_t output_size = checked_cuda_size_mul(
 			static_cast<size_t>(batch_size), static_cast<size_t>(sig_stride),
 			"CUDA signature endpoint output");
 		if (output_size == 0) return;
 		if (t_length <= 1 && !scalar_term) {
-			CUDA_CHECK(cudaMemset(out, 0, checked_cuda_size_mul(
-				output_size, sizeof(T), "CUDA signature trivial output")));
+			CUDA_CHECK(cudaMemsetAsync(out, 0, checked_cuda_size_mul(
+				output_size, sizeof(T), "CUDA signature trivial output"), stream));
 			return;
 		}
 		const SignaturePath<T> input = {
@@ -256,7 +258,7 @@ void signature_cuda_core_(
 			correction_len == 0 ? lead_lag : false,
 			t_length > 1 ? end_time / T(t_length - 1) : T(0)
 		};
-		signature_endpoint_ker<T><<<make_cuda_1d_grid(output_size, 128), 128>>>(
+		signature_endpoint_ker<T><<<make_cuda_1d_grid(output_size, 128), 128, 0, stream>>>(
 			path, out, t_dimension, t_length, sig_stride, output_size, input, scalar_term);
 		check_cuda_kernel_launch();
 		return;
@@ -266,15 +268,15 @@ void signature_cuda_core_(
 		auto level_index_host = std::make_unique<uint64_t[]>(degree + 2);
 		host_populate_level_index(level_index_host.get(), dimension, degree + 2);
 		const size_t level_index_bytes = (degree + 2) * sizeof(uint64_t);
-		CudaBuf<uint64_t> d_level_index(level_index_bytes);
-		CUDA_CHECK(cudaMemcpy(d_level_index.get(), level_index_host.get(), level_index_bytes, cudaMemcpyHostToDevice));
+		StreamCudaBuf<uint64_t> d_level_index(level_index_bytes, stream);
+		CUDA_CHECK(cudaMemcpyAsync(d_level_index.get(), level_index_host.get(), level_index_bytes, cudaMemcpyHostToDevice, stream));
 		const size_t workspace_row = checked_cuda_size_mul(
 			5, static_cast<size_t>(full_sig_len), "CUDA signature correction workspace");
 		CudaBatchWorkspace<T> workspace(batch_size, workspace_row, "CUDA signature correction workspace");
 		const unsigned int threads_per_block = std::min(host_choose_threads_per_block(full_sig_len), 128u);
 		for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 			const auto batch_chunk = make_cuda_batch_grid_chunk(1, batch_size, batch_offset, workspace.capacity());
-			signature_correction_ker<T><<<batch_chunk.grid, threads_per_block>>>(
+			signature_correction_ker<T><<<batch_chunk.grid, threads_per_block, 0, stream>>>(
 				path, out, correction, correction_len,
 				correction_batch_stride, correction_segment_stride,
 				d_level_index.get(), data_dimension, dimension, length, degree,
@@ -294,7 +296,7 @@ void signature_cuda_core_(
 	const int dim = static_cast<int>(t_dimension);
 
 	if (cuda_horner::try_forward(path, out, batch_size, dim, static_cast<int>(degree),
-		steps, sig_stride, input, scalar_term)) return;
+		steps, sig_stride, input, scalar_term, stream)) return;
 
 	if (degree > MAX_GENERIC_DEGREE)
 		throw std::invalid_argument(
@@ -332,12 +334,12 @@ void signature_cuda_core_(
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(grid_x, batch_size, batch_offset);
 		if (use_shared_cache) {
-			signature_per_word_generic_ker<T, true><<<batch_chunk.grid, block, smem>>>(
+			signature_per_word_generic_ker<T, true><<<batch_chunk.grid, block, smem, stream>>>(
 				path, out, dim, steps, chunk_size, static_cast<int>(degree),
 				sig_stride, level_offset, level_size, input, scalar_term,
 				batch_chunk.offset, batch_chunk.size);
 		} else {
-			signature_per_word_generic_ker<T, false><<<batch_chunk.grid, block>>>(
+			signature_per_word_generic_ker<T, false><<<batch_chunk.grid, block, 0, stream>>>(
 				path, out, dim, steps, 1, static_cast<int>(degree),
 				sig_stride, level_offset, level_size, input, scalar_term,
 				batch_chunk.offset, batch_chunk.size);
@@ -372,11 +374,11 @@ void signature_cuda_(
 			if (!dimension) throw std::invalid_argument("signature_cuda received path of dimension 0");
 			validate_signature_correction_args_cuda_(correction, correction_len, dimension, degree, lead_lag);
 			signature_prefix_suffix_correction_cuda<false, T>(path, out, nullptr, batch_size, dimension, length, degree,
-				time_aug, end_time, scalar_term, nullptr, ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
+				time_aug, end_time, scalar_term, cusig_active_stream(), ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
 			return;
 		}
 		signature_prefix_suffix_cuda(path, out, batch_size, dimension, length, degree,
-			time_aug, lead_lag, end_time, scalar_term, nullptr, ps_split);
+			time_aug, lead_lag, end_time, scalar_term, cusig_active_stream(), ps_split);
 		return;
 	}
 	if (dimension == 0) throw std::invalid_argument("signature_cuda received path of dimension 0");

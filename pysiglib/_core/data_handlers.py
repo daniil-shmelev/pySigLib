@@ -21,7 +21,7 @@ import torch
 
 from .param_checks import check_type, check_non_neg, check_type_multiple, check_dtype, ensure_contiguous_storage
 from .dtypes import DTYPES
-from ..load_siglib import BUILT_WITH_CUDA
+from ..load_siglib import BUILT_WITH_CUDA, CUSIG
 
 def names_str(name_list):
     return ", ".join(name_list)
@@ -75,15 +75,16 @@ def check_handlers_compatible(lhs, rhs, names_desc, *, check_batch=True):
 
 
 def call_cuda(fn, device, *args):
-    """Invoke a CUSIG C entry point on ``device`` with stream synchronization."""
+    """Invoke a CUSIG C entry point on ``device`` using PyTorch's current CUDA stream."""
     with torch.cuda.device(device):
-        cur_stream = torch.cuda.current_stream(device)
-        default_stream = torch.cuda.default_stream(device)
-        if cur_stream != default_stream:
-            cur_stream.synchronize()
-            err_code = fn(*args)
-            cur_stream.wait_stream(default_stream)
-            return err_code
+        cur_stream = torch.cuda.current_stream(device).cuda_stream
+        prev_stream = CUSIG.cusig_get_stream()
+        if cur_stream != (prev_stream or 0):
+            CUSIG.cusig_set_stream(cur_stream)
+            try:
+                return fn(*args)
+            finally:
+                CUSIG.cusig_set_stream(prev_stream)
         return fn(*args)
 
 

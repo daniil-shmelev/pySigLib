@@ -241,9 +241,10 @@ void backward_degree_two(
 	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
+	DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>>::ScopedStreamLease lease(workspaces, device, stream);
 	auto& buffer = workspaces.devices[device];
 	const uint64_t cap = std::max<uint64_t>(1, std::min<uint64_t>(batch_size, (size_t(64) << 20) / std::max<size_t>(1, row_bytes)));
-	T* scratch = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA degree-two backprop"));
+	T* scratch = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA degree-two backprop", lease));
 	for (uint64_t off = 0; off < batch_size;) {
 		const uint64_t sz = std::min<uint64_t>(cap, batch_size - off);
 		launch_tiles(scratch, off, sz);
@@ -867,8 +868,9 @@ bool launch_tree_bwd_(
 	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
+	DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>>::ScopedStreamLease lease(workspaces, device, stream);
 	auto& buffer = workspaces.devices[device];
-	T* ws = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA signature backprop"));
+	T* ws = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA signature backprop", lease));
 
 	const uint64_t conv_gx = (static_cast<uint64_t>(orig_length) * data_dim + 255) / 256;
 	for (uint64_t off = 0; off < batch_size;) {

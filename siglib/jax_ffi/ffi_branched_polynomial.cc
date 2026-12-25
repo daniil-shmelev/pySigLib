@@ -25,8 +25,8 @@ namespace {
 using namespace pysiglib_ffi;
 
 // ---------------------------------------------------------------------------
-// Native functions. Every call ends with n_jobs on the CPU and with the stream
-// on CUDA, which the native code uses and synchronizes itself.
+// Native functions. Every call ends with n_jobs on the CPU, and uses the
+// active CUDA stream via ScopedCusigStream on CUDA.
 // ---------------------------------------------------------------------------
 
 #define PYSIGLIB_POLY_FUNCTIONS(SUFFIX)                                                             \
@@ -49,7 +49,9 @@ struct Cpu {
     template <typename T>
     using Fns = PolyCpuFns<T>;
     using Context = int;
-    static ffi::Error Result(const char* name, int err_code) {
+    template <typename Fn, typename... Args>
+    static ffi::Error Call(const char* name, Context n_jobs, Fn fn, Args&&... args) {
+        const int err_code = fn(std::forward<Args>(args)..., n_jobs);
         return err_code ? NativeCallErrorCpu(name, err_code) : ffi::Error::Success();
     }
 };
@@ -67,7 +69,10 @@ struct Cuda {
     template <typename T>
     using Fns = PolyCudaFns<T>;
     using Context = cudaStream_t;
-    static ffi::Error Result(const char* name, int err_code) {
+    template <typename Fn, typename... Args>
+    static ffi::Error Call(const char* name, Context stream, Fn fn, Args&&... args) {
+        ScopedCusigStream stream_guard(stream);
+        const int err_code = fn(std::forward<Args>(args)...);
         return err_code ? NativeCallErrorCuda(name, err_code) : ffi::Error::Success();
     }
 };
@@ -115,8 +120,8 @@ ffi::Error BranchedSigKernelPolyScaleImpl(
     GramSpec spec;
     if (auto msg = GetGramSpec(gram, spec); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
-        return Backend::Result("branched_sig_kernel_polynomial_scale", Backend::template Fns<T>::scale(
-            BufferData<T>(gram), BufferData<T>(fit), spec.batch_size, spec.length1, context));
+        return Backend::Call("branched_sig_kernel_polynomial_scale", context, Backend::template Fns<T>::scale,
+            BufferData<T>(gram), BufferData<T>(fit), spec.batch_size, spec.length1);
     });
 }
 
@@ -134,9 +139,9 @@ ffi::Error BranchedSigKernelPolyPdeImpl(
     if (auto msg = GetGramSpec(gram, spec); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         T* state_ptr = BufferElementCount(state) == 0 ? nullptr : BufferData<T>(state);
-        return Backend::Result("branched_sig_kernel_polynomial", Backend::template Fns<T>::kernel(
+        return Backend::Call("branched_sig_kernel_polynomial", context, Backend::template Fns<T>::kernel,
             BufferData<T>(gram), BufferData<T>(out), state_ptr, spec.batch_size,
-            static_cast<std::uint64_t>(dimension), spec.length1 + 1, spec.length2 + 1, return_grid, context));
+            static_cast<std::uint64_t>(dimension), spec.length1 + 1, spec.length2 + 1, return_grid);
     });
 }
 
@@ -156,9 +161,9 @@ ffi::Error BranchedSigKernelPolyPdeBackpropImpl(
     if (auto msg = GetGramSpec(gram, spec); !msg.empty()) return InvalidArgument(msg);
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         const T* state_ptr = BufferElementCount(state) == 0 ? nullptr : BufferData<T>(state);
-        return Backend::Result("branched_sig_kernel_polynomial_backprop", Backend::template Fns<T>::kernel_backprop(
+        return Backend::Call("branched_sig_kernel_polynomial_backprop", context, Backend::template Fns<T>::kernel_backprop,
             BufferData<T>(gram), BufferData<T>(out), BufferData<T>(derivs), state_ptr, spec.batch_size,
-            static_cast<std::uint64_t>(dimension), spec.length1 + 1, spec.length2 + 1, return_grid, context));
+            static_cast<std::uint64_t>(dimension), spec.length1 + 1, spec.length2 + 1, return_grid);
     });
 }
 
@@ -213,8 +218,8 @@ ffi::Error BranchedSigKernelPolyCorrectedScaleImpl(
     if (auto msg = ValidateSameFloatDtype("gen", gen, "fit", fit); !msg.empty()) return InvalidArgument(msg);
     if (BufferElementCount(fit) != 2 * s.batch) return InvalidArgument("unexpected scale output shape");
     return DispatchFloatDtype(BufferElementType(gen), [&]<typename T>() -> ffi::Error {
-        return Backend::Result("branched_sig_kernel_polynomial_corrected_scale", Backend::template Fns<T>::corrected_scale(
-            BufferData<T>(gen), BufferData<T>(fit), s.batch, s.segments1, s.dim, s.levels, s.order, context));
+        return Backend::Call("branched_sig_kernel_polynomial_corrected_scale", context, Backend::template Fns<T>::corrected_scale,
+            BufferData<T>(gen), BufferData<T>(fit), s.batch, s.segments1, s.dim, s.levels, s.order);
     });
 }
 
@@ -229,9 +234,9 @@ ffi::Error BranchedSigKernelPolyCorrectedImpl(
     if (auto msg = ValidateSameFloatDtype("gen1", gen1, "out", out); !msg.empty()) return InvalidArgument(msg);
     if (BufferElementCount(out) != s.output()) return InvalidArgument("unexpected corrected kernel output shape");
     return DispatchFloatDtype(BufferElementType(gen1), [&]<typename T>() -> ffi::Error {
-        return Backend::Result("branched_sig_kernel_polynomial_corrected", Backend::template Fns<T>::corrected(
+        return Backend::Call("branched_sig_kernel_polynomial_corrected", context, Backend::template Fns<T>::corrected,
             BufferData<T>(gen1), BufferData<T>(gen2), BufferData<T>(out), s.batch, s.dim, s.levels,
-            s.segments1, s.segments2, s.order, s.grid, context));
+            s.segments1, s.segments2, s.order, s.grid);
     });
 }
 
@@ -252,10 +257,10 @@ ffi::Error BranchedSigKernelPolyCorrectedBackpropImpl(
         || BufferElementCount(pull1) != s.batch || BufferElementCount(pull2) != s.batch)
         return InvalidArgument("unexpected corrected kernel backprop shape");
     return DispatchFloatDtype(BufferElementType(gen1), [&]<typename T>() -> ffi::Error {
-        return Backend::Result("branched_sig_kernel_polynomial_corrected_backprop", Backend::template Fns<T>::corrected_backprop(
+        return Backend::Call("branched_sig_kernel_polynomial_corrected_backprop", context, Backend::template Fns<T>::corrected_backprop,
             BufferData<T>(gen1), BufferData<T>(gen2), BufferData<T>(derivs), BufferData<T>(grad1),
             BufferData<T>(grad2), BufferData<T>(pull1), BufferData<T>(pull2), s.batch, s.dim, s.levels,
-            s.segments1, s.segments2, s.order, s.grid, context));
+            s.segments1, s.segments2, s.order, s.grid);
     });
 }
 

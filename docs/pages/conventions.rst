@@ -14,6 +14,12 @@ parameters (batch size, path length, dimension, truncation degree, etc.), and
 the hardware. We recommend benchmarking on your own setup to determine the
 best device for your workload.
 
+CUDA operations execute asynchronously on the active PyTorch CUDA stream (or
+XLA's execution stream in JAX) without device-wide synchronization. To avoid
+host-stalling GPU-to-CPU syncs on the hot path, post-call numerical warning
+checks (for NaN/Inf or negative kernel values) are skipped by default on CUDA
+tensors; set ``PYSIGLIB_CUDA_CHECK_FINITE=1`` to enable them when debugging.
+
 CPU Parallelism
 ----------------
 

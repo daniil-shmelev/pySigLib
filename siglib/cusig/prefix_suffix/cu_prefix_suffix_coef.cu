@@ -654,7 +654,7 @@ template<class T, bool Backward>
 bool prefix_suffix_coef_cuda(const T* path, T* out, const T* coefs, const T* seeds, const uint64_t* indices,
 	const uint64_t* degrees, const uint64_t* metadata, uint64_t count, uint64_t batch, uint64_t dimension,
 	uint64_t length, uint64_t width, bool prefixes, bool time_aug, bool lead_lag, T end_time,
-	SigCoefCudaWorkspace& ws, cudaStream_t stream) {
+	SigCoefCudaWorkspace& ws, CudaStreamFence& fence, cudaStream_t stream) {
 	const uint64_t aug_dim = pc::add(pc::mul(dimension, lead_lag ? 2 : 1), time_aug);
 	if (aug_dim > UINT32_MAX) return false;
 	const uint64_t segments = pc::mul(length - 1, lead_lag ? 2 : 1);
@@ -667,13 +667,13 @@ bool prefix_suffix_coef_cuda(const T* path, T* out, const T* coefs, const T* see
 	const uint64_t metadata_size = pc::add(pc::mul(3, count), pc::add(metadata[count - 1], degrees[count - 1]));
 	const uint64_t metadata_bytes = pc::mul(metadata_size, sizeof(uint64_t));
 	const uint64_t budget = pc::workspace_limit() - metadata_bytes - (Backward ? sizeof(int) : 0);
-	if (ws.scratch_bytes > budget) ws.release_scratch();
+	if (ws.scratch_bytes > budget) { fence.sync_before_free(); ws.release_scratch(); }
 
-	CudaBuf<uint64_t> temp_meta;
+	StreamCudaBuf<uint64_t> temp_meta;
 	const uint64_t* device_table = nullptr;
 	if (use_table) {
-		uint64_t* dst = ws.acquire_meta(metadata_size, stream);
-		if (!dst) { temp_meta = CudaBuf<uint64_t>(metadata_bytes); dst = temp_meta.get(); }
+		uint64_t* dst = ws.acquire_meta(metadata_size, fence);
+		if (!dst) { temp_meta = StreamCudaBuf<uint64_t>(metadata_bytes, stream); dst = temp_meta.get(); }
 		CUDA_CHECK(cudaMemcpyAsync(dst, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
 		device_table = dst;
 	}
@@ -686,7 +686,7 @@ bool prefix_suffix_coef_cuda(const T* path, T* out, const T* coefs, const T* see
 		if (capacity) CUDA_CHECK(cudaStreamSynchronize(stream));
 		checkpoint_storage.reset();
 		capacity = 0;
-		if ((scratch = static_cast<T*>(ws.small_scratch(bytes, stream)))) { capacity = bytes; return true; }
+		if ((scratch = static_cast<T*>(ws.small_scratch(bytes, fence)))) { capacity = bytes; return true; }
 		void* ptr = nullptr;
 		auto& ordered = checkpoint_storage.get_deleter().ordered;
 		auto status = ordered ? cudaMallocAsync(&ptr, bytes, stream) : cudaMalloc(&ptr, bytes);
@@ -795,7 +795,7 @@ bool prefix_suffix_coef_cuda(const T* path, T* out, const T* coefs, const T* see
 	return *ws.retry_host == 0;
 }
 
-#define INSTANTIATE_PACKET(T, B) template bool prefix_suffix_coef_cuda<T, B>(const T*, T*, const T*, const T*, const uint64_t*, const uint64_t*, const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, bool, T, SigCoefCudaWorkspace&, cudaStream_t)
+#define INSTANTIATE_PACKET(T, B) template bool prefix_suffix_coef_cuda<T, B>(const T*, T*, const T*, const T*, const uint64_t*, const uint64_t*, const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, bool, T, SigCoefCudaWorkspace&, CudaStreamFence&, cudaStream_t)
 INSTANTIATE_PACKET(float, false);
 INSTANTIATE_PACKET(float, true);
 INSTANTIATE_PACKET(double, false);

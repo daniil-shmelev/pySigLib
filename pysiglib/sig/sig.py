@@ -20,7 +20,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
+from .._core.param_checks import check_type, check_non_neg, check_n_jobs, should_check_cuda_warnings
 from .._core.error_codes import err_msg
 from ..load_siglib import (
     CPSIG_SIGNATURE,
@@ -327,22 +327,23 @@ def sig(
         raise RuntimeError(
             "Error in pysiglib.sig: " + err_msg(err_code, result.device))
 
-    if isinstance(result.data, np.ndarray):
-        has_bad = not np.isfinite(result.data).all()
-    elif result.data.is_cuda:
-        bounds = torch.stack(torch.aminmax(result.data)).tolist() if result.data.numel() else ()
-        has_bad = not all(math.isfinite(value) for value in bounds)
-    elif result.data.device.type == "cpu":
-        has_bad = not np.isfinite(result.data.detach().numpy()).all()
-    else:
-        has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
-    if has_bad:
-        warnings.warn(
-            "sig produced NaN or Inf values. This is typically caused by paths "
-            "with large increments, leading to numerical overflow. Consider "
-            "normalizing your paths.",
-            RuntimeWarning,
-            stacklevel=2
-        )
+    if should_check_cuda_warnings(result.data):
+        if isinstance(result.data, np.ndarray):
+            has_bad = not np.isfinite(result.data).all()
+        elif result.data.is_cuda:
+            bounds = torch.stack(torch.aminmax(result.data)).tolist() if result.data.numel() else ()
+            has_bad = not all(math.isfinite(value) for value in bounds)
+        elif result.data.device.type == "cpu":
+            has_bad = not np.isfinite(result.data.detach().numpy()).all()
+        else:
+            has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
+        if has_bad:
+            warnings.warn(
+                "sig produced NaN or Inf values. This is typically caused by paths "
+                "with large increments, leading to numerical overflow. Consider "
+                "normalizing your paths.",
+                RuntimeWarning,
+                stacklevel=2
+            )
 
     return result.data

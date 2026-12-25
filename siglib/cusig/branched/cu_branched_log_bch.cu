@@ -546,9 +546,10 @@ void branched_log_sig_from_path_cuda_(
 	if (length == 1) {
 		const uint64_t output_elements = checked_mkw_product_(
 			batch_size, data.m, "MKW BCH output size overflow");
-		CUDA_CHECK(cudaMemset(
+		CUDA_CHECK(cudaMemsetAsync(
 			out, 0, checked_mkw_product_(output_elements, sizeof(T),
-				"MKW BCH output byte size overflow")));
+				"MKW BCH output byte size overflow"),
+			cusig_active_stream()));
 		check_cuda_kernel_launch();
 		return;
 	}
@@ -881,31 +882,32 @@ void launch_mkw_backward_(
 	size_t shared_size,
 	const CuMkwBchDeviceData& data
 ) {
+	const cudaStream_t stream = cusig_active_stream();
 	if (sparse_forward && sparse_reverse) {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, true, SaveStates, true, Shared><<<
-				static_cast<unsigned int>(batch), threads, shared_size>>>(
+				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
 					length, dimension, data);
 	}
 	else if (sparse_forward) {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, true, SaveStates, false, Shared><<<
-				static_cast<unsigned int>(batch), threads, shared_size>>>(
+				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
 					length, dimension, data);
 	}
 	else if (sparse_reverse) {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, false, SaveStates, true, Shared><<<
-				static_cast<unsigned int>(batch), threads, shared_size>>>(
+				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
 					length, dimension, data);
 	}
 	else {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, false, SaveStates, false, Shared><<<
-				static_cast<unsigned int>(batch), threads, shared_size>>>(
+				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
 					length, dimension, data);
 	}
@@ -935,11 +937,12 @@ void branched_log_sig_from_path_backprop_cuda_(
 		batch_size, path_stride, "MKW BCH path gradient size overflow");
 	checked_mkw_product_(
 		batch_size, data.m, "MKW BCH output derivative size overflow");
+	const cudaStream_t stream = cusig_active_stream();
 	if (length == 1 || data.m == 0) {
 		if (path_elements != 0) {
-			CUDA_CHECK(cudaMemset(path_derivs, 0, checked_mkw_product_(
+			CUDA_CHECK(cudaMemsetAsync(path_derivs, 0, checked_mkw_product_(
 				path_elements, sizeof(T),
-				"MKW BCH path gradient byte size overflow")));
+				"MKW BCH path gradient byte size overflow"), stream));
 			check_cuda_kernel_launch();
 		}
 		return;
@@ -959,21 +962,25 @@ void branched_log_sig_from_path_backprop_cuda_(
 	const uint64_t workspace_bytes = checked_mkw_product_(
 		workspace_per_batch, sizeof(T),
 		"MKW BCH backward workspace byte size overflow");
-	size_t free_memory = 0;
-	size_t total_memory = 0;
-	CUDA_CHECK(cudaMemGetInfo(&free_memory, &total_memory));
-	const uint64_t reservation_bytes = checked_mkw_product_(
-		2, workspace_bytes,
-		"MKW BCH backward memory reservation overflow");
-	uint64_t chunk_size = workspace_bytes == 0
-		? batch_size
-		: free_memory / reservation_bytes;
+	cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+	const bool capturing = cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess
+		&& capture_status != cudaStreamCaptureStatusNone;
+	uint64_t chunk_size = batch_size;
+	if (!capturing && workspace_bytes != 0) {
+		size_t free_memory = 0;
+		size_t total_memory = 0;
+		CUDA_CHECK(cudaMemGetInfo(&free_memory, &total_memory));
+		const uint64_t reservation_bytes = checked_mkw_product_(
+			2, workspace_bytes,
+			"MKW BCH backward memory reservation overflow");
+		chunk_size = free_memory / reservation_bytes;
+	}
 	chunk_size = std::max<uint64_t>(1, chunk_size);
 	chunk_size = std::min<uint64_t>(
 		std::min<uint64_t>(batch_size, chunk_size), CUDA_GRID_X_LIMIT);
-	CudaBuf<T> workspace(checked_mkw_product_(
+	StreamCudaBuf<T> workspace(checked_mkw_product_(
 		chunk_size, workspace_bytes,
-		"MKW BCH backward workspace allocation overflow"));
+		"MKW BCH backward workspace allocation overflow"), stream);
 
 	unsigned int threads = static_cast<unsigned int>(
 		std::min<uint64_t>(64, data.m));
@@ -1079,27 +1086,36 @@ void branched_log_sig_join_cuda_(
 ) {
 	const auto data = get_cuda_mkw_bch_cache_(dimension, max_nodes).device_data();
 	if (batch_size == 0) return;
+	const cudaStream_t stream = cusig_active_stream();
 	if (data.m == 0) {
 		if constexpr (Backward) {
 			const uint64_t bytes = checked_mkw_product_(
 				checked_mkw_product_(batch_size, dimension, "MKW join gradient overflow"),
 				sizeof(T), "MKW join gradient byte size overflow");
-			if (bytes) CUDA_CHECK(cudaMemset(displacement_derivs, 0, bytes));
+			if (bytes) CUDA_CHECK(cudaMemsetAsync(displacement_derivs, 0, bytes, stream));
 		}
 		return;
 	}
 	const uint64_t workspace_bytes = checked_mkw_product_(
 		checked_mkw_product_(data.m2, data.m, "MKW join workspace overflow"),
 		(Backward ? 2 : 1) * sizeof(T), "MKW join workspace byte size overflow");
-	size_t free_memory = 0, total_memory = 0;
-	CUDA_CHECK(cudaMemGetInfo(&free_memory, &total_memory));
-	const uint64_t reservation = checked_mkw_product_(2, workspace_bytes, "MKW join reservation overflow");
-	const uint64_t chunk_size = std::min<uint64_t>(std::min<uint64_t>(batch_size, CUDA_GRID_X_LIMIT),
-		std::max<uint64_t>(1, free_memory / reservation));
-	CudaBuf<T> workspace(checked_mkw_product_(chunk_size, workspace_bytes, "MKW join allocation overflow"));
+	cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+	const bool capturing = cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess
+		&& capture_status != cudaStreamCaptureStatusNone;
+	uint64_t chunk_size = std::min<uint64_t>(batch_size, CUDA_GRID_X_LIMIT);
+	if (!capturing) {
+		size_t free_memory = 0, total_memory = 0;
+		CUDA_CHECK(cudaMemGetInfo(&free_memory, &total_memory));
+		const uint64_t reservation = checked_mkw_product_(2, workspace_bytes, "MKW join reservation overflow");
+		chunk_size = std::min<uint64_t>(chunk_size,
+			std::max<uint64_t>(1, free_memory / reservation));
+	}
+	StreamCudaBuf<T> workspace(
+		checked_mkw_product_(chunk_size, workspace_bytes, "MKW join allocation overflow"),
+		stream);
 	for (uint64_t offset = 0; offset < batch_size; offset += chunk_size) {
 		const uint64_t count = std::min(chunk_size, batch_size - offset);
-		branched_log_sig_join_kernel_<T, Backward><<<static_cast<unsigned int>(count), 128>>>(
+		branched_log_sig_join_kernel_<T, Backward><<<static_cast<unsigned int>(count), 128, 0, stream>>>(
 			logsig + offset * data.m, displacement + offset * dimension, out + offset * data.m,
 			Backward ? displacement_derivs + offset * dimension : nullptr,
 			Backward ? derivs + offset * data.m : nullptr, workspace.get(), dimension, prepend, data);

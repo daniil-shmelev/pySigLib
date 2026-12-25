@@ -200,8 +200,9 @@ bool launch_tree_fwd_(
 	std::lock_guard lock(workspaces.mutex);
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
+	DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>>::ScopedStreamLease lease(workspaces, device, stream);
 	auto& buffer = workspaces.devices[device];
-	T* ws = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA signature chunked forward"));
+	T* ws = reinterpret_cast<T*>(acquire_sig_workspace_(buffer, cap * row_bytes, "CUDA signature chunked forward", lease));
 	for (uint64_t off = 0; off < batch_size;) {
 		const uint64_t sz = std::min<uint64_t>(cap, batch_size - off);
 		T* chunk_sigs = ws;

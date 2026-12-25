@@ -42,12 +42,14 @@ __device__ __forceinline__ void static_for(Fn&& fn) {
 inline std::byte* acquire_sig_workspace_(
 	std::unique_ptr<CudaBatchWorkspace<std::byte>>& buffer,
 	size_t needed_bytes,
-	const char* op_name
+	const char* op_name,
+	DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>>::ScopedStreamLease& lease
 ) {
 	const size_t allocated = buffer ? buffer->capacity() * buffer->row_elements() : 0;
 	if (needed_bytes > allocated) {
+		lease.sync_before_free();
 		buffer.reset();
-		buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(1, needed_bytes, op_name);
+		buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(1, needed_bytes, op_name, 0, true);
 	}
 	return buffer->get();
 }

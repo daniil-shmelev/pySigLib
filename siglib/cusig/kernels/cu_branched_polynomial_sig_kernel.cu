@@ -222,14 +222,14 @@ __global__ void scale_kernel(const T* gram, T* fit, uint64_t n, uint64_t stride,
 }
 
 template<bool Linear, class T>
-void fit_scales(const T* gram, T* fit, uint64_t batch, uint64_t n, uint64_t stride, cudaStream_t stream) {
+void fit_scales(const T* gram, T* fit, uint64_t batch, uint64_t n, uint64_t stride) {
     const BranchedPolyDims dims(n+1, n+1, false, batch, 1);
     if (!batch) return;
     if (!fit || (n && !gram)) throw std::invalid_argument("null branched scale buffer");
     if (Linear && !stride) throw std::invalid_argument("linear dimension must be positive");
     branched_poly_mul(branched_poly_mul(n, batch), branched_poly_mul(stride, sizeof(T)));
-    run_branched_poly(scale_kernel<T, Linear>, batch, dims.rows, 3*dims.rows, 0, stream,
-        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+    run_branched_poly(scale_kernel<T, Linear>, batch, dims.rows, 3*dims.rows, 0,
+        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status, cudaStream_t stream) {
             scale_kernel<T, Linear><<<chunk.grid, threads, shared, stream>>>(
                 gram, fit, n, stride, work, elements, status, chunk.offset, chunk.size);
         });
@@ -237,13 +237,13 @@ void fit_scales(const T* gram, T* fit, uint64_t batch, uint64_t n, uint64_t stri
 
 template<class T>
 void forward(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim,
-             uint64_t l1, uint64_t l2, bool grid, cudaStream_t stream) {
+             uint64_t l1, uint64_t l2, bool grid) {
     const BranchedPolyDims d(l1, l2, grid, batch, dim);
     if (!batch) return;
     if (!out || (d.cells && !gram)) throw std::invalid_argument("null branched polynomial kernel buffer");
     const uint64_t width = std::min(l1, l2);
-    run_branched_poly(forward_kernel<T>, batch, width, 3*width, 0, stream,
-        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+    run_branched_poly(forward_kernel<T>, batch, width, 3*width, 0,
+        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status, cudaStream_t stream) {
             forward_kernel<<<chunk.grid, threads, shared, stream>>>(
                 gram, out, state, work, d, grid, elements, status, chunk.offset, chunk.size);
         });
@@ -251,13 +251,13 @@ void forward(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim,
 
 template<class T>
 void backward(const T* gram, T* grad, const T* derivs, const T* state,
-              uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, cudaStream_t stream) {
+              uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid) {
     const BranchedPolyDims d(l1, l2, grid, batch, dim);
     if (!batch || !d.cells) return;
     if (!gram || !derivs || !grad) throw std::invalid_argument("null branched polynomial kernel backward buffer");
     const uint64_t width = std::min(l1, l2);
-    run_branched_poly(backward_kernel<T>, batch, width, 3*width, state ? 0 : state_words<T>(d), stream,
-        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+    run_branched_poly(backward_kernel<T>, batch, width, 3*width, state ? 0 : state_words<T>(d),
+        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status, cudaStream_t stream) {
             backward_kernel<<<chunk.grid, threads, shared, stream>>>(
                 gram, grad, derivs, state, work, d, grid, elements, status, chunk.offset, chunk.size);
         });
@@ -266,22 +266,22 @@ void backward(const T* gram, T* grad, const T* derivs, const T* state,
 
 #define POLY_API(T, suffix) \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_scale_cuda_##suffix( \
-    const T* gram, T* fit, uint64_t batch, uint64_t n, void* stream) noexcept { \
-    CUDA_SAFE_CALL(fit_scales<false>(gram, fit, batch, n, n, static_cast<cudaStream_t>(stream))); \
+    const T* gram, T* fit, uint64_t batch, uint64_t n) noexcept { \
+    CUDA_SAFE_CALL(fit_scales<false>(gram, fit, batch, n, n)); \
 } \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_scale_linear_cuda_##suffix( \
-    const T* increments, T* fit, uint64_t batch, uint64_t n, uint64_t dim, void* stream) noexcept { \
-    CUDA_SAFE_CALL(fit_scales<true>(increments, fit, batch, n, dim, static_cast<cudaStream_t>(stream))); \
+    const T* increments, T* fit, uint64_t batch, uint64_t n, uint64_t dim) noexcept { \
+    CUDA_SAFE_CALL(fit_scales<true>(increments, fit, batch, n, dim)); \
 } \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_cuda_##suffix( \
     const T* gram, T* out, T* state, uint64_t batch, uint64_t dim, \
-    uint64_t l1, uint64_t l2, bool grid, void* stream) noexcept { \
-    CUDA_SAFE_CALL(forward(gram, out, state, batch, dim, l1, l2, grid, static_cast<cudaStream_t>(stream))); \
+    uint64_t l1, uint64_t l2, bool grid) noexcept { \
+    CUDA_SAFE_CALL(forward(gram, out, state, batch, dim, l1, l2, grid)); \
 } \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_backprop_cuda_##suffix( \
     const T* gram, T* grad, const T* derivs, const T* state, uint64_t batch, \
-    uint64_t dim, uint64_t l1, uint64_t l2, bool grid, void* stream) noexcept { \
-    CUDA_SAFE_CALL(backward(gram, grad, derivs, state, batch, dim, l1, l2, grid, static_cast<cudaStream_t>(stream))); \
+    uint64_t dim, uint64_t l1, uint64_t l2, bool grid) noexcept { \
+    CUDA_SAFE_CALL(backward(gram, grad, derivs, state, batch, dim, l1, l2, grid)); \
 }
 POLY_API(float, f)
 POLY_API(double, d)

@@ -140,7 +140,7 @@ ffi::Error SigImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::sig(
                 BufferData<T>(path), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -225,7 +225,7 @@ ffi::Error SigBackpropImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::backprop(
                 BufferData<T>(path), BufferData<T>(out),
                 BufferData<T>(cotangent), BufferData<T>(sig),
@@ -324,7 +324,7 @@ ffi::Error SigCoefImpl(
             const char* fn_name = Backward ? "sig_coef_backprop" : "sig_coef";
             if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-                if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+                ScopedCusigStream stream_guard(stream);
                 if constexpr (Backward) {
                     err_code = SigCudaFns<T>::coef_backprop(
                         BufferData<T>(path), BufferData<T>(out),
@@ -408,7 +408,7 @@ ffi::Error SigCombineImpl(
     return DispatchFloatDtype(BufferElementType(sig1), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::sig_combine(
                 BufferData<T>(sig1), BufferData<T>(sig2), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -460,7 +460,7 @@ ffi::Error SigCombineBackpropImpl(
     return DispatchFloatDtype(BufferElementType(sig1), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::sig_combine_backprop(
                 BufferData<T>(cotangent), BufferData<T>(grad_sig1), BufferData<T>(grad_sig2),
                 BufferData<T>(sig1), BufferData<T>(sig2),
@@ -539,7 +539,7 @@ ffi::Error SigJoinImpl(
     return DispatchFloatDtype(BufferElementType(sig), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::sig_join(
                 BufferData<T>(sig), BufferData<T>(displacement), BufferData<T>(out),
                 batch,
@@ -610,7 +610,7 @@ ffi::Error SigJoinBackpropImpl(
     return DispatchFloatDtype(BufferElementType(sig), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::sig_join_backprop(
                 BufferData<T>(cotangent), BufferData<T>(grad_sig), BufferData<T>(grad_disp),
                 BufferData<T>(sig), BufferData<T>(displacement),
@@ -666,7 +666,7 @@ ffi::Error TransformPathImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::transform_path(
                 BufferData<T>(path), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -722,7 +722,7 @@ ffi::Error TransformPathBackpropImpl(
     return DispatchFloatDtype(BufferElementType(cotangent), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = SigCudaFns<T>::transform_path_backprop(
                 BufferData<T>(cotangent), BufferData<T>(out),
                 batch_size,

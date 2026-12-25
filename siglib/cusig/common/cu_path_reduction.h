@@ -91,12 +91,15 @@ void cuda_path_reduce_launch(
 	std::lock_guard lock(workspaces.mutex);
 	int device;
 	CUDA_CHECK(cudaGetDevice(&device));
+	const cudaStream_t stream = cusig_active_stream();
+	DeviceWorkspacePool<CudaBatchWorkspaceSlot>::ScopedStreamLease lease(workspaces, device, stream);
 	auto& entry = workspaces.devices[device];
 	if (!entry.buffer || requested_bytes > entry.requested_bytes
 		|| row_bytes > entry.allocated_bytes()) {
+		lease.sync_before_free();
 		entry.buffer.reset();
 		entry.buffer = std::make_unique<CudaBatchWorkspace<std::byte>>(
-			batch_size, row_bytes, op_name);
+			batch_size, row_bytes, op_name, 0, true);
 		// Remember the request even when memory pressure forced a smaller chunk.
 		entry.requested_bytes = requested_bytes;
 	}
@@ -134,7 +137,7 @@ void cuda_path_reduce(
 		[&](const T* chunk_path, T* chunk_out, T* workspace,
 			uint64_t count, uint64_t memo_size) {
 			const dim3 grid = make_cuda_batch_grid_chunk(1, count, 0).grid;
-			cuda_path_reduce_kernel<T><<<grid, threads, shared_bytes>>>(
+			cuda_path_reduce_kernel<T><<<grid, threads, shared_bytes, cusig_active_stream()>>>(
 				chunk_path, chunk_out, workspace, count, length, dimension,
 				element_size, memo_size, segment, combine);
 		}, op_name);

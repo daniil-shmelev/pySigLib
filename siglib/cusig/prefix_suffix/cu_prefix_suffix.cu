@@ -60,12 +60,13 @@ struct Resources {
         return storage ? mul(storage->row_elements(), storage->capacity()) : 0;
     }
 
-    uint64_t reserve(uint64_t paths, uint64_t row_bytes, uint64_t max_cached, const char* name) {
+    uint64_t reserve(uint64_t paths, uint64_t row_bytes, uint64_t max_cached, const char* name, CudaStreamFence& fence) {
         const uint64_t requested = mul(paths, row_bytes);
         const uint64_t allocated = reserved();
         if (allocated < row_bytes || allocated > max_cached || (requested > requested_bytes && allocated < requested)) {
+            fence.sync_before_free();
             storage.reset();
-            storage = std::make_unique<CudaBatchWorkspace<std::byte>>(paths, row_bytes, name);
+            storage = std::make_unique<CudaBatchWorkspace<std::byte>>(paths, row_bytes, name, 0, true);
             requested_bytes = requested;
         }
         return std::min(paths, reserved() / row_bytes);
@@ -93,31 +94,29 @@ void with_factor_workspace(const Layout& l, int device, uint64_t batch, uint64_t
         + std::to_string(required) + " workspace bytes for one path; configured limit is " + std::to_string(budget));
     const uint64_t available = budget - blas_charge;
     const uint64_t paths = std::min({batch, max_paths, available / row_bytes});
-    std::lock_guard lock(prefix_suffix_workspaces().mutex);
+    auto& workspaces = prefix_suffix_workspaces();
+    std::lock_guard lock(workspaces.mutex);
+    DeviceWorkspacePool<std::unique_ptr<Resources>>::ScopedStreamLease lease(workspaces, device, stream);
+    auto& fence = workspaces.fences[device];
     Resources& resources = Resources::get(device);
-    const uint64_t capacity = resources.reserve(paths, row_bytes, trim_cache ? available : UINT64_MAX, name);
+    const uint64_t capacity = resources.reserve(paths, row_bytes, trim_cache ? available : UINT64_MAX, name, fence);
     T* memory = reinterpret_cast<T*>(resources.storage->get());
     // Store metadata after the last sample; all numeric sample strides stay equal.
     auto* power = metadata_bytes ? reinterpret_cast<uint64_t*>(memory + capacity * stride) : nullptr;
     auto* offset = power ? power + l.power.size() : nullptr;
-    try {
-        if (metadata) {
-            CUDA_CHECK(cudaMemcpyAsync(power, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
-        } else if (power) {
-            CUDA_CHECK(cudaMemcpyAsync(power, l.power.data(), l.power.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(offset, l.offset.data(), l.offset.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-        }
-        if constexpr (UseBlas) {
-            blas_check(cublasSetStream(resources.handle, stream));
-            blas_check(cublasSetWorkspace(resources.handle, resources.blas_workspace.get(), 4ULL << 20));
-            blas_check(cublasSetMathMode(resources.handle, CUBLAS_PEDANTIC_MATH));
-        }
-        run(resources.handle, capacity, memory, power, offset);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-    } catch (...) {
-        (void)cudaStreamSynchronize(stream);
-        throw;
+    if (metadata) {
+        CUDA_CHECK(cudaMemcpyAsync(power, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
+    } else if (power) {
+        CUDA_CHECK(cudaMemcpyAsync(power, l.power.data(), l.power.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(offset, l.offset.data(), l.offset.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
     }
+    if constexpr (UseBlas) {
+        blas_check(cublasSetStream(resources.handle, stream));
+        blas_check(cublasSetWorkspace(resources.handle, resources.blas_workspace.get(), 4ULL << 20));
+        blas_check(cublasSetMathMode(resources.handle, CUBLAS_PEDANTIC_MATH));
+    }
+    run(resources.handle, capacity, memory, power, offset);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template<typename T>
@@ -361,7 +360,7 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
     if (points < 2 || degree < 2 || d == 1) {
         cuda_detail::trivial_backprop_kernel<<<make_cuda_1d_grid(mul(batch, path_stride), 256), 256, 0, stream>>>(
             path, deriv, out, batch, dimension, length, d, degree, sig_stride, scalar, ll);
-        CUDA_CHECK(cudaGetLastError()); CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (degree >= 4
@@ -374,7 +373,6 @@ void signature_prefix_suffix_backprop_cuda(const T* path, T* out, const T* deriv
         && !option("PYSIGLIB_PS_FACTOR_BYTES", 0)) {
         if (degree == 2 && d <= 64) {
             signature_degree_two_backprop_cuda(path, deriv, out, batch, d, length, sig_stride, scalar, stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
             return;
         }
         if (gpu_midpoint::fits<T>(l, points - 1)) {
@@ -481,7 +479,7 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
     if (!batch || !output_stride) return;
     if (points < 2 || degree < 2 || points == 2 || d == 1) {
         trivial_kernel<<<make_cuda_1d_grid(mul(batch, output_stride), 256), 256, 0, stream>>>(path, out, batch, dimension, length, d, points, degree, output_stride, scalar, ta, ll, end_time);
-        CUDA_CHECK(cudaGetLastError()); CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (degree >= 4
@@ -501,7 +499,6 @@ void signature_prefix_suffix_cuda(const T* path, T* out, uint64_t batch, uint64_
             gpu_midpoint::direct<<<make_cuda_1d_grid(mul(batch, output_stride), 4), 128, 0, stream>>>(
                 path, out, batch, points - 1, unsigned(d), output_stride, scalar);
             CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaStreamSynchronize(stream));
             return;
         }
         if (gpu_midpoint::fits<T>(l, points - 1)) {

@@ -164,6 +164,15 @@ void branched_sig_ker(
 	}
 }
 
+template<typename T>
+__global__ void branched_sig_identity_ker(T* out, uint64_t batch_size, uint32_t total_len) {
+	const uint64_t count = batch_size * static_cast<uint64_t>(total_len);
+	for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+		idx < count; idx += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+		out[idx] = (idx % total_len == 0) ? T(1) : T(0);
+	}
+}
+
 // =========================================================================
 // Host-side launcher (forward)
 // =========================================================================
@@ -189,17 +198,16 @@ void branched_sig_cuda_core_(
 		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
 	const bool has_correction = correction_len != 0;
 	const auto& gc = get_gpu_cache(dimension, max_nodes, planar);
+	const cudaStream_t stream = cusig_active_stream();
 
 	// Single-point paths have no increments => identity branched sig
 	if (length <= 1) {
-		for (uint64_t b = 0; b < batch_size; ++b) {
-			T* dst = out + b * gc.total_length;
-			cudaMemsetAsync(dst, 0, gc.total_length * sizeof(T));
-			T one = T(1);
-			cudaMemcpyAsync(dst, &one, sizeof(T), cudaMemcpyHostToDevice);
+		const uint64_t count = batch_size * static_cast<uint64_t>(gc.total_length);
+		if (count > 0) {
+			branched_sig_identity_ker<T><<<make_cuda_1d_grid(count, 256), 256U, 0, stream>>>(
+				out, batch_size, gc.total_length);
+			check_cuda_kernel_launch();
 		}
-		cudaDeviceSynchronize();
-		check_cuda_error();
 		return;
 	}
 
@@ -252,7 +260,7 @@ void branched_sig_cuda_core_(
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset, max_chunk_size);
 		if (use_shared_storage) {
-			branched_sig_ker<T, true><<<batch_chunk.grid, block, smem>>>(
+			branched_sig_ker<T, true><<<batch_chunk.grid, block, smem, stream>>>(
 				path, out, static_cast<int>(dimension),
 				static_cast<int>(data_dimension), steps,
 				gc.total_length, path_stride,
@@ -265,7 +273,7 @@ void branched_sig_cuda_core_(
 				batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_ker<T, false><<<
-				batch_chunk.grid, std::min(block, 256u)>>>(
+				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				path, out, static_cast<int>(dimension),
 				static_cast<int>(data_dimension), steps,
 				gc.total_length, path_stride,
@@ -279,8 +287,7 @@ void branched_sig_cuda_core_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 // =========================================================================
