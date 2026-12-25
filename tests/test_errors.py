@@ -21,8 +21,6 @@ import pysiglib
 from conftest import DEVICES, skip_no_cuda
 from pysiglib.load_siglib import CPSIG, CUSIG
 
-np.random.seed(42)
-torch.manual_seed(42)
 EPSILON = 1e-10
 
 

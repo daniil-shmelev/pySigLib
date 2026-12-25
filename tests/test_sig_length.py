@@ -19,9 +19,6 @@ import kauri
 
 import pysiglib
 
-np.random.seed(42)
-torch.manual_seed(42)
-
 def test_sig_length():
     assert pysiglib.sig_length(0, 0) == 0
     assert pysiglib.sig_length(0, 1) == 0

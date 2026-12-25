@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import pysiglib
+from conftest import CUDA_AVAILABLE, require_jax_ffi, skip_no_cuda
 
 
 METHOD = "polynomial"
@@ -49,8 +50,8 @@ def test_polynomial_sig_kernel_golden(dtype):
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_polynomial_sig_kernel_cache_clear(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
+    if device == "cuda" and not CUDA_AVAILABLE:
+        pytest.skip("CUDA is not available or disabled")
     torch_device = torch.device(device)
     paths = [
         (
@@ -203,8 +204,7 @@ def test_polynomial_sig_metrics_support_method_and_order(api_name):
         api = pysiglib.torch_api
         left, right = torch.from_numpy(x), torch.from_numpy(y)
     else:
-        jnp = pytest.importorskip("jax.numpy")
-        api = pytest.importorskip("pysiglib.jax_api")
+        _, jnp, api = require_jax_ffi()
         left, right = jnp.asarray(x), jnp.asarray(y)
 
     score = np.asarray(api.sig_score(left, right, **kwargs))
@@ -221,9 +221,7 @@ def test_polynomial_sig_metrics_support_method_and_order(api_name):
     {"method": METHOD, "order": 5},
 ], ids=["finite_difference", "polynomial"])
 def test_jax_sig_kernel_gram_honors_max_batch(solver_kwargs):
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    api = pytest.importorskip("pysiglib.jax_api")
+    jax, jnp, api = require_jax_ffi()
     observed_batch_sizes = []
 
     class LimitedLinearKernel:
@@ -269,10 +267,9 @@ def test_polynomial_sig_kernel_grid_ends_at_scalar():
     assert grid[-1, -1] == scalar
 
 
+@skip_no_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_polynomial_sig_kernel_cuda_matches_cpu(dtype):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
     generator = torch.Generator().manual_seed(25022025)
     x = torch.randn((2, 35, 3), generator=generator, dtype=dtype) * 0.03
     y = torch.randn((2, 67, 3), generator=generator, dtype=dtype) * 0.03
@@ -292,9 +289,8 @@ def test_polynomial_sig_kernel_cuda_matches_cpu(dtype):
     assert torch.equal(cuda_scalar, cuda_grid[:, -1, -1])
 
 
+@skip_no_cuda
 def test_polynomial_sig_kernel_cuda_composition():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
     x = torch.tensor([
         [[0., 0.], [.2, .1], [.3, -.1]],
         [[0., 0.], [-.1, .3], [.2, .2]],
@@ -322,11 +318,10 @@ def test_polynomial_sig_kernel_cuda_composition():
     assert torch.allclose(cuda_normalized, cpu_normalized, rtol=2e-12, atol=2e-12)
 
 
+@skip_no_cuda
 @pytest.mark.parametrize("return_grid", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_polynomial_sig_kernel_cuda_backprop_matches_cpu(dtype, return_grid):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
     generator = torch.Generator().manual_seed(25022025)
     x = torch.randn((2, 6, 3), generator=generator, dtype=dtype) * 0.04
     y = torch.randn((2, 8, 3), generator=generator, dtype=dtype) * 0.04
@@ -347,10 +342,9 @@ def test_polynomial_sig_kernel_cuda_backprop_matches_cpu(dtype, return_grid):
     assert torch.allclose(actual[1].cpu(), expected[1], rtol=tolerance, atol=tolerance)
 
 
+@skip_no_cuda
 @pytest.mark.parametrize("return_grid", [False, True])
 def test_torch_polynomial_sig_kernel_cuda_autograd(return_grid):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
     x_cpu = torch.tensor(
         [[0., 0.], [.2, -.1], [.35, .15]], dtype=torch.float64,
         requires_grad=True)
@@ -380,9 +374,8 @@ def test_torch_polynomial_sig_kernel_cuda_autograd(return_grid):
         actual_derivs[1].cpu(), expected_derivs[1], rtol=5e-12, atol=5e-12)
 
 
+@skip_no_cuda
 def test_polynomial_sig_kernel_cuda_backprop_generic_order():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available")
     generator = torch.Generator().manual_seed(25022025)
     x = torch.randn((1, 4, 2), generator=generator, dtype=torch.float64) * 0.01
     y = torch.randn((1, 5, 2), generator=generator, dtype=torch.float64) * 0.01
@@ -466,8 +459,9 @@ def test_polynomial_sig_kernel_explicit_grid_backprop():
 @pytest.mark.parametrize("api_name", ["torch_api", "jax_api"])
 def test_reverse_apis_support_polynomial_grid(api_name):
     if api_name == "jax_api":
-        pytest.importorskip("jax")
-    api = pytest.importorskip("pysiglib." + api_name)
+        jax, jnp, api = require_jax_ffi()
+    else:
+        api = pytest.importorskip("pysiglib." + api_name)
     x_np = np.array([[0., 0.], [.2, -.1], [.35, .15]], dtype=np.float32)
     y_np = np.array([[0., 0.], [-.1, .25], [.2, .3]], dtype=np.float32)
     weights_np = np.arange(9, dtype=np.float32).reshape(3, 3) / 10
@@ -482,8 +476,6 @@ def test_reverse_apis_support_polynomial_grid(api_name):
         grid_np = grid.detach().numpy()
         grad_np = grad.detach().numpy()
     else:
-        import jax
-        import jax.numpy as jnp
         x = jnp.asarray(x_np)
         y = jnp.asarray(y_np)
         weights = jnp.asarray(weights_np)
@@ -508,8 +500,9 @@ def test_reverse_apis_support_polynomial_grid(api_name):
 @pytest.mark.parametrize("api_name", ["torch_api", "jax_api"])
 def test_reverse_apis_support_polynomial_gram(api_name):
     if api_name == "jax_api":
-        pytest.importorskip("jax")
-    api = pytest.importorskip("pysiglib." + api_name)
+        jax, jnp, api = require_jax_ffi()
+    else:
+        api = pytest.importorskip("pysiglib." + api_name)
     x_np = np.array([
         [[0., 0.], [.2, -.1], [.35, .15]],
         [[0., 0.], [-.1, .2], [.1, .3]],
@@ -530,8 +523,6 @@ def test_reverse_apis_support_polynomial_gram(api_name):
         dx_np = dx.detach().numpy()
         dy_np = dy.detach().numpy()
     else:
-        import jax
-        import jax.numpy as jnp
         x = jnp.asarray(x_np)
         y = jnp.asarray(y_np)
         weights = jnp.asarray(weights_np)

@@ -20,6 +20,7 @@ add_executable(cusig_tests
     cu_test_log_sig.cpp
     cu_test_sig_kernel.cpp
     cu_test_branched.cpp
+    cu_test_c_abi_coverage.cpp
 )
 
 target_include_directories(cusig_tests PRIVATE

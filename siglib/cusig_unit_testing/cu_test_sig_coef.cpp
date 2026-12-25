@@ -28,17 +28,13 @@ TEST(sigCoefCudaDoubleTest, TrivialTest) {
     std::vector<uint64_t> degrees = { 1, 1 };
     std::vector<double> true_ = { 1., 1. };
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * true_.size());
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(true_.size());
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), (uint64_t)2, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
-    cudaDeviceSynchronize();
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), (uint64_t)2, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    std::vector<double> out(true_.size());
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
     for (uint64_t i = 0; i < true_.size(); ++i) {
@@ -55,17 +51,13 @@ TEST(sigCoefCudaDoubleTest, SinglePointPath) {
     std::vector<uint64_t> degrees = { 1, 1 };
     std::vector<double> true_ = { 0., 0. };
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * true_.size());
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(true_.size());
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), (uint64_t)2, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
-    cudaDeviceSynchronize();
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), (uint64_t)2, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    std::vector<double> out(true_.size());
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out.size(), cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
     for (uint64_t i = 0; i < true_.size(); ++i) {
@@ -106,18 +98,13 @@ TEST(sigCoefCudaDoubleTest, FullSigCompare) {
             }
 
     uint64_t num_words = degrees.size(); // 2 + 4 + 8 = 14 = sig_len - 1
-    std::vector<double> out(num_words);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(num_words);
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * num_words);
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), num_words, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), num_words, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
-    cudaDeviceSynchronize();
-
-    cudaMemcpy(out.data(), d_out, sizeof(double) * num_words, cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
 
@@ -153,18 +140,13 @@ TEST(sigCoefCudaDoubleTest, BatchFullSigCompare) {
 
     uint64_t num_words = degrees.size(); // 2 + 4 = 6
     uint64_t total_out = batch_size * num_words;
-    std::vector<double> out(total_out);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(total_out);
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * total_out);
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), num_words, degrees.data(), batch_size, dimension, length, false, false, 1., false, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), num_words, degrees.data(), batch_size, dimension, length, false, false, 1., false, 0);
-    cudaDeviceSynchronize();
-
-    cudaMemcpy(out.data(), d_out, sizeof(double) * total_out, cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
 
@@ -201,17 +183,13 @@ TEST(sigCoefCudaDoubleTest, PrefixesTest) {
     // Word (1) prefixes: s(1)=sig[2]
     std::vector<double> true_ = { sig[1], sig[4], sig[2] };
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * out_size);
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(out_size);
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), num_words, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., true, 0);
-    cudaDeviceSynchronize();
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), num_words, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., true, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    std::vector<double> out(out_size);
-    cudaMemcpy(out.data(), d_out, sizeof(double) * out_size, cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
     for (uint64_t i = 0; i < out_size; ++i) {
@@ -230,17 +208,13 @@ TEST(sigCoefCudaDoubleTest, DegreeZeroWord) {
     std::vector<uint64_t> degrees = { 0 };
     std::vector<double> true_ = { 1. };
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * 1);
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(1);
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), (uint64_t)1, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
-    cudaDeviceSynchronize();
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), (uint64_t)1, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    std::vector<double> out(1);
-    cudaMemcpy(out.data(), d_out, sizeof(double) * 1, cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
     EXPECT_TRUE(std::abs(1. - out[0]) < DOUBLE_EPSILON) << "Degree 0 word should return 1";
@@ -261,17 +235,13 @@ TEST(sigCoefCudaDoubleTest, MixedDegrees) {
     // s(0) = sig[1], s(1,0) = sig[5], s(0,1,1) = sig[10]
     std::vector<double> true_ = { sig[1], sig[5], sig[10] };
 
-    double* d_path = nullptr; double* d_out = nullptr;
-    cudaMalloc(&d_path, sizeof(double) * path.size());
-    cudaMalloc(&d_out, sizeof(double) * 3);
-    cudaMemcpy(d_path, path.data(), sizeof(double) * path.size(), cudaMemcpyHostToDevice);
+    DeviceBuffer<double> d_path(path);
+    DeviceBuffer<double> d_out(3);
 
-    int err = sig_coef_cuda_d(d_path, d_out, multi_idx.data(), (uint64_t)3, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
-    cudaDeviceSynchronize();
+    int err = sig_coef_cuda_d(d_path.data(), d_out.data(), multi_idx.data(), (uint64_t)3, degrees.data(), (uint64_t)1, dimension, length, false, false, 1., false, 0);
+    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    std::vector<double> out(3);
-    cudaMemcpy(out.data(), d_out, sizeof(double) * 3, cudaMemcpyDeviceToHost);
-    cudaFree(d_path); cudaFree(d_out);
+    std::vector<double> out = d_out.download();
 
     EXPECT_EQ(0, err) << "sig_coef_cuda_d returned non-zero error code";
     for (uint64_t i = 0; i < 3; ++i) {
@@ -293,24 +263,20 @@ TEST(sigCoefCudaTest, FixedDegreesAboveTen) {
                 std::vector<T> coefficients(degree + mixed), seeds(degree + mixed, T(0)), gradient(path.size());
                 seeds[degree - 1] = T(1);
 
-                T *d_path = nullptr, *d_coefs = nullptr, *d_seeds = nullptr, *d_gradient = nullptr;
-                ASSERT_EQ(cudaSuccess, cudaMalloc(&d_path, path.size() * sizeof(T)));
-                ASSERT_EQ(cudaSuccess, cudaMalloc(&d_coefs, coefficients.size() * sizeof(T)));
-                ASSERT_EQ(cudaSuccess, cudaMalloc(&d_seeds, seeds.size() * sizeof(T)));
-                ASSERT_EQ(cudaSuccess, cudaMalloc(&d_gradient, path.size() * sizeof(T)));
-                ASSERT_EQ(cudaSuccess, cudaMemcpy(d_path, path.data(), path.size() * sizeof(T), cudaMemcpyHostToDevice));
-                ASSERT_EQ(cudaSuccess, cudaMemcpy(d_seeds, seeds.data(), seeds.size() * sizeof(T), cudaMemcpyHostToDevice));
+                DeviceBuffer<T> d_path(path);
+                DeviceBuffer<T> d_coefs(coefficients.size());
+                DeviceBuffer<T> d_seeds(seeds);
+                DeviceBuffer<T> d_gradient(path.size());
 
                 if constexpr (std::is_same_v<T, float>) {
-                    ASSERT_EQ(0, sig_coef_cuda_f(d_path, d_coefs, indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1.f, true, 0));
-                    ASSERT_EQ(0, sig_coef_backprop_cuda_f(d_path, d_gradient, d_coefs, d_seeds, indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1., 0));
+                    ASSERT_EQ(0, sig_coef_cuda_f(d_path.data(), d_coefs.data(), indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1.f, true, 0));
+                    ASSERT_EQ(0, sig_coef_backprop_cuda_f(d_path.data(), d_gradient.data(), d_coefs.data(), d_seeds.data(), indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1., 0));
                 } else {
-                    ASSERT_EQ(0, sig_coef_cuda_d(d_path, d_coefs, indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1., true, 0));
-                    ASSERT_EQ(0, sig_coef_backprop_cuda_d(d_path, d_gradient, d_coefs, d_seeds, indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1., 0));
+                    ASSERT_EQ(0, sig_coef_cuda_d(d_path.data(), d_coefs.data(), indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1., true, 0));
+                    ASSERT_EQ(0, sig_coef_backprop_cuda_d(d_path.data(), d_gradient.data(), d_coefs.data(), d_seeds.data(), indices.data(), degrees.size(), degrees.data(), 1, 1, 3, false, false, 1., 0));
                 }
-                ASSERT_EQ(cudaSuccess, cudaMemcpy(coefficients.data(), d_coefs, coefficients.size() * sizeof(T), cudaMemcpyDeviceToHost));
-                ASSERT_EQ(cudaSuccess, cudaMemcpy(gradient.data(), d_gradient, path.size() * sizeof(T), cudaMemcpyDeviceToHost));
-                cudaFree(d_path); cudaFree(d_coefs); cudaFree(d_seeds); cudaFree(d_gradient);
+                d_coefs.download(coefficients);
+                d_gradient.download(gradient);
 
                 T expected = T(1);
                 const T tolerance = std::is_same_v<T, float> ? T(1e-3) : T(1e-10);

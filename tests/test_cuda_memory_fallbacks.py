@@ -335,9 +335,8 @@ def test_cuda_global_fallback_empty_batch_and_batch_shape():
 
 @skip_no_cuda
 def test_jax_signature_global_fallback_vjp():
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as jax_api
+    from conftest import require_jax_ffi
+    jax, jnp, jax_api = require_jax_ffi()
 
     try:
         gpu = jax.devices("gpu")[0]

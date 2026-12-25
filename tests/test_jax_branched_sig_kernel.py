@@ -19,6 +19,9 @@ import pytest
 import pysiglib
 from conftest import check_close
 
+if not pysiglib.BUILT_WITH_JAX_FFI:
+    pytest.skip("pysiglib built without JAX FFI", allow_module_level=True)
+
 jax = pytest.importorskip("jax")
 jax.config.update("jax_enable_x64", True)
 jnp = pytest.importorskip("jax.numpy")

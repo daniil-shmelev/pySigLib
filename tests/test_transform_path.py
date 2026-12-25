@@ -13,15 +13,12 @@
 # limitations under the License.
 # =========================================================================
 
+from functools import partial
 import pytest
 import numpy as np
 import torch
 
 import pysiglib
-
-np.random.seed(42)
-torch.manual_seed(42)
-from functools import partial
 from conftest import DEVICES, check_close as _check_close, assert_device
 check_close = partial(_check_close, atol=1e-5)
 

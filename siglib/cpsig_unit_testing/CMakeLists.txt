@@ -24,6 +24,7 @@ set(_pysiglib_cpsig_test_sources
     cp_test_preparation.cpp
     cp_test_branched.cpp
     cp_test_branched_sig_coef.cpp
+    cp_test_c_abi_coverage.cpp
 )
 if(NOT PYSIGLIB_CPSIG_PREBUILT_LIBRARY)
     list(APPEND _pysiglib_cpsig_test_sources ../cpsig/cp_utils.cpp)

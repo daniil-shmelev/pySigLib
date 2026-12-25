@@ -334,11 +334,8 @@ def test_cuda_branched_sig_coef_augmentation_matches_cpu(time_aug, lead_lag):
 
 
 def test_jax_branched_sig_coef_value_and_gradient_match_cpu():
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as jax_api
-
-    jax.config.update("jax_enable_x64", True)
+    from conftest import require_jax_ffi
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
 
     dimension, degree = 2, 3
     basis = pysiglib.trees(dimension, degree, scalar_term=True)
@@ -364,15 +361,13 @@ def test_jax_branched_sig_coef_value_and_gradient_match_cpu():
 
 @skip_no_cuda
 def test_jax_cuda_branched_sig_coef_value_and_gradient_match_cpu():
-    jax = pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as jax_api
+    from conftest import require_jax_ffi
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
 
     try:
         gpu = jax.devices("gpu")[0]
     except (IndexError, RuntimeError):
         pytest.skip("JAX CUDA device is unavailable")
-    jax.config.update("jax_enable_x64", True)
 
     dimension, degree = 2, 3
     basis = pysiglib.trees(dimension, degree, scalar_term=True)
@@ -571,9 +566,8 @@ def test_branched_sig_coef_rejects_empty_lead_lag_path():
 
 
 def test_jax_branched_sig_coef_rejects_empty_lead_lag_path():
-    pytest.importorskip("jax")
-    jnp = pytest.importorskip("jax.numpy")
-    import pysiglib.jax_api as jax_api
+    from conftest import require_jax_ffi
+    _, jnp, jax_api = require_jax_ffi()
 
     with pytest.raises(ValueError, match="at least one point"):
         jax_api.branched_sig_coef(

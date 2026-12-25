@@ -321,3 +321,10 @@ def test_torch_sig_correction_backward_uses_forward_values(device, method):
     loss.backward()
 
     check_close(X.grad, expected)
+
+
+def test_reference_fixtures_are_float64():
+    """Guard against float32 reference arrays silently downgrading float64 tolerances."""
+    ref = load_fixtures("reference_data.npz")
+    non_f64 = {k: str(v.dtype) for k, v in ref.items() if v.dtype != np.float64}
+    assert not non_f64, f"Expected all reference_data.npz arrays to be float64, found: {non_f64}"

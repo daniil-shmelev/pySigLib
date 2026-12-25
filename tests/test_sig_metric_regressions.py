@@ -29,10 +29,8 @@ from conftest import DEVICES
 def metric_api(request):
     name, device = request.param
     if name == "jax":
-        jax = pytest.importorskip("jax")
-        jax.config.update("jax_enable_x64", True)
-        import jax.numpy as jnp
-        import pysiglib.jax_api as pj
+        from conftest import require_jax_ffi
+        _, jnp, pj = require_jax_ffi(enable_x64=True)
         return pj, jnp.asarray, name
     if name == "numpy":
         return ps, np.asarray, name
