@@ -23,7 +23,7 @@ import torch
 from ..sig.transform_path import transform_path
 from ..sig.transform_path_backprop import transform_path_backprop
 from .sig_kernel import (
-    sig_kernel, _ensure_3d, _parse_sig_kernel_method,
+    sig_kernel, _ensure_3d, _validate_gram_tensor, _parse_sig_kernel_method,
     _builtin_static_kernel_spec, _use_fused_sig_kernel_paths,
     _auto_gram_chunk_size, _array_ptr, _alloc_array, _maybe_transform_pair,
 )
@@ -94,7 +94,8 @@ def gram_deriv(
 ) -> Union[np.ndarray, torch.Tensor]:
 
     result = GridOutputHandler(data.length[0] - 1, data.length[1] - 1, derivs_data) #Derivatives with respect to gram matrix
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+    gram = gram.contiguous()
+    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
 
     if method == "polynomial":
         state_ptr = None if state is None else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))
@@ -377,13 +378,13 @@ def sig_kernel_backprop(
 
     ctx = Context()
     sk = LinearKernel() if static_kernel is None else static_kernel
-    gram = sk(ctx, torch_path1, torch_path2)
+    gram = _validate_gram_tensor(sk(ctx, torch_path1, torch_path2), data)
 
     if method == "finite_difference" and k_grid is None:
         dl1 = dyadic_grid_length(data.length[0], dyadic_order_1)
         dl2 = dyadic_grid_length(data.length[1], dyadic_order_2)
         k_grid_out = GridOutputHandler(dl1, dl2, data)
-        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
         if data.device == "cpu":
             err_code = CPSIG_SIG_KERNEL[data.dtype](
                 gram_ptr, k_grid_out.data_ptr, data.batch_size, data.dimension,

@@ -24,7 +24,7 @@ from .._core.param_checks import check_word_or_word_list, check_type, check_non_
 from .._core.error_codes import err_msg
 from ..basis.sig_length import aug_dim
 from ..load_siglib import CPSIG_SIG_COEF, CUSIG_SIG_COEF
-from .._core.data_handlers import SigInputHandler, PathInputHandler, SigOutputHandler, call_cuda
+from .._core.data_handlers import PathInputHandler, SigOutputHandler, validate_sig_array, call_cuda
 
 
 def _check_coef_method(method):
@@ -122,8 +122,7 @@ def extract_sig_coef(
 
     words = check_word_or_word_list(words, aug_dimension, "word")
 
-    sig_len = sig.shape[-1]
-    SigInputHandler(sig, sig_len, "sig")  # validates shape/dtype; return unused
+    validate_sig_array(sig, "sig")
 
     offset = 0 if scalar_term else -1
     idx = []

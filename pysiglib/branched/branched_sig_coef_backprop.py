@@ -13,7 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
-from ctypes import POINTER, c_uint64, cast
+from ctypes import POINTER, c_uint64
 from typing import Union
 
 import numpy as np
@@ -107,8 +107,8 @@ def branched_sig_coef_backprop(
         [coefs, derivs], len(basis_elements), ["coefs", "derivs"])
     check_handlers_compatible(path_data, coef_data, "coefs, derivs and path")
     correction_data = CorrectionInputHandler(correction, path_data, degree)
-    tree_data_tensor = torch.tensor(tree_data, dtype=torch.uint64)
-    tree_data_ptr = cast(tree_data_tensor.data_ptr(), POINTER(c_uint64))
+    tree_data_arr = np.asarray(tree_data, dtype=np.uint64)
+    tree_data_ptr = tree_data_arr.ctypes.data_as(POINTER(c_uint64))
     result = PathOutputHandler(
         path_data.data_length, path_data.data_dimension, path_data)
 

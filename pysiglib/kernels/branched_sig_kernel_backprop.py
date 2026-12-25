@@ -39,7 +39,7 @@ from ..load_siglib import (
 )
 from .._core.error_codes import err_msg
 from .._core.param_checks import check_non_neg, check_n_jobs, check_type, dyadic_grid_length
-from .sig_kernel import _ensure_3d
+from .sig_kernel import _ensure_3d, _validate_gram_tensor
 from .static_kernels import Context, LinearKernel, StaticKernel
 from ..sig.transform_path import transform_path
 from ..sig.transform_path_backprop import transform_path_backprop
@@ -58,7 +58,8 @@ def branched_gram_deriv(
         method="finite_difference", order=None, state=None,
 ) -> torch.Tensor:
     result = GridOutputHandler(data.length[0] - 1, data.length[1] - 1, derivs_data)
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+    gram = gram.contiguous()
+    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
     k_stack_ptr = None if k_stack_data is None else k_stack_data.data_ptr
 
     if method == "polynomial":
@@ -245,7 +246,7 @@ def branched_sig_kernel_backprop(
     torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
 
     ctx = Context()
-    gram = sk(ctx, torch_path1, torch_path2)
+    gram = _validate_gram_tensor(sk(ctx, torch_path1, torch_path2), data)
 
     gram_derivs = branched_gram_deriv(
         derivs_data, data, gram, k_stack_data, depth,

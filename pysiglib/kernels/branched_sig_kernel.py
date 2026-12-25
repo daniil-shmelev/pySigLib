@@ -35,7 +35,7 @@ from .._core.param_checks import (
     check_type,
     dyadic_grid_length,
 )
-from .sig_kernel import _ensure_3d, _safe_normalize, _parse_sig_kernel_method
+from .sig_kernel import _ensure_3d, _validate_gram_tensor, _safe_normalize, _parse_sig_kernel_method
 from .static_kernels import Context, LinearKernel, StaticKernel
 from ..sig.transform_path import transform_path
 
@@ -152,8 +152,8 @@ def branched_sig_kernel(
     elif not isinstance(static_kernel, StaticKernel):
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
 
-    gram = static_kernel(ctx, torch_path1, torch_path2)
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[str(gram.dtype)[6:]]))
+    gram = _validate_gram_tensor(static_kernel(ctx, torch_path1, torch_path2), data)
+    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
 
     if method == "polynomial":
         state_ptr = None if state is None or state.numel() == 0 else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))

@@ -19,7 +19,7 @@ from math import prod
 import numpy as np
 import torch
 
-from .param_checks import check_type, check_non_neg, check_type_multiple, check_dtype, ensure_own_contiguous_storage
+from .param_checks import check_type, check_non_neg, check_type_multiple, check_dtype, ensure_contiguous_storage
 from .dtypes import DTYPES
 from ..load_siglib import BUILT_WITH_CUDA
 
@@ -106,28 +106,38 @@ def make_output(obj, data, shape):
         obj.device = obj.torch_device.type
         obj.data_ptr = cast(obj.data.data_ptr(), POINTER(DTYPES[obj.dtype]))
 
+def validate_sig_array(sig_, param_name):
+    check_type_multiple(sig_, param_name, (np.ndarray, torch.Tensor))
+    check_dtype(sig_, param_name)
+    if len(sig_.shape) < 1:
+        raise ValueError(param_name + " must have at least rank 1, got rank 0.")
+    if isinstance(sig_, torch.Tensor):
+        _check_cuda_available(sig_.device.type)
+
+
 class SigInputHandler:
     """
     Handle input which is (shaped like) a signature or a batch of signatures
     """
     def __init__(self, sig_, sig_len, param_name, allow_scalar_strip=False):
         check_type_multiple(sig_, param_name, (np.ndarray, torch.Tensor))
-        self.sig = ensure_own_contiguous_storage(sig_)
-        check_dtype(self.sig, param_name)
+        check_dtype(sig_, param_name)
 
-        if len(self.sig.shape) < 1:
+        if len(sig_.shape) < 1:
             raise ValueError(param_name + " must have at least rank 1, got rank 0.")
 
-        self.batch_shape = tuple(self.sig.shape[:-1])
+        self.batch_shape = tuple(sig_.shape[:-1])
         self.batch_size = prod(self.batch_shape) if self.batch_shape else 1
-        length = self.sig.shape[-1]
+        length = sig_.shape[-1]
 
         if allow_scalar_strip and length == sig_len + 1:
-            self.sig = ensure_own_contiguous_storage(self.sig[..., 1:])
+            sig_ = sig_[..., 1:]
             length = sig_len
 
         if length != sig_len:
             raise ValueError(param_name + " is of incorrect length. Expected " + str(sig_len) + ", got " + str(length))
+
+        self.sig = ensure_contiguous_storage(sig_)
 
         if isinstance(self.sig, np.ndarray):
             self.type_ = "numpy"
@@ -194,7 +204,7 @@ class PathInputHandler:
     def __init__(self, path_, time_aug, lead_lag, end_time, param_name):
         self.param_name = param_name
         check_type_multiple(path_, param_name, (np.ndarray, torch.Tensor))
-        self.path = ensure_own_contiguous_storage(path_)
+        self.path = ensure_contiguous_storage(path_)
         check_dtype(self.path, param_name)
 
         self.time_aug = time_aug
@@ -258,7 +268,7 @@ class CorrectionInputHandler:
         if isinstance(correction, np.ndarray) != (path_data.type_ == "numpy"):
             raise ValueError("correction must have the same array type as path")
 
-        self.correction = ensure_own_contiguous_storage(correction)
+        self.correction = ensure_contiguous_storage(correction)
         check_dtype(self.correction, "correction")
 
         if isinstance(self.correction, np.ndarray):
@@ -374,7 +384,7 @@ class ScalarInputHandler:
     def __init__(self, data_, is_batch = False, data_name = "scalars"):
         self.data_name = data_name
         check_type_multiple(data_, data_name, (np.ndarray, torch.Tensor))
-        self.data = ensure_own_contiguous_storage(data_)
+        self.data = ensure_contiguous_storage(data_)
         check_dtype(self.data, data_name)
 
         self.batch_shape = tuple(self.data.shape) if is_batch else ()
