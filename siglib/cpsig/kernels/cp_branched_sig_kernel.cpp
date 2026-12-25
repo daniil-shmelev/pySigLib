@@ -1,0 +1,46 @@
+/* Copyright 2026 Daniil Shmelev
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ * ========================================================================= */
+#include "common/cppch.h"
+#include "cpsig.h"
+#include "common/macros.h"
+#include "common/cp_dispatch.h"
+
+
+namespace cpsig {
+HWY_EXPORT_T(branched_sig_kernel_f, branched_sig_kernel_<float>);
+HWY_EXPORT_T(branched_sig_kernel_d, branched_sig_kernel_<double>);
+HWY_EXPORT_T(branched_sig_kernel_backprop_f, batch_branched_sig_kernel_backprop_<float>);
+HWY_EXPORT_T(branched_sig_kernel_backprop_d, batch_branched_sig_kernel_backprop_<double>);
+
+extern "C" {
+
+	CPSIG_API int branched_sig_kernel_f(const float* gram, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t depth, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_sig_kernel_f)(gram, out, batch_size, dimension, length1, length2, depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs));
+	}
+
+	CPSIG_API int branched_sig_kernel_d(const double* gram, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t depth, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_sig_kernel_d)(gram, out, batch_size, dimension, length1, length2, depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs));
+	}
+
+	CPSIG_API int branched_sig_kernel_backprop_f(const float* gram, float* out, const float* derivs, const float* k_stack, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t depth, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_sig_kernel_backprop_f)(gram, out, derivs, k_stack, batch_size, dimension, length1, length2, depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs));
+	}
+
+	CPSIG_API int branched_sig_kernel_backprop_d(const double* gram, double* out, const double* derivs, const double* k_stack, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t depth, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(branched_sig_kernel_backprop_d)(gram, out, derivs, k_stack, batch_size, dimension, length1, length2, depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs));
+	}
+}
+
+}  // namespace cpsig

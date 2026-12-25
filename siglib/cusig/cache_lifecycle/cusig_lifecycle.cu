@@ -16,7 +16,7 @@
 #include "cusig.h"
 #include "cu_disk_cache.h"
 #include "../../shared/last_error.h"
-#include "../cu_path_reduction.h"
+#include "common/cu_path_reduction.h"
 #include <cuda_runtime.h>
 
 void release_log_sig_cache_state();

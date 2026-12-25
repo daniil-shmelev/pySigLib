@@ -15,13 +15,13 @@
 
 #include "cusig.h"
 #include "cu_log_sig_cache.h"
-#include "cu_log_sig_combine.h"
+#include "log_sig/cu_log_sig_combine.h"
 
 // =========================================================================
 // SAFE_CALL macro
 // =========================================================================
 
-#include "cu_macros.h"
+#include "common/cu_macros.h"
 
 #include <cstdint>
 #include <mutex>

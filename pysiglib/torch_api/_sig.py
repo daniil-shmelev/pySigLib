@@ -17,16 +17,16 @@ from typing import Union
 import numpy as np
 import torch
 
-from ..sig import sig as sig_forward
-from ..sig import sig_combine as sig_combine_forward
-from ..sig_backprop import sig_backprop, sig_combine_backprop
-from ..sig_coef import sig_coef as sig_coef_forward
-from ..sig_coef_backprop import sig_coef_backprop
-from ..transform_path import transform_path as transform_path_forward
-from ..transform_path_backprop import transform_path_backprop
-from ..linear_sig import linear_sig as linear_sig_forward
-from ..sig_join import sig_join as sig_join_forward
-from ..sig_join_backprop import sig_join_backprop
+from ..sig.sig import sig as sig_forward
+from ..sig.sig import sig_combine as sig_combine_forward
+from ..sig.sig_backprop import sig_backprop, sig_combine_backprop
+from ..sig.sig_coef import sig_coef as sig_coef_forward
+from ..sig.sig_coef_backprop import sig_coef_backprop
+from ..sig.transform_path import transform_path as transform_path_forward
+from ..sig.transform_path_backprop import transform_path_backprop
+from ..sig.linear_sig import linear_sig as linear_sig_forward
+from ..sig.sig_join import sig_join as sig_join_forward
+from ..sig.sig_join_backprop import sig_join_backprop
 from ._common import _require_first_order
 
 

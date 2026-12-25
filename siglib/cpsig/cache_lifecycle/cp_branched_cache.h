@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #pragma once
-#include "cppch.h"
+#include "common/cppch.h"
 #include "preparation/branched_sig/branched_sig_cache.h"
 #include "preparation/log_sig/lyndon_words.h"  // for PairHash
 

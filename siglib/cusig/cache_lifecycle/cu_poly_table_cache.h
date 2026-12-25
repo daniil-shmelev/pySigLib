@@ -15,7 +15,7 @@
 
 #pragma once
 
-#include "../cu_runtime_utils.h"
+#include "common/cu_runtime_utils.h"
 
 #include <cstdint>
 #include <functional>

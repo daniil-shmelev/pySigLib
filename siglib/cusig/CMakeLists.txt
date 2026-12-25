@@ -78,29 +78,29 @@ if(_pysiglib_broken_cccl_header)
 endif()
 
 add_library(cusig SHARED
-    cu_branched_polynomial_sig_kernel.cu
-    cu_branched_log_bch.cu
-    cu_branched_log_signature.cu
-    cu_branched_sig_coef.cu
-    cu_branched_sig_combine.cu
-    cu_branched_signature.cu
-    cu_branched_signature_backprop.cu
-    cu_branched_sig_kernel.cu
-    cu_exp_signature.cu
+    kernels/cu_branched_polynomial_sig_kernel.cu
+    branched/cu_branched_log_bch.cu
+    branched/cu_branched_log_signature.cu
+    branched/cu_branched_sig_coef.cu
+    branched/cu_branched_sig_combine.cu
+    branched/cu_branched_signature.cu
+    branched/cu_branched_signature_backprop.cu
+    kernels/cu_branched_sig_kernel.cu
+    log_sig/cu_exp_signature.cu
     cache_lifecycle/cu_branched_log_sig_cache.cu
     cache_lifecycle/cu_branched_sig_cache.cu
     cache_lifecycle/cu_log_sig_cache.cu
-    cu_log_sig_combine.cu
-    cu_log_signature.cu
-    cu_path_transforms.cu
-    cu_polynomial_sig_kernel.cu
-    cu_sig_coef.cu
-    cu_prefix_suffix_coef.cu
-    cu_sig_kernel.cu
-    cu_signature.cu
-    cu_signature_backprop.cu
-    cu_prefix_suffix.cu
-    cu_sig_combine.cu
+    log_sig/cu_log_sig_combine.cu
+    log_sig/cu_log_signature.cu
+    common/cu_path_transforms.cu
+    kernels/cu_polynomial_sig_kernel.cu
+    signature/cu_sig_coef.cu
+    prefix_suffix/cu_prefix_suffix_coef.cu
+    kernels/cu_sig_kernel.cu
+    signature/cu_signature.cu
+    signature/cu_signature_backprop.cu
+    prefix_suffix/cu_prefix_suffix.cu
+    signature/cu_sig_combine.cu
     cache_lifecycle/cusig_lifecycle.cu
 )
 

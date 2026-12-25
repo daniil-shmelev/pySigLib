@@ -19,14 +19,14 @@ import torch
 
 import pysiglib
 import pysiglib.torch_api as torch_api
-from pysiglib.data_handlers import (
+from pysiglib._core.data_handlers import (
     PathInputHandler,
     ScalarInputHandler,
     SigInputHandler,
     SigOutputHandler,
 )
-from pysiglib.error_codes import err_msg
-from pysiglib.log_sig_backprop import _log_sig_from_path_backprop
+from pysiglib._core.error_codes import err_msg
+from pysiglib.log_sig.log_sig_backprop import _log_sig_from_path_backprop
 from conftest import DEVICES, CUDA_AVAILABLE, check_close, skip_no_cuda
 
 

@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #pragma once
-#include "cppch.h"
+#include "common/cppch.h"
 #include "preparation/polynomial_sig_kernel/polynomial_sig_kernel_tables.h"
 #include "preparation/polynomial_sig_kernel/branched_polynomial_tables.h"
 

@@ -15,8 +15,8 @@
 
 #include <gtest/gtest.h>
 
-#include "cu_runtime_utils.h"
-#include "cu_utils.h"
+#include "common/cu_runtime_utils.h"
+#include "common/cu_utils.h"
 
 TEST(cudaBatchGridTest, SplitsAcrossLaunches) {
 	const uint64_t batch_size = CUDA_BATCH_GRID_CAPACITY + 1;

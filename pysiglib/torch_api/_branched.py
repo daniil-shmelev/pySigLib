@@ -17,39 +17,39 @@ from typing import Union, Optional
 import numpy as np
 import torch
 
-from ..branched_sig import (
+from ..branched.branched_sig import (
     branched_sig as branched_sig_forward,
     branched_sig_combine as branched_sig_combine_forward,
     branched_sig_length,
     prepare_branched_sig,
 )
-from ..branched_sig_backprop import branched_sig_backprop, branched_sig_combine_backprop
-from ..branched_sig_coef import (
+from ..branched.branched_sig_backprop import branched_sig_backprop, branched_sig_combine_backprop
+from ..branched.branched_sig_coef import (
     branched_sig_coef as branched_sig_coef_forward,
     prepare_branched_sig_coef,
 )
-from ..branched_sig_coef_backprop import branched_sig_coef_backprop
-from ..branched_log_sig import (
+from ..branched.branched_sig_coef_backprop import branched_sig_coef_backprop
+from ..branched.branched_log_sig import (
     _resolve_branched_log_sig_method,
     branched_log_sig as branched_log_sig_forward,
     branched_log_sig_length,
     branched_sig_to_log_sig as branched_sig_to_log_sig_forward,
     prepare_branched_log_sig,
 )
-from ..branched_log_sig_backprop import (
+from ..branched.branched_log_sig_backprop import (
     _branched_log_sig_from_path_backprop,
     branched_sig_to_log_sig_backprop,
 )
-from ..linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
-from ..linear_branched_log_sig import linear_branched_log_sig as linear_branched_log_sig_forward
-from ..branched_sig_join import branched_sig_join as branched_sig_join_forward, _branched_join_scalar_term
-from ..branched_log_sig_join import (
+from ..branched.linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
+from ..branched.linear_branched_log_sig import linear_branched_log_sig as linear_branched_log_sig_forward
+from ..branched.branched_sig_join import branched_sig_join as branched_sig_join_forward, _branched_join_scalar_term
+from ..branched.branched_log_sig_join import (
     branched_log_sig_join as branched_log_sig_join_forward,
     branched_log_sig_join_backprop,
 )
-from ..data_handlers import displacement_to_path
-from ..param_checks import check_type
-from ..transform_path_backprop import transform_path_backprop
+from .._core.data_handlers import displacement_to_path
+from .._core.param_checks import check_type
+from ..sig.transform_path_backprop import transform_path_backprop
 from ._common import _has_non_empty_correction, _require_first_order
 from ._sig import transform_path
 

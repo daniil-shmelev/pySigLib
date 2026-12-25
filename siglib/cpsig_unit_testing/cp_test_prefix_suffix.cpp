@@ -14,14 +14,14 @@
  * ========================================================================= */
 
 #include <gtest/gtest.h>
-#include "cp_prefix_suffix_detail.h"
+#include "prefix_suffix/cp_prefix_suffix_detail.h"
 #include "cpsig.h"
 #include "prefix_suffix.h"
 #include "prefix_suffix_legendre.h"
 #include "signature_method.h"
 #include <cmath>
 #ifndef CPSIG_PREBUILT_TESTS
-#include "cp_prefix_suffix_gemm.h"
+#include "prefix_suffix/cp_prefix_suffix_gemm.h"
 #include <oneapi/tbb/global_control.h>
 #include <oneapi/tbb/task_arena.h>
 #endif

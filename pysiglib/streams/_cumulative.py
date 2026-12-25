@@ -17,15 +17,15 @@ from typing import Union, List, Tuple, Optional
 import numpy as np
 import torch
 
-from ..param_checks import check_type, check_n_jobs
-from ..sig_length import sig_length, log_sig_length
-from ..sig_join import sig_join
-from ..sig import sig_combine, sig, _check_sig_method
-from ..log_sig_join import log_sig_join
-from ..log_sig_combine import log_sig_combine
-from ..log_sig import log_sig
-from ..branched_sig import branched_sig, branched_sig_combine, branched_sig_length
-from ..branched_log_sig import (branched_sig_to_log_sig,
+from .._core.param_checks import check_type, check_n_jobs
+from ..basis.sig_length import sig_length, log_sig_length
+from ..sig.sig_join import sig_join
+from ..sig.sig import sig_combine, sig, _check_sig_method
+from ..log_sig.log_sig_join import log_sig_join
+from ..log_sig.log_sig_combine import log_sig_combine
+from ..log_sig.log_sig import log_sig
+from ..branched.branched_sig import branched_sig, branched_sig_combine, branched_sig_length
+from ..branched.branched_log_sig import (branched_sig_to_log_sig,
                                 _resolve_branched_log_sig_method)
 from ._utils import (
     _make_zero,

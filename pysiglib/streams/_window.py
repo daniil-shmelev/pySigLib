@@ -17,11 +17,11 @@ from typing import Union, Optional
 import numpy as np
 import torch
 
-from ..param_checks import check_pos, check_type, check_n_jobs
-from ..sig import sig, _check_sig_method
-from ..log_sig import log_sig
-from ..branched_sig import branched_sig, branched_sig_length
-from ..branched_log_sig import branched_log_sig, _resolve_branched_log_sig_method
+from .._core.param_checks import check_pos, check_type, check_n_jobs
+from ..sig.sig import sig, _check_sig_method
+from ..log_sig.log_sig import log_sig
+from ..branched.branched_sig import branched_sig, branched_sig_length
+from ..branched.branched_log_sig import branched_log_sig, _resolve_branched_log_sig_method
 from ._utils import (
     _is_jax,
     _jnp,

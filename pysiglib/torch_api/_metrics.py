@@ -17,8 +17,8 @@ from typing import Union, Optional
 import numpy as np
 import torch
 
-from ..static_kernels import StaticKernel
-from ..sig_metrics import (
+from ..kernels.static_kernels import StaticKernel
+from ..kernels.sig_metrics import (
     _as_tensor_safe,
     _sig_score,
     _sig_mmd,
@@ -26,7 +26,7 @@ from ..sig_metrics import (
     expected_sig_score as expected_sig_score_forward,
     sig_mmd as sig_mmd_forward,
 )
-from ..branched_sig_metrics import (
+from ..kernels.branched_sig_metrics import (
     _branched_sig_score,
     _branched_sig_mmd,
     branched_sig_score as branched_sig_score_forward,

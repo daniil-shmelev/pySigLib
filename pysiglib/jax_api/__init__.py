@@ -39,26 +39,26 @@ from .static_kernels_jax import (
 )
 
 # Re-export non-differentiable utilities from base pysiglib
-from ..sig_length import sig_length, log_sig_length
-from ..words import (
+from ..basis.sig_length import sig_length, log_sig_length
+from ..basis.words import (
     words_of_length, words, lyndon_words_of_length, lyndon_words, is_lyndon,
     word_to_idx, idx_to_word, lyndon_word_to_idx, idx_to_lyndon_word,
 )
-from ..trees import (
+from ..basis.trees import (
     trees, trees_of_order, tree_to_idx, idx_to_tree,
     forests, forest_to_idx, idx_to_forest,
     lyndon_forests, lyndon_forest_to_idx, idx_to_lyndon_forest,
 )
-from ..sig_coef import extract_sig_coef
-from ..log_sig import set_cache_dir, prepare_log_sig, clear_cache
-from ..branched_sig import prepare_branched_sig, branched_sig_length
-from ..branched_log_sig import branched_log_sig_length, prepare_branched_log_sig
-from ..branched_sig_coef import extract_branched_sig_coef, prepare_branched_sig_coef
+from ..sig.sig_coef import extract_sig_coef
+from ..log_sig.log_sig import set_cache_dir, prepare_log_sig, clear_cache
+from ..branched.branched_sig import prepare_branched_sig, branched_sig_length
+from ..branched.branched_log_sig import branched_log_sig_length, prepare_branched_log_sig
+from ..branched.branched_sig_coef import extract_branched_sig_coef, prepare_branched_sig_coef
 from ..load_siglib import SYSTEM, BUILT_WITH_CUDA, BUILT_WITH_AVX, BUILT_WITH_JAX_FFI
 
 # ``Context`` is shared with the base API for API parity; ``StaticKernel`` is
 # JAX-native (``__call__(self, x, y) -> gram``; autodiff handles gradients).
-from ..static_kernels import Context
+from ..kernels.static_kernels import Context
 from ..streams import _make_backend_streams
 
 (

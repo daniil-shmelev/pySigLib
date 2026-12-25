@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 import math
 import jax.numpy as jnp
 
-from ..static_kernels import (
+from ..kernels.static_kernels import (
     StaticKernel as _BaseStaticKernel,
     LinearKernel as _BaseLinearKernel,
     ScaledLinearKernel as _BaseScaledLinearKernel,

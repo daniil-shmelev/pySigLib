@@ -1,0 +1,168 @@
+# Copyright 2026 Daniil Shmelev
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# =========================================================================
+
+from typing import Union
+
+import numpy as np
+import torch
+
+from .._core.param_checks import check_word_or_word_list, check_type, check_n_jobs
+from .._core.error_codes import err_msg
+from ..load_siglib import CPSIG_SIG_COEF_BACKPROP, CUSIG_SIG_COEF_BACKPROP
+from .sig_coef import _check_coef_method, _pack_words
+from .._core.data_handlers import (
+    PathInputHandler, MultipleSigInputHandler, PathOutputHandler,
+    check_handlers_compatible, call_cuda,
+)
+
+
+def sig_coef_backprop(
+        path : Union[np.ndarray, torch.Tensor],
+        words : Union[tuple[int, ...], list[tuple[int, ...]]],
+        coefs : Union[np.ndarray, torch.Tensor],
+        derivs : Union[np.ndarray, torch.Tensor],
+        *,
+        time_aug : bool = False,
+        lead_lag : bool = False,
+        end_time : float = 1.,
+        method = "ps",
+        n_jobs : int = 1
+) -> Union[np.ndarray, torch.Tensor]:
+    """
+    This function is required to backpropagate through signature coefficient computation.
+    Given the derivatives of a scalar function :math:`F` with respect to the
+    signature coefficients, :math:`\\partial F / \\partial S(x)^I`, returns the
+    derivatives of :math:`F` with respect to the underlying path,
+    :math:`\\partial F / \\partial x`. Each entry in ``derivs`` weights the
+    corresponding coefficient in ``coefs``.
+
+    :param path: The underlying path or batch of paths, of shape ``(..., length, dimension)``.
+    :type path: numpy.ndarray | torch.Tensor
+    :param words: Multi-indices :math:`I` indexing the signature coefficients, given as a list
+        of lists of integers in :math:`[0, d-1]`, where :math:`d` is the dimension of the path(s).
+    :type words: tuple[int, ...] | list[tuple[int, ...]]
+    :param coefs: Coefficients from ``pysiglib.sig_coef`` with ``prefixes=True``.
+        With ``method="ps"``, ``prefixes=False`` is also supported and
+        uses one coefficient and one derivative per requested word.
+    :type coefs: numpy.ndarray | torch.Tensor
+    :param derivs: Derivatives of the scalar function :math:`F` with respect to the signature coefficients,
+        :math:`\\partial F / \\partial S(x)^I`. This must be an array of the same shape as the
+        provided coefficients.
+    :type derivs: numpy.ndarray | torch.Tensor
+    :param time_aug: Whether the signature coefficients were computed with ``time_aug=True``.
+    :type time_aug: bool
+    :param lead_lag: Whether the signature coefficients were computed with ``lead_lag=True``.
+    :type lead_lag: bool
+    :param end_time: End time for time-augmentation, :math:`t_L`.
+    :type end_time: float
+    :param method: ``"ps"`` (default) contracts word-restricted prefix and suffix factors.
+        ``"horner"`` evaluates the coefficient by Horner recursion.
+    :type method: str
+    :param n_jobs: Number of threads to run in parallel. If n_jobs = 1, the computation is run serially.
+        If set to -1, all available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs)
+        threads are used. For example if n_jobs = -2, all threads but one are used.
+    :type n_jobs: int
+    :return: Derivatives of the scalar function :math:`F` with respect to the path(s), :math:`\\partial F / \\partial x`.
+        This is an array of the same shape as the provided path(s).
+    :rtype: numpy.ndarray | torch.Tensor
+
+    Example:
+    ---------
+
+    When passing all prefixes, set the derivatives of the shorter prefixes to zero
+    to differentiate only the full word.
+
+    .. code-block:: python
+
+        import numpy as np
+        import pysiglib
+
+        path = np.random.default_rng(0).normal(size=(10, 100, 2))
+        word = (0, 1, 0)
+        coefs = pysiglib.sig_coef(path, word, prefixes=True, method="ps")
+        derivs = np.zeros_like(coefs)
+        derivs[..., -1] = 1
+        path_derivs = pysiglib.sig_coef_backprop(path, word, coefs, derivs, method="ps")
+        print(path_derivs)
+
+    .. code-block:: python
+
+        # Differentiate the sum of two word coefficients with time augmentation and lead-lag
+        import torch
+        import pysiglib
+
+        path = torch.rand((10, 100, 5))
+        words = [(0,), (1, 2)]
+        coefs = pysiglib.sig_coef(path, words, time_aug=True, lead_lag=True, method="ps")
+        derivs = torch.ones_like(coefs)
+        path_derivs = pysiglib.sig_coef_backprop(
+            path, words, coefs, derivs, time_aug=True, lead_lag=True, method="ps",
+        )
+        print(path_derivs)
+
+    """
+    check_type(time_aug, "time_aug", bool)
+    check_type(lead_lag, "lead_lag", bool)
+    check_type(end_time, "end_time", float)
+    method_code = _check_coef_method(method)
+
+    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
+
+    words = check_word_or_word_list(words, data.dimension, "word")
+    if not words:
+        raise ValueError("words must be a non-empty list of multi-indices.")
+
+    num_multi_indices = len(words)
+    degrees_arr, multi_indices_arr, degrees_ptr, multi_indices_ptr, coefs_len = _pack_words(words)
+
+    if coefs.shape != derivs.shape:
+        raise ValueError("coefs and derivs must have the same shape")
+    terminal = method_code == 1 and coefs.shape[-1] == num_multi_indices
+    if terminal:
+        coefs_len = num_multi_indices
+    elif coefs.shape[-1] != coefs_len:
+        raise ValueError("Expected coefs.shape[-1] == " + str(coefs_len) + ". Please make sure coefs was generated using prefixes=True.")
+
+    deriv_data = MultipleSigInputHandler([coefs, derivs], coefs_len, ["coef", "deriv"])
+    check_handlers_compatible(data, deriv_data, "path, coefs and derivs")
+
+    result = PathOutputHandler(data.data_length, data.data_dimension, data)
+
+    if data.batch_size == 0:
+        return result.data
+
+    check_n_jobs(n_jobs)
+    saved = None if terminal else deriv_data.data[0].data_ptr
+    if data.device == "cpu":
+        err_code = CPSIG_SIG_COEF_BACKPROP[data.dtype](
+            data.data_ptr, result.data_ptr,
+            saved, deriv_data.data[1].data_ptr,
+            multi_indices_ptr, num_multi_indices, degrees_ptr,
+            data.batch_size, data.data_dimension, data.data_length,
+            data.time_aug, data.lead_lag, data.end_time, n_jobs, method_code)
+    else:
+        err_code = call_cuda(
+            CUSIG_SIG_COEF_BACKPROP[data.dtype], data.torch_device,
+            data.data_ptr, result.data_ptr,
+            saved, deriv_data.data[1].data_ptr,
+            multi_indices_ptr, num_multi_indices, degrees_ptr,
+            data.batch_size, data.data_dimension, data.data_length,
+            data.time_aug, data.lead_lag, data.end_time, method_code)
+    del degrees_arr, multi_indices_arr
+    if err_code:
+        raise RuntimeError(
+            "Error in pysiglib.sig_coef_backprop: "
+            + err_msg(err_code, result.device))
+    return result.data

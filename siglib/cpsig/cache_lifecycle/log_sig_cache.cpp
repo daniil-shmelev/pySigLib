@@ -13,9 +13,9 @@
  * limitations under the License.
  * ========================================================================= */
 
-#include "cppch.h"
+#include "common/cppch.h"
 #include "cpsig.h"
-#include "macros.h"
+#include "common/macros.h"
 #include "log_sig_cache.h"
 #include "disk_cache.h"
 #include "locked_cache_registry.h"

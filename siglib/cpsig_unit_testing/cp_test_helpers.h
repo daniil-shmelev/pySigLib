@@ -17,7 +17,7 @@
 
 #include <gtest/gtest.h>
 #include "cpsig.h"
-#include "cp_path.h"
+#include "common/cp_path.h"
 #include "log_sig/sparse_int_matrix.h"
 #include "log_sig/lyndon_words.h"
 #include <algorithm>

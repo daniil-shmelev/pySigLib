@@ -6,25 +6,25 @@ if(NOT TARGET pysiglib_preparation)
 endif()
 
 add_library(cpsig SHARED
-    multithreading.cpp
-    cp_branched_polynomial_sig_kernel.cpp
-    cp_bch.cpp
+    common/multithreading.cpp
+    kernels/cp_branched_polynomial_sig_kernel.cpp
+    log_sig/cp_bch.cpp
     cache_lifecycle/cp_branched_cache.cpp
     cache_lifecycle/cp_branched_log_cache.cpp
-    cp_branched_log_signature.cpp
-    cp_branched_sig_coef.cpp
+    branched/cp_branched_log_signature.cpp
+    branched/cp_branched_sig_coef.cpp
     cache_lifecycle/cp_branched_sig_coef_cache.cpp
-    cp_branched_signature.cpp
-    cp_branched_sig_kernel.cpp
-    cp_log_signatures.cpp
-    cp_path_transforms.cpp
-    cp_polynomial_sig_kernel.cpp
-    cp_sig_coef.cpp
-    cp_sig_kernel.cpp
-    cp_signature.cpp
-    cp_utils.cpp
-    cp_sig_combine.cpp
-    cp_sig_join.cpp
+    branched/cp_branched_signature.cpp
+    kernels/cp_branched_sig_kernel.cpp
+    log_sig/cp_log_signatures.cpp
+    common/cp_path_transforms.cpp
+    kernels/cp_polynomial_sig_kernel.cpp
+    signature/cp_sig_coef.cpp
+    kernels/cp_sig_kernel.cpp
+    signature/cp_signature.cpp
+    common/cp_utils.cpp
+    signature/cp_sig_combine.cpp
+    signature/cp_sig_join.cpp
     cache_lifecycle/cp_poly_cache.cpp
     cache_lifecycle/log_sig_cache.cpp
 )
@@ -54,7 +54,7 @@ set_target_properties(cpsig PROPERTIES
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
-target_precompile_headers(cpsig PRIVATE cppch.h)
+target_precompile_headers(cpsig PRIVATE common/cppch.h)
 if(APPLE)
     set_target_properties(cpsig PROPERTIES INSTALL_RPATH "@loader_path")
 elseif(UNIX)
@@ -101,31 +101,31 @@ option(PYSIGLIB_AVX "Enable runtime CPU SIMD dispatch (SSE2/AVX2/NEON)" ON)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/Highway.cmake")
 target_link_libraries(cpsig PRIVATE hwy)
 if(PYSIGLIB_TESTS)
-    target_sources(cpsig PRIVATE cp_dispatch_test.cpp)
+    target_sources(cpsig PRIVATE common/cp_dispatch_test.cpp)
     if(MSVC)
         target_link_options(cpsig PRIVATE "/MAP:${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/cpsig.map")
     endif()
 endif()
 
 set(_cpsig_kernels
-    cp_bch_impl.cpp
-    cp_branched_log_signature_impl.cpp
-    cp_branched_polynomial_sig_kernel_impl.cpp
-    cp_branched_sig_coef_impl.cpp
-    cp_branched_sig_kernel_impl.cpp
-    cp_branched_signature_impl.cpp
-    cp_branched_signature_backprop_impl.cpp
-    cp_log_signatures_impl.cpp
-    cp_path_transforms_impl.cpp
-    cp_polynomial_sig_kernel_impl.cpp
-    cp_sig_coef_impl.cpp
-    cp_word_coef_impl.cpp
-    cp_sig_combine_impl.cpp
-    cp_sig_join_impl.cpp
-    cp_sig_kernel_impl.cpp
-    cp_signature_impl.cpp
-    cp_signature_backprop_impl.cpp
-    cp_prefix_suffix_impl.cpp
+    log_sig/cp_bch_impl.cpp
+    branched/cp_branched_log_signature_impl.cpp
+    kernels/cp_branched_polynomial_sig_kernel_impl.cpp
+    branched/cp_branched_sig_coef_impl.cpp
+    kernels/cp_branched_sig_kernel_impl.cpp
+    branched/cp_branched_signature_impl.cpp
+    branched/cp_branched_signature_backprop_impl.cpp
+    log_sig/cp_log_signatures_impl.cpp
+    common/cp_path_transforms_impl.cpp
+    kernels/cp_polynomial_sig_kernel_impl.cpp
+    signature/cp_sig_coef_impl.cpp
+    signature/cp_word_coef_impl.cpp
+    signature/cp_sig_combine_impl.cpp
+    signature/cp_sig_join_impl.cpp
+    kernels/cp_sig_kernel_impl.cpp
+    signature/cp_signature_impl.cpp
+    signature/cp_signature_backprop_impl.cpp
+    prefix_suffix/cp_prefix_suffix_impl.cpp
 )
 if(NOT PYSIGLIB_AVX)
     target_compile_definitions(cpsig PRIVATE CPSIG_SCALAR_ONLY)
@@ -145,7 +145,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         target_include_directories(cpsig_${_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../shared")
         target_link_libraries(cpsig_${_target} PRIVATE hwy TBB::tbb pysiglib_preparation pysiglib_openblas)
         target_compile_options(cpsig_${_target} PRIVATE ${_cpsig_msvc_options})
-        target_precompile_headers(cpsig_${_target} PRIVATE cppch.h)
+        target_precompile_headers(cpsig_${_target} PRIVATE common/cppch.h)
         if(_target STREQUAL "avx2")
             target_compile_options(cpsig_${_target} PRIVATE /arch:AVX2)
         endif()
