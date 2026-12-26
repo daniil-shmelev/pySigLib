@@ -5,6 +5,8 @@ Branched Signature Kernels
 
 Each path gets one scale :math:`a \in (0,1]`. The solver chooses it so that the largest self-kernel over all prefixes of the scaled path equals :math:`4 - 3a^2`. A constant path has scale one. For nonlinear static kernels the solver scales increments in feature space after evaluating the static kernel. It linearly interpolates the sampled feature vectors.
 
+Scaling each path by its own amount follows the tensor normalization of `Chevyrev and Oberhauser (2022, Section 3.2) <https://jmlr.org/papers/v23/20-1466.html>`__, who set the scale from the norm of the signature. Here it is set from the largest self-kernel along the path, because the unscaled branched signature can have infinite norm.
+
 For any finite piecewise linear paths and a positive semidefinite static kernel, the scaled depth recursion converges and every grid entry lies in :math:`[1/4,4]` in exact arithmetic. There is no input variation cutoff. This changes even small nonconstant inputs compared with the former unscaled solver. Floating-point arithmetic still requires representable increments and intermediate products. Use float64 for long paths or large dynamic ranges.
 
 The same scale applies to every pairing and every vertex of the returned grid. A separate call on a shorter prefix may therefore give a different value. The optional ``normalize=True`` divides the terminal value by the geometric mean of the two terminal self-kernels. Gradients include the implicit derivative of the scale. Where multiple prefixes attain the maximum, the maximum can be nonsmooth and the solver uses the first maximizing vertex.
