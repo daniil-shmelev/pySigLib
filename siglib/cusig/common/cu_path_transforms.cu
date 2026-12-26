@@ -111,7 +111,8 @@ void cu_transform_path_(
 	if (batch_size_ == 0)
 		return;
 
-	transform_path_internal_ << <static_cast<unsigned int>(batch_size_), 32U >> > (data_in, data_out, p, end_time);
+	const cudaStream_t stream = cusig_active_stream();
+	transform_path_internal_<<<static_cast<unsigned int>(batch_size_), 32U, 0, stream>>>(data_in, data_out, p, end_time);
 
 	check_cuda_kernel_launch();
 }
@@ -170,12 +171,13 @@ void cu_transform_path_backprop_(
 	if (batch_size_ == 0)
 		return;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (!(lead_lag_ || time_aug_)) {
-		cudaMemcpy(data_out, derivs, batch_size_ * dimension_ * length_ * sizeof(T), cudaMemcpyDeviceToDevice);
+		CUDA_CHECK(cudaMemcpyAsync(data_out, derivs, batch_size_ * dimension_ * length_ * sizeof(T), cudaMemcpyDeviceToDevice, stream));
 	}
 	else {
 		const TransformPathParams p = make_params(dimension_, length_, time_aug_, lead_lag_);
-		transform_path_backprop_internal_ << <static_cast<unsigned int>(batch_size_), 32U >> > (derivs, data_out, p, end_time);
+		transform_path_backprop_internal_<<<static_cast<unsigned int>(batch_size_), 32U, 0, stream>>>(derivs, data_out, p, end_time);
 	}
 
 	check_cuda_kernel_launch();

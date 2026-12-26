@@ -16,6 +16,7 @@
 #pragma once
 
 #include "cuda_runtime.h"
+#include "../cusig.h"
 #include "../../shared/checked_math.h"
 #include "../../shared/errors.h"
 
@@ -50,6 +51,19 @@ inline size_t checked_cuda_size_mul(
 	return pysiglib_math::checked_size_mul(left, right, op_name);
 }
 
+inline cudaStream_t cusig_active_stream() noexcept {
+	return static_cast<cudaStream_t>(cusig_get_stream());
+}
+
+inline bool cuda_device_supports_memory_pools(int device) noexcept {
+	int supported = 0;
+	if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device) != cudaSuccess) {
+		(void)cudaGetLastError();
+		return false;
+	}
+	return supported != 0;
+}
+
 inline void check_cuda_error() {
 	cudaError_t err = cudaGetLastError();
 	if (err != cudaSuccess)
@@ -57,7 +71,6 @@ inline void check_cuda_error() {
 }
 
 inline void check_cuda_kernel_launch() {
-	cudaDeviceSynchronize();
 	check_cuda_error();
 }
 
@@ -250,6 +263,65 @@ private:
 };
 
 template<typename T>
+class StreamCudaBuf {
+public:
+	StreamCudaBuf() noexcept = default;
+	StreamCudaBuf(size_t bytes, cudaStream_t stream) : stream_(stream) {
+		if (bytes == 0)
+			return;
+		int device = 0;
+		CUDA_CHECK(cudaGetDevice(&device));
+		void* p = nullptr;
+		if (cuda_device_supports_memory_pools(device)) {
+			CUDA_CHECK(cudaMallocAsync(&p, bytes, stream));
+			async_ = true;
+		} else {
+			CUDA_CHECK(cudaMalloc(&p, bytes));
+			async_ = false;
+		}
+		ptr_ = static_cast<T*>(p);
+	}
+	StreamCudaBuf(const StreamCudaBuf&) = delete;
+	StreamCudaBuf& operator=(const StreamCudaBuf&) = delete;
+	StreamCudaBuf(StreamCudaBuf&& other) noexcept
+		: ptr_(other.ptr_), stream_(other.stream_), async_(other.async_) {
+		other.ptr_ = nullptr;
+		other.async_ = false;
+	}
+	StreamCudaBuf& operator=(StreamCudaBuf&& other) noexcept {
+		if (this != &other) {
+			reset();
+			ptr_ = other.ptr_;
+			stream_ = other.stream_;
+			async_ = other.async_;
+			other.ptr_ = nullptr;
+			other.async_ = false;
+		}
+		return *this;
+	}
+	~StreamCudaBuf() { reset(); }
+	T* get() const noexcept { return ptr_; }
+	operator T*() const noexcept { return ptr_; }
+	void reset() noexcept {
+		if (ptr_) {
+			if (async_) {
+				(void)cudaFreeAsync(ptr_, stream_);
+			} else {
+				(void)cudaStreamSynchronize(stream_);
+				(void)cudaFree(ptr_);
+			}
+			ptr_ = nullptr;
+			async_ = false;
+		}
+	}
+
+private:
+	T* ptr_ = nullptr;
+	cudaStream_t stream_ = nullptr;
+	bool async_ = false;
+};
+
+template<typename T>
 inline CudaBuf<T> upload_cuda_buf(const T* host_data, size_t count) {
 	if (count == 0)
 		return {};
@@ -298,8 +370,9 @@ public:
 		uint64_t batch_size,
 		size_t row_elements,
 		const char* op_name,
-		size_t reserve_bytes = 0
-	) : ptr_(nullptr), capacity_(0), row_elements_(row_elements) {
+		size_t reserve_bytes = 0,
+		bool persistent = false
+	) : ptr_(nullptr), capacity_(0), row_elements_(row_elements), persistent_(persistent) {
 		if (batch_size == 0)
 			return;
 		if (row_elements == 0) {
@@ -308,23 +381,38 @@ public:
 		}
 		const size_t row_bytes = checked_cuda_size_mul(
 			row_elements, sizeof(T), op_name);
+		stream_ = persistent ? nullptr : cusig_active_stream();
+		int device = 0;
+		CUDA_CHECK(cudaGetDevice(&device));
+		const bool use_async = !persistent && cuda_device_supports_memory_pools(device);
+		cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+		const bool capturing = use_async
+			&& cudaStreamIsCapturing(stream_, &capture_status) == cudaSuccess
+			&& capture_status != cudaStreamCaptureStatusNone;
+
 		size_t free_bytes = 0;
 		size_t total_bytes = 0;
-		CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-		uint64_t candidate = cuda_workspace_initial_capacity(
-			batch_size, row_bytes, free_bytes, reserve_bytes);
+		uint64_t candidate = std::min<uint64_t>(batch_size, CUDA_BATCH_GRID_CAPACITY);
+		if (!capturing) {
+			CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+			candidate = cuda_workspace_initial_capacity(
+				batch_size, row_bytes, free_bytes, reserve_bytes);
+		}
 
 		while (true) {
 			const size_t allocation_bytes = checked_cuda_size_mul(
 				static_cast<size_t>(candidate), row_bytes, op_name);
 			void* allocation = nullptr;
-			const cudaError_t error = cudaMalloc(&allocation, allocation_bytes);
+			const cudaError_t error = use_async
+				? cudaMallocAsync(&allocation, allocation_bytes, stream_)
+				: cudaMalloc(&allocation, allocation_bytes);
 			if (error == cudaSuccess) {
 				ptr_ = static_cast<T*>(allocation);
 				capacity_ = candidate;
+				async_ = use_async;
 				break;
 			}
-			if (error != cudaErrorMemoryAllocation)
+			if (error != cudaErrorMemoryAllocation || capturing)
 				CUDA_CHECK(error);
 			(void)cudaGetLastError();
 			if (candidate == 1) {
@@ -346,8 +434,15 @@ public:
 	CudaBatchWorkspace(CudaBatchWorkspace&&) = delete;
 	CudaBatchWorkspace& operator=(CudaBatchWorkspace&&) = delete;
 	~CudaBatchWorkspace() {
-		if (ptr_)
-			cudaFree(ptr_);
+		if (ptr_) {
+			if (async_) {
+				(void)cudaFreeAsync(ptr_, stream_);
+			} else {
+				if (!persistent_)
+					(void)cudaStreamSynchronize(stream_);
+				(void)cudaFree(ptr_);
+			}
+		}
 	}
 
 	T* get() const noexcept { return ptr_; }
@@ -356,6 +451,7 @@ public:
 	T* release() noexcept {
 		T* result = ptr_;
 		ptr_ = nullptr;
+		async_ = false;
 		return result;
 	}
 
@@ -363,4 +459,7 @@ private:
 	T* ptr_;
 	uint64_t capacity_;
 	size_t row_elements_;
+	cudaStream_t stream_ = nullptr;
+	bool async_ = false;
+	bool persistent_ = false;
 };

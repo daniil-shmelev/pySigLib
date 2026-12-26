@@ -272,9 +272,10 @@ void branched_sig_kernel_cuda_(
 	const SigKernelParams p = make_params(length1_, length2_, dyadic_order_1_, dyadic_order_2_);
 	const uint64_t result_length = return_grid ? p.grid_length : 1;
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (!gram || depth_ == 0 || p.gram_length == 0) {
 		bsk_fill_kernel<<<
-			make_cuda_1d_grid(batch_size_ * result_length, 256), 256U>>>(
+			make_cuda_1d_grid(batch_size_ * result_length, 256), 256U, 0, stream>>>(
 			out, static_cast<T>(1.), batch_size_ * result_length);
 		check_cuda_kernel_launch();
 		return;
@@ -288,7 +289,7 @@ void branched_sig_kernel_cuda_(
 		for (uint64_t batch_offset = 0; batch_offset < batch_size_;) {
 			const auto batch_chunk = make_cuda_batch_grid_chunk(
 				1, batch_size_, batch_offset);
-			bsk_depth_one_scalar_kernel<T><<<batch_chunk.grid, threads>>>(
+			bsk_depth_one_scalar_kernel<T><<<batch_chunk.grid, threads, 0, stream>>>(
 				gram, out, p, batch_chunk.offset, batch_chunk.size);
 			batch_offset += batch_chunk.size;
 		}
@@ -297,11 +298,11 @@ void branched_sig_kernel_cuda_(
 	}
 
 	if (!return_grid) {
-		CudaBuf<T> work(3 * p.grid_length * batch_size_ * sizeof(T));
+		StreamCudaBuf<T> work(3 * p.grid_length * batch_size_ * sizeof(T), stream);
 		for (uint64_t batch_offset = 0; batch_offset < batch_size_;) {
 			const auto batch_chunk = make_cuda_batch_grid_chunk(
 				1, batch_size_, batch_offset);
-			bsk_scalar_forward_kernel<T><<<batch_chunk.grid, threads>>>(
+			bsk_scalar_forward_kernel<T><<<batch_chunk.grid, threads, 0, stream>>>(
 				gram, out, depth_, quarter_scale, p, work.get(),
 				batch_chunk.offset, batch_chunk.size);
 			batch_offset += batch_chunk.size;
@@ -310,11 +311,11 @@ void branched_sig_kernel_cuda_(
 		return;
 	}
 
-	CudaBuf<T> work(3 * p.grid_length * batch_size_ * sizeof(T));
+	StreamCudaBuf<T> work(3 * p.grid_length * batch_size_ * sizeof(T), stream);
 	for (uint64_t batch_offset = 0; batch_offset < batch_size_;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size_, batch_offset);
-		bsk_grid_forward_kernel<T><<<batch_chunk.grid, threads>>>(
+		bsk_grid_forward_kernel<T><<<batch_chunk.grid, threads, 0, stream>>>(
 			gram, out, depth_, quarter_scale, p, work.get(),
 			batch_chunk.offset, batch_chunk.size);
 		batch_offset += batch_chunk.size;
@@ -556,8 +557,9 @@ void branched_sig_kernel_backprop_cuda_(
 
 	const SigKernelParams p = make_params(length1_, length2_, dyadic_order_1_, dyadic_order_2_);
 
+	const cudaStream_t stream = cusig_active_stream();
 	if (!gram || depth_ == 0 || p.gram_length == 0) {
-		CUDA_CHECK(cudaMemset(out, 0, batch_size_ * p.gram_length * sizeof(T)));
+		CUDA_CHECK(cudaMemsetAsync(out, 0, batch_size_ * p.gram_length * sizeof(T), stream));
 		return;
 	}
 
@@ -569,7 +571,7 @@ void branched_sig_kernel_backprop_cuda_(
 		for (uint64_t batch_offset = 0; batch_offset < batch_size_;) {
 			const auto batch_chunk = make_cuda_batch_grid_chunk(
 				1, batch_size_, batch_offset);
-			bsk_depth_one_backprop_kernel<T><<<batch_chunk.grid, threads>>>(
+			bsk_depth_one_backprop_kernel<T><<<batch_chunk.grid, threads, 0, stream>>>(
 				gram, out, derivs, p, batch_chunk.offset, batch_chunk.size);
 			batch_offset += batch_chunk.size;
 		}
@@ -579,12 +581,12 @@ void branched_sig_kernel_backprop_cuda_(
 
 	const uint64_t build_depth = return_grid ? depth_ : depth_ - 1;
 	const uint64_t workspace_levels = k_stack ? 3 : build_depth + 5;
-	CudaBuf<T> work(workspace_levels * p.grid_length * batch_size_ * sizeof(T));
+	StreamCudaBuf<T> work(workspace_levels * p.grid_length * batch_size_ * sizeof(T), stream);
 
 	for (uint64_t batch_offset = 0; batch_offset < batch_size_;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size_, batch_offset);
-		bsk_backprop_kernel<T><<<batch_chunk.grid, threads>>>(
+		bsk_backprop_kernel<T><<<batch_chunk.grid, threads, 0, stream>>>(
 			gram, out, derivs, k_stack, depth_, return_grid, quarter_scale,
 			p, work.get(), workspace_levels,
 			batch_chunk.offset, batch_chunk.size);

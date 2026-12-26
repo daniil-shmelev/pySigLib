@@ -124,7 +124,7 @@ ffi::Error BranchedSigImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig(
                 BufferData<T>(path), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -192,7 +192,7 @@ ffi::Error BranchedSigBackpropImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_backprop(
                 BufferData<T>(path), BufferData<T>(out),
                 BufferData<T>(cotangent), BufferData<T>(bsig),
@@ -263,7 +263,7 @@ ffi::Error BranchedSigCoefImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_coef(
                 BufferData<T>(path), BufferData<T>(out), tree_data.begin(),
                 static_cast<std::uint64_t>(tree_data.size()),
@@ -334,7 +334,7 @@ ffi::Error BranchedSigCoefBackpropImpl(
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_coef_backprop(
                 BufferData<T>(path), BufferData<T>(out), BufferData<T>(coefs),
                 BufferData<T>(cotangent), tree_data.begin(),
@@ -394,7 +394,7 @@ ffi::Error BranchedLogSigJoinImpl(
     return DispatchFloatDtype(BufferElementType(logsig), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::blogsig_join(
                 BufferData<T>(logsig), BufferData<T>(displacement), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -444,7 +444,7 @@ ffi::Error BranchedLogSigJoinBackpropImpl(
     return DispatchFloatDtype(BufferElementType(logsig), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::blogsig_join_backprop(
                 BufferData<T>(cotangent), BufferData<T>(grad1), BufferData<T>(grad2),
                 BufferData<T>(logsig), BufferData<T>(displacement),
@@ -498,7 +498,7 @@ ffi::Error BranchedSigCombineImpl(
     return DispatchFloatDtype(BufferElementType(bsig1), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_combine(
                 BufferData<T>(bsig1), BufferData<T>(bsig2), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -549,7 +549,7 @@ ffi::Error BranchedSigCombineBackpropImpl(
     return DispatchFloatDtype(BufferElementType(bsig1), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_combine_backprop(
                 BufferData<T>(bsig1), BufferData<T>(bsig2), BufferData<T>(cotangent),
                 BufferData<T>(grad1), BufferData<T>(grad2),
@@ -604,7 +604,7 @@ ffi::Error BranchedSigToLogSigImpl(
     return DispatchFloatDtype(BufferElementType(bsig), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_to_log_sig(
                 BufferData<T>(bsig), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -655,7 +655,7 @@ ffi::Error BranchedSigToLogSigBackpropImpl(
     return DispatchFloatDtype(BufferElementType(bsig), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::bsig_to_log_sig_backprop(
                 BufferData<T>(bsig), BufferData<T>(cotangent), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -708,7 +708,7 @@ ffi::Error BranchedLogSigFromPathImpl(
         const std::uint64_t batch = spec.is_batch ? spec.batch_size : 1;
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::branched_log_sig_from_path(
                 BufferData<T>(path), BufferData<T>(out), batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
@@ -754,7 +754,7 @@ ffi::Error BranchedLogSigFromPathBackpropImpl(
         const std::uint64_t batch = spec.is_batch ? spec.batch_size : 1;
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = BranchedCudaFns<T>::branched_log_sig_from_path_backprop(
                 BufferData<T>(cotangent), BufferData<T>(out), BufferData<T>(path),
                 batch, spec.length,

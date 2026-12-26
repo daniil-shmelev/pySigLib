@@ -630,18 +630,19 @@ void sig_backprop_cuda_correction_(
 	uint64_t correction_batch_stride,
 	uint64_t correction_segment_stride
 ) {
+	const cudaStream_t stream = cusig_active_stream();
 	const uint64_t full_sig_len = host_sig_length(dimension, degree);
 	const uint64_t sig_stride = scalar_term ? full_sig_len : full_sig_len - 1;
 	const uint64_t path_flat_len = dimension * length;
 	if (length <= 1 || degree == 0) {
-		CUDA_CHECK(cudaMemset(out, 0, batch_size * path_flat_len * sizeof(T)));
+		CUDA_CHECK(cudaMemsetAsync(out, 0, batch_size * path_flat_len * sizeof(T), stream));
 		return;
 	}
 	auto level_index_host = std::make_unique<uint64_t[]>(degree + 2);
 	host_populate_level_index(level_index_host.get(), dimension, degree + 2);
 	const size_t level_index_bytes = (degree + 2) * sizeof(uint64_t);
-	CudaBuf<uint64_t> d_level_index(level_index_bytes);
-	CUDA_CHECK(cudaMemcpy(d_level_index.get(), level_index_host.get(), level_index_bytes, cudaMemcpyHostToDevice));
+	StreamCudaBuf<uint64_t> d_level_index(level_index_bytes, stream);
+	CUDA_CHECK(cudaMemcpyAsync(d_level_index.get(), level_index_host.get(), level_index_bytes, cudaMemcpyHostToDevice, stream));
 	const size_t workspace_row = checked_cuda_size_mul(
 		static_cast<size_t>(degree + 12), static_cast<size_t>(full_sig_len),
 		"CUDA signature backprop correction workspace");
@@ -652,7 +653,7 @@ void sig_backprop_cuda_correction_(
 		host_choose_threads_per_block(full_sig_len), static_cast<unsigned int>(occupancy_threads));
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(1, batch_size, batch_offset, workspace.capacity());
-		sig_backprop_correction_ker<T><<<batch_chunk.grid, threads_per_block>>>(
+		sig_backprop_correction_ker<T><<<batch_chunk.grid, threads_per_block, 0, stream>>>(
 			path, out, sig_derivs, sig, correction, correction_len,
 			correction_batch_stride, correction_segment_stride,
 			d_level_index.get(), data_dimension, dimension, length, degree,
@@ -690,11 +691,11 @@ void sig_backprop_cuda_(
 			if (!dimension) throw std::invalid_argument("sig_backprop_cuda received path of dimension 0");
 			validate_signature_correction_args_cuda_(correction, correction_len, dimension, degree, lead_lag);
 			signature_prefix_suffix_correction_cuda<true, T>(path, out, sig_derivs, batch_size, dimension, length, degree,
-				time_aug, end_time, scalar_term, nullptr, ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
+				time_aug, end_time, scalar_term, cusig_active_stream(), ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
 			return;
 		}
 		signature_prefix_suffix_backprop_cuda(path, out, sig_derivs, batch_size, dimension, length, degree,
-			time_aug, lead_lag, end_time, scalar_term, nullptr, ps_split);
+			time_aug, lead_lag, end_time, scalar_term, cusig_active_stream(), ps_split);
 		return;
 	}
 	if (dimension == 0) throw std::invalid_argument("sig_backprop_cuda received path of dimension 0");
@@ -735,7 +736,7 @@ void sig_backprop_cuda_(
 	}
 
 	sig_backprop_cuda_stream_<T>(path, out, sig_derivs, sig, batch_size, dimension, length, degree,
-		scalar_term, time_aug, lead_lag, end_time, nullptr);
+		scalar_term, time_aug, lead_lag, end_time, cusig_active_stream());
 }
 
 extern "C" {

@@ -34,6 +34,7 @@ from .._core.param_checks import (
     check_n_jobs,
     check_type,
     dyadic_grid_length,
+    should_check_cuda_warnings,
 )
 from .sig_kernel import _ensure_3d, _validate_gram_tensor, _safe_normalize, _parse_sig_kernel_method
 from .static_kernels import Context, LinearKernel, StaticKernel
@@ -179,19 +180,22 @@ def branched_sig_kernel(
             "Error in pysiglib.branched_sig_kernel: "
             + err_msg(err_code, result.device))
 
-    if isinstance(result.data, np.ndarray):
-        has_bad = np.isnan(result.data).any() or np.isinf(result.data).any()
-    else:
-        has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
+    if should_check_cuda_warnings(result.data):
+        if isinstance(result.data, np.ndarray):
+            has_bad = np.isnan(result.data).any() or np.isinf(result.data).any()
+        elif result.data.device.type == "cpu":
+            has_bad = not np.isfinite(result.data.detach().numpy()).all()
+        else:
+            has_bad = not torch.isfinite(result.data).all().item()
 
-    if has_bad:
-        warnings.warn(
-            "branched_sig_kernel produced NaN or Inf values. This is typically "
-            "caused by large static-kernel increments. Consider scaling paths "
-            "or using a bounded static kernel.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
+        if has_bad:
+            warnings.warn(
+                "branched_sig_kernel produced NaN or Inf values. This is typically "
+                "caused by large static-kernel increments. Consider scaling paths "
+                "or using a bounded static kernel.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     if normalize:
         k1 = branched_sig_kernel(path1, path1, depth, dyadic_order, method=method, order=order, static_kernel=static_kernel, n_jobs=n_jobs)
