@@ -309,27 +309,30 @@ jobs:
             ${{ matrix.distro }} \
             bash -c '
               set -e
-              # Install python >= 3.11 + pip via the distro package manager.
+              # Install python >= 3.11 + pip via the distro package manager, then
+              # run inside a venv so pip never tries to uninstall RPM/APT system
+              # packages (e.g. python3.11-setuptools on Rocky 9).
               if [ -f /etc/debian_version ]; then
                 apt-get update -qq
                 apt-get install -y -qq --no-install-recommends \
                     python3 python3-venv git ca-certificates
-                python3 -m venv /tmp/pysiglib-venv
-                PY=/tmp/pysiglib-venv/bin/python
+                BASE_PY=python3
               elif command -v dnf >/dev/null 2>&1; then
                 dnf install -y -q git ca-certificates python3 python3-pip
                 # Rocky 8/9 ship python3 < 3.11, too old for pysiglib. Install
-                # python3.11 as a fallback and use python3.11 directly.
+                # python3.11 as a fallback.
                 if python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then
-                  PY=python3
+                  BASE_PY=python3
                 else
                   dnf install -y -q python3.11 python3.11-pip
-                  PY=python3.11
+                  BASE_PY=python3.11
                 fi
               else
                 echo "Unsupported distro: no apt-get or dnf" >&2
                 exit 1
               fi
+              $BASE_PY -m venv /tmp/pysiglib-venv
+              PY=/tmp/pysiglib-venv/bin/python
               $PY --version
               $PY -m pip install --quiet --upgrade pip
               $PY -m pip install --quiet /workspace/dist/*.whl pytest "kauri>=2.3.0" "jax>=0.9.1"
