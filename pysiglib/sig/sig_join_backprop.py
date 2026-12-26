@@ -18,13 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_SIG_JOIN_BACKPROP, CUSIG_SIG_JOIN_BACKPROP
-from ..basis.sig_length import sig_length, _infer_scalar_term
-from .._core.data_handlers import (
-    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
-)
+from ..load_siglib import _pysiglib
 
 
 def sig_join_backprop(
@@ -88,41 +82,5 @@ def sig_join_backprop(
         print(d_sig.shape, d_displacement.shape)
 
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    scalar_term = _infer_scalar_term(sig, dimension, degree)
-    sig_len = sig_length(dimension, degree, scalar_term=scalar_term)
-
-    d_out_data = SigInputHandler(d_out, sig_len, "d_out", allow_scalar_strip=True)
-    sig_data = SigInputHandler(sig, sig_len, "sig")
-    disp_data = SigInputHandler(displacement, dimension, "displacement")
-
-    check_handlers_compatible(d_out_data, sig_data, "d_out and sig")
-    check_handlers_compatible(sig_data, disp_data, "sig and displacement")
-
-    d_sig = SigOutputHandler(d_out_data, sig_len)
-    d_disp = SigOutputHandler(d_out_data, dimension)
-
-    if d_out_data.batch_size == 0:
-        return d_sig.data, d_disp.data
-
-    if d_out_data.device == "cpu":
-        err_code = CPSIG_SIG_JOIN_BACKPROP[d_out_data.dtype](
-            d_out_data.data_ptr, d_sig.data_ptr, d_disp.data_ptr,
-            sig_data.data_ptr, disp_data.data_ptr,
-            d_out_data.batch_size, dimension, degree, prepend, scalar_term, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_JOIN_BACKPROP[d_out_data.dtype], d_out_data.torch_device,
-            d_out_data.data_ptr, d_sig.data_ptr, d_disp.data_ptr,
-            sig_data.data_ptr, disp_data.data_ptr,
-            d_out_data.batch_size, dimension, degree, prepend, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_join_backprop: "
-            + err_msg(err_code, d_sig.device))
-    return d_sig.data, d_disp.data
+    return _pysiglib.sig_join_backprop(
+        d_out, sig, displacement, dimension, degree, prepend, n_jobs)

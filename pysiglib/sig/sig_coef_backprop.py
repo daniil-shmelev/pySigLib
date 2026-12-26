@@ -18,14 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_word_or_word_list, check_type, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_SIG_COEF_BACKPROP, CUSIG_SIG_COEF_BACKPROP
-from .sig_coef import _check_coef_method, _pack_words
-from .._core.data_handlers import (
-    PathInputHandler, MultipleSigInputHandler, PathOutputHandler,
-    check_handlers_compatible, call_cuda,
-)
+from ..load_siglib import _pysiglib
 
 
 def sig_coef_backprop(
@@ -113,56 +106,5 @@ def sig_coef_backprop(
         print(path_derivs)
 
     """
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-    method_code = _check_coef_method(method)
-
-    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-
-    words = check_word_or_word_list(words, data.dimension, "word")
-    if not words:
-        raise ValueError("words must be a non-empty list of multi-indices.")
-
-    num_multi_indices = len(words)
-    degrees_arr, multi_indices_arr, degrees_ptr, multi_indices_ptr, coefs_len = _pack_words(words)
-
-    if coefs.shape != derivs.shape:
-        raise ValueError("coefs and derivs must have the same shape")
-    terminal = method_code == 1 and coefs.shape[-1] == num_multi_indices
-    if terminal:
-        coefs_len = num_multi_indices
-    elif coefs.shape[-1] != coefs_len:
-        raise ValueError("Expected coefs.shape[-1] == " + str(coefs_len) + ". Please make sure coefs was generated using prefixes=True.")
-
-    deriv_data = MultipleSigInputHandler([coefs, derivs], coefs_len, ["coef", "deriv"])
-    check_handlers_compatible(data, deriv_data, "path, coefs and derivs")
-
-    result = PathOutputHandler(data.data_length, data.data_dimension, data)
-
-    if data.batch_size == 0:
-        return result.data
-
-    check_n_jobs(n_jobs)
-    saved = None if terminal else deriv_data.data[0].data_ptr
-    if data.device == "cpu":
-        err_code = CPSIG_SIG_COEF_BACKPROP[data.dtype](
-            data.data_ptr, result.data_ptr,
-            saved, deriv_data.data[1].data_ptr,
-            multi_indices_ptr, num_multi_indices, degrees_ptr,
-            data.batch_size, data.data_dimension, data.data_length,
-            data.time_aug, data.lead_lag, data.end_time, n_jobs, method_code)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_COEF_BACKPROP[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr,
-            saved, deriv_data.data[1].data_ptr,
-            multi_indices_ptr, num_multi_indices, degrees_ptr,
-            data.batch_size, data.data_dimension, data.data_length,
-            data.time_aug, data.lead_lag, data.end_time, method_code)
-    del degrees_arr, multi_indices_arr
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_coef_backprop: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.sig_coef_backprop(
+        path, words, coefs, derivs, time_aug, lead_lag, end_time, method, n_jobs)

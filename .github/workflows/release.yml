@@ -227,7 +227,7 @@ jobs:
   # Test jobs — install the built wheels in a fresh environment and
   # run the test suite. These validate both "the wheel installs cleanly"
   # and "the Python code continues to work end-to-end" across the minimum
-  # (3.11) and latest (3.14) Python versions we support.
+  # (3.12) and latest (3.14) Python versions we support.
   # ============================================================
 
   test-linux-cpu:
@@ -236,7 +236,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.11', '3.14']
+        python-version: ['3.12', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -267,7 +267,7 @@ jobs:
           tbb_library=$(python -c "import importlib.metadata as m; d=m.distribution('pysiglib'); print(next(d.locate_file(f) for f in d.files if f.name.startswith('libtbb') and '.so' in f.name))")
           test -f "$cpsig_library"
           test -f "$tbb_library"
-          cmake -S . -B build_cpp_tests -DPYSIGLIB_TESTS=ON -DPYSIGLIB_BENCHMARKS=OFF -DPYSIGLIB_JAX_FFI=OFF -DPYSIGLIB_CPSIG_PREBUILT_LIBRARY="$cpsig_library" -DPYSIGLIB_CPSIG_PREBUILT_TBB_LIBRARY="$tbb_library" -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build_cpp_tests -DPYSIGLIB_TESTS=ON -DPYSIGLIB_BENCHMARKS=OFF -DPYSIGLIB_JAX_FFI=OFF -DPYSIGLIB_PYTHON_BINDINGS=OFF -DPYSIGLIB_CPSIG_PREBUILT_LIBRARY="$cpsig_library" -DPYSIGLIB_CPSIG_PREBUILT_TBB_LIBRARY="$tbb_library" -DCMAKE_BUILD_TYPE=Release
           cmake --build build_cpp_tests --target cpsig_tests --config Release --parallel 4
           ctest --test-dir build_cpp_tests --output-on-failure -C Release
   # ============================================================
@@ -278,7 +278,7 @@ jobs:
   # manylinux's static analysis cannot cover. Rocky 8 is particularly
   # important — its glibc 2.28 is the exact lower bound of the
   # manylinux_2_28 tag the wheel claims. Rocky 8/9 ship older system python3
-  # (below our >=3.11 requirement) so we install python3.11 as a fallback.
+  # (below our >=3.12 requirement) so we install python3.12 as a fallback.
   test-linux-distros:
     name: Test Linux CPU wheel on ${{ matrix.distro }}
     needs: build-linux-cpu
@@ -309,9 +309,9 @@ jobs:
             ${{ matrix.distro }} \
             bash -c '
               set -e
-              # Install python >= 3.11 + pip via the distro package manager, then
+              # Install python >= 3.12 + pip via the distro package manager, then
               # run inside a venv so pip never tries to uninstall RPM/APT system
-              # packages (e.g. python3.11-setuptools on Rocky 9).
+              # packages (e.g. python3.12-setuptools on Rocky 9).
               if [ -f /etc/debian_version ]; then
                 apt-get update -qq
                 apt-get install -y -qq --no-install-recommends \
@@ -319,13 +319,13 @@ jobs:
                 BASE_PY=python3
               elif command -v dnf >/dev/null 2>&1; then
                 dnf install -y -q git ca-certificates python3 python3-pip
-                # Rocky 8/9 ship python3 < 3.11, too old for pysiglib. Install
-                # python3.11 as a fallback.
-                if python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then
+                # Rocky 8/9 ship python3 < 3.12, too old for pysiglib. Install
+                # python3.12 as a fallback.
+                if python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)"; then
                   BASE_PY=python3
                 else
-                  dnf install -y -q python3.11 python3.11-pip
-                  BASE_PY=python3.11
+                  dnf install -y -q python3.12 python3.12-pip
+                  BASE_PY=python3.12
                 fi
               else
                 echo "Unsupported distro: no apt-get or dnf" >&2
@@ -416,7 +416,7 @@ jobs:
         run: |
           $scriptBody = @'
           set -e
-          python3 -c "import sys; assert sys.version_info >= (3, 11), 'CUDA JAX tests require Python >=3.11'; print('python:', sys.version)"
+          python3 -c "import sys; assert sys.version_info >= (3, 12), 'CUDA JAX tests require Python >=3.12'; print('python:', sys.version)"
           python3 -m pip install --quiet /workspace/dist/*.whl 'kauri>=2.3.0' 'jax[cuda12]>=0.9.1'
           python3 -c "import os, pysiglib; expected=os.environ['EXPECTED_VERSION']; actual=pysiglib.__version__; assert actual==expected, 'Version mismatch: built wheel reports '+actual+', workflow input expected '+expected; print('Version verified:', actual)"
           nvidia-smi
@@ -580,7 +580,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ['3.11', '3.14']
+        python-version: ['3.12', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -624,6 +624,7 @@ jobs:
             -DPYSIGLIB_TESTS=ON `
             -DPYSIGLIB_BENCHMARKS=OFF `
             -DPYSIGLIB_JAX_FFI=OFF `
+            -DPYSIGLIB_PYTHON_BINDINGS=OFF `
             "-DPYSIGLIB_CPSIG_PREBUILT_LIBRARY=$cpsigDll" `
             "-DPYSIGLIB_CPSIG_PREBUILT_IMPLIB=$cpsigImportLib" `
             "-DPYSIGLIB_CPSIG_PREBUILT_TBB_LIBRARY=$tbbDll" `
@@ -637,7 +638,7 @@ jobs:
     runs-on: macos-15
     strategy:
       matrix:
-        python-version: ['3.11', '3.14']
+        python-version: ['3.12', '3.14']
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -665,7 +666,7 @@ jobs:
           tbb_library=$(python -c "import importlib.metadata as m; d=m.distribution('pysiglib'); print(next(d.locate_file(f) for f in d.files if f.name.startswith('libtbb') and f.name.endswith('.dylib')))")
           test -f "$cpsig_library"
           test -f "$tbb_library"
-          cmake -S . -B build_cpp_tests -DPYSIGLIB_TESTS=ON -DPYSIGLIB_BENCHMARKS=OFF -DPYSIGLIB_JAX_FFI=OFF -DPYSIGLIB_CPSIG_PREBUILT_LIBRARY="$cpsig_library" -DPYSIGLIB_CPSIG_PREBUILT_TBB_LIBRARY="$tbb_library" -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build_cpp_tests -DPYSIGLIB_TESTS=ON -DPYSIGLIB_BENCHMARKS=OFF -DPYSIGLIB_JAX_FFI=OFF -DPYSIGLIB_PYTHON_BINDINGS=OFF -DPYSIGLIB_CPSIG_PREBUILT_LIBRARY="$cpsig_library" -DPYSIGLIB_CPSIG_PREBUILT_TBB_LIBRARY="$tbb_library" -DCMAKE_BUILD_TYPE=Release
           cmake --build build_cpp_tests --target cpsig_tests --config Release --parallel 4
           ctest --test-dir build_cpp_tests --output-on-failure -C Release
   # ============================================================
@@ -892,7 +893,7 @@ jobs:
         run: |
           $scriptBody = @'
           set -e
-          python3 -c "import sys; assert sys.version_info >= (3, 11), 'CUDA JAX tests require Python >=3.11'; print('python:', sys.version)"
+          python3 -c "import sys; assert sys.version_info >= (3, 12), 'CUDA JAX tests require Python >=3.12'; print('python:', sys.version)"
           # Retry TestPyPI install to absorb propagation delay. Real PyPI
           # is used as a fallback index for torch/numpy/jax transitive deps.
           installed=0

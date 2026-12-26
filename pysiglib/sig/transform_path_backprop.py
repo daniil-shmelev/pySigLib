@@ -18,10 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.data_handlers import PathOutputHandler, PathInputHandler, call_cuda
-from .._core.param_checks import check_type, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_TRANSFORM_PATH_BACKPROP, CUSIG_TRANSFORM_PATH_BACKPROP
+from ..load_siglib import _pysiglib
 
 def transform_path_backprop(
     derivs : Union[np.ndarray, torch.Tensor],
@@ -72,35 +69,5 @@ def transform_path_backprop(
         path_derivs = pysiglib.transform_path_backprop(derivs, time_aug=True, lead_lag=True)
         print(path_derivs)
     """
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-
-    if (not time_aug) and (not lead_lag):
-        return derivs
-
-    check_n_jobs(n_jobs)
-    data = PathInputHandler(derivs, False, False, end_time, "path")
-    length = (data.length + 1) // 2 if lead_lag else data.length
-    dimension = data.dimension - 1 if time_aug else data.dimension
-    if lead_lag:
-        dimension = dimension // 2
-    result = PathOutputHandler(length, dimension, data)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_TRANSFORM_PATH_BACKPROP[data.dtype](
-            data.data_ptr, result.data_ptr, data.batch_size, dimension, length,
-            time_aug, lead_lag, end_time, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_TRANSFORM_PATH_BACKPROP[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, data.batch_size, dimension, length,
-            time_aug, lead_lag, end_time)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.transform_path_backprop: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.transform_path_backprop(
+        derivs, time_aug, lead_lag, end_time, n_jobs)

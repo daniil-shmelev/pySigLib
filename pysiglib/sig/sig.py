@@ -13,23 +13,12 @@
 # limitations under the License.
 # =========================================================================
 
-import math
-import warnings
 from typing import Union
 
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import (
-    CPSIG_SIGNATURE,
-    CPSIG_SIG_COMBINE,
-    CUSIG_SIGNATURE,
-    CUSIG_SIG_COMBINE,
-)
-from ..basis.sig_length import sig_length, aug_dim, _infer_scalar_term
-from .._core.data_handlers import PathInputHandler, MultipleSigInputHandler, SigOutputHandler, CorrectionInputHandler, call_cuda
+from ..load_siglib import _pysiglib
 
 def sig_combine(
         sig1 : Union[np.ndarray, torch.Tensor],
@@ -99,38 +88,8 @@ def sig_combine(
         sig = pysiglib.sig(X_concat, degree)
     """
 
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_n_jobs(n_jobs)
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    scalar_term = _infer_scalar_term(sig1, dimension, degree, time_aug=time_aug, lead_lag=lead_lag)
-
-    sig_len = sig_length(aug_dimension, degree, scalar_term=scalar_term)
-    data = MultipleSigInputHandler([sig1, sig2], sig_len, ["sig1", "sig2"])
-    result = SigOutputHandler(data, sig_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_SIG_COMBINE[data.dtype](
-            data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
-            data.batch_size, aug_dimension, degree, scalar_term, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_COMBINE[data.dtype], data.torch_device,
-            data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
-            data.batch_size, aug_dimension, degree, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_combine: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.sig_combine(
+        sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
 def _check_sig_method(method, ps_split, degree):
     if method not in ("horner", "ps", "auto"):
@@ -290,59 +249,8 @@ def sig(
         print(ito_sig)
 
     """
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-
-    check_n_jobs(n_jobs)
-    method_code, ps_split = _check_sig_method(method, ps_split, degree)
-    if isinstance(path, torch.Tensor) and torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
+    if isinstance(path, torch.Tensor) and not torch.compiler.is_compiling() and torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
         raise NotImplementedError("Signature computation does not support forward-mode automatic differentiation")
-    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-    correction_data = CorrectionInputHandler(correction, data, degree)
-    sig_len = sig_length(data.dimension, degree, scalar_term=scalar_term)
-    result = SigOutputHandler(data, sig_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_SIGNATURE[data.dtype](
-            data.data_ptr, result.data_ptr, data.batch_size,
-            data.data_dimension, data.data_length, degree,
-            data.time_aug, data.lead_lag, data.end_time, scalar_term, n_jobs,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIGNATURE[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, data.batch_size,
-            data.data_dimension, data.data_length, degree,
-            data.time_aug, data.lead_lag, data.end_time, scalar_term,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig: " + err_msg(err_code, result.device))
-
-    if isinstance(result.data, np.ndarray):
-        has_bad = not np.isfinite(result.data).all()
-    elif result.data.is_cuda:
-        bounds = torch.stack(torch.aminmax(result.data)).tolist() if result.data.numel() else ()
-        has_bad = not all(math.isfinite(value) for value in bounds)
-    elif result.data.device.type == "cpu":
-        has_bad = not np.isfinite(result.data.detach().numpy()).all()
-    else:
-        has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
-    if has_bad:
-        warnings.warn(
-            "sig produced NaN or Inf values. This is typically caused by paths "
-            "with large increments, leading to numerical overflow. Consider "
-            "normalizing your paths.",
-            RuntimeWarning,
-            stacklevel=2
-        )
-
-    return result.data
+    return _pysiglib.sig(
+        path, degree, time_aug, lead_lag, end_time, scalar_term,
+        correction, method, ps_split, n_jobs)

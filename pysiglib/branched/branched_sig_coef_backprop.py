@@ -13,20 +13,15 @@
 # limitations under the License.
 # =========================================================================
 
-from ctypes import POINTER, c_uint64
 from typing import Union
 
 import numpy as np
 import torch
 
 from .branched_sig_coef import _branched_coef_data
-from .._core.data_handlers import (
-    CorrectionInputHandler, MultipleSigInputHandler, PathInputHandler,
-    PathOutputHandler, check_handlers_compatible, call_cuda,
-)
-from ..load_siglib import CPSIG_BRANCHED_SIG_COEF_BACKPROP, CUSIG_BRANCHED_SIG_COEF_BACKPROP
-from .._core.error_codes import err_msg
-from .._core.param_checks import check_n_jobs, check_type
+from ..basis.sig_length import aug_dim
+from ..load_siglib import _pysiglib
+from .._core.param_checks import check_dtype, check_type_multiple
 
 
 def branched_sig_coef_backprop(
@@ -92,52 +87,16 @@ def branched_sig_coef_backprop(
             path, requested, coefs, np.ones_like(coefs))
 
     """
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-    check_type(planar, "planar", bool)
-    check_n_jobs(n_jobs)
-
-    path_data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-    if path_data.lead_lag and path_data.data_length == 0:
+    check_type_multiple(path, "path", (np.ndarray, torch.Tensor))
+    check_dtype(path, "path")
+    if path.ndim < 2:
+        raise ValueError(f"path must have at least rank 2, got rank {path.ndim}.")
+    if path.shape[-1] == 0:
+        raise ValueError("path has 0 channels (dimension). Path dimension must be at least 1.")
+    if lead_lag and path.shape[-2] == 0:
         raise ValueError("lead_lag requires a path with at least one point")
-    basis_elements, degree, tree_data = _branched_coef_data(
-        trees, path_data.dimension, planar)
-    coef_data = MultipleSigInputHandler(
-        [coefs, derivs], len(basis_elements), ["coefs", "derivs"])
-    check_handlers_compatible(path_data, coef_data, "coefs, derivs and path")
-    correction_data = CorrectionInputHandler(correction, path_data, degree)
-    tree_data_arr = np.asarray(tree_data, dtype=np.uint64)
-    tree_data_ptr = tree_data_arr.ctypes.data_as(POINTER(c_uint64))
-    result = PathOutputHandler(
-        path_data.data_length, path_data.data_dimension, path_data)
-
-    if path_data.batch_size == 0:
-        return result.data
-
-    if path_data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_COEF_BACKPROP[path_data.dtype](
-            path_data.data_ptr, result.data_ptr, coef_data.data[0].data_ptr,
-            coef_data.data[1].data_ptr, tree_data_ptr, len(tree_data),
-            path_data.batch_size, path_data.data_dimension,
-            path_data.data_length, degree, n_jobs, path_data.time_aug,
-            path_data.lead_lag, path_data.end_time, planar,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride,
-        )
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_COEF_BACKPROP[path_data.dtype], path_data.torch_device,
-            path_data.data_ptr, result.data_ptr, coef_data.data[0].data_ptr,
-            coef_data.data[1].data_ptr, tree_data_ptr, len(tree_data),
-            path_data.batch_size, path_data.data_dimension,
-            path_data.data_length, degree, path_data.time_aug,
-            path_data.lead_lag, path_data.end_time, planar,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride,
-        )
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_coef_backprop: "
-            + err_msg(err_code, result.device))
-    return result.data
+    ad = aug_dim(path.shape[-1], time_aug, lead_lag)
+    basis_elements, degree, tree_data = _branched_coef_data(trees, ad, planar)
+    return _pysiglib.branched_sig_coef_backprop(
+        path, tree_data, len(basis_elements), degree, coefs, derivs,
+        time_aug, lead_lag, end_time, planar, correction, n_jobs)

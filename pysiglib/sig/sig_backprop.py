@@ -18,21 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from .._core.data_handlers import (
-    PathInputHandler, SigOutputHandler, PathOutputHandler,
-    MultipleSigInputHandler, CorrectionInputHandler,
-    check_handlers_compatible, call_cuda,
-)
-from ..load_siglib import (
-    CPSIG_SIG_BACKPROP,
-    CPSIG_SIG_COMBINE_BACKPROP,
-    CUSIG_SIG_BACKPROP,
-    CUSIG_SIG_COMBINE_BACKPROP,
-)
-from ..basis.sig_length import sig_length, aug_dim, _infer_scalar_term
-from .sig import _check_sig_method
+from ..load_siglib import _pysiglib
 
 def sig_combine_backprop(
         deriv : Union[np.ndarray, torch.Tensor],
@@ -99,43 +85,8 @@ def sig_combine_backprop(
         print(dsig1)
 
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    scalar_term = _infer_scalar_term(sig1, dimension, degree, time_aug=time_aug, lead_lag=lead_lag)
-    sig_len = sig_length(aug_dimension, degree, scalar_term=scalar_term)
-
-    check_n_jobs(n_jobs)
-    sig_data = MultipleSigInputHandler(
-        [sig1, sig2, deriv], sig_len, ["sig1", "sig2", "sig_combined_deriv"], allow_scalar_strip=True)
-
-    sig1_deriv = SigOutputHandler(sig_data, sig_len)
-    sig2_deriv = SigOutputHandler(sig_data, sig_len)
-
-    if sig_data.batch_size == 0:
-        return sig1_deriv.data, sig2_deriv.data
-
-    if sig_data.device == "cpu":
-        err_code = CPSIG_SIG_COMBINE_BACKPROP[sig_data.dtype](
-            sig_data.sig_ptr[2], sig1_deriv.data_ptr, sig2_deriv.data_ptr,
-            sig_data.sig_ptr[0], sig_data.sig_ptr[1],
-            sig_data.batch_size, aug_dimension, degree, scalar_term, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_COMBINE_BACKPROP[sig_data.dtype], sig_data.torch_device,
-            sig_data.sig_ptr[2], sig1_deriv.data_ptr, sig2_deriv.data_ptr,
-            sig_data.sig_ptr[0], sig_data.sig_ptr[1],
-            sig_data.batch_size, aug_dimension, degree, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_combine_backprop: "
-            + err_msg(err_code, sig1_deriv.device))
-    return sig1_deriv.data, sig2_deriv.data
+    return _pysiglib.sig_combine_backprop(
+        deriv, sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
 def sig_backprop(
         path : Union[np.ndarray, torch.Tensor],
@@ -228,47 +179,6 @@ def sig_backprop(
         print(path_derivs)
 
     """
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-    method_code, ps_split = _check_sig_method(method, ps_split, degree)
-    check_n_jobs(n_jobs)
-
-    path_data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-    correction_data = CorrectionInputHandler(correction, path_data, degree)
-    scalar_term = _infer_scalar_term(sig, path_data.data_dimension, degree, time_aug=time_aug, lead_lag=lead_lag)
-    sig_len = sig_length(path_data.dimension, degree, scalar_term=scalar_term)
-    sig_data = MultipleSigInputHandler(
-        [sig, sig_derivs], sig_len, ["sig", "sig_derivs"], allow_scalar_strip=True)
-
-    check_handlers_compatible(path_data, sig_data, "path, sig and sig_derivs")
-
-    result = PathOutputHandler(path_data.data_length, path_data.data_dimension, path_data)
-
-    if path_data.batch_size == 0:
-        return result.data
-
-    if path_data.device == "cpu":
-        err_code = CPSIG_SIG_BACKPROP[path_data.dtype](
-            path_data.data_ptr, result.data_ptr,
-            sig_data.sig_ptr[1], sig_data.sig_ptr[0],
-            path_data.batch_size, path_data.data_dimension, path_data.data_length,
-            degree, path_data.time_aug, path_data.lead_lag, path_data.end_time, scalar_term, n_jobs,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_BACKPROP[path_data.dtype], path_data.torch_device,
-            path_data.data_ptr, result.data_ptr,
-            sig_data.sig_ptr[1], sig_data.sig_ptr[0],
-            path_data.batch_size, path_data.data_dimension, path_data.data_length,
-            degree, path_data.time_aug, path_data.lead_lag, path_data.end_time, scalar_term,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_backprop: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.sig_backprop(
+        path, sig, sig_derivs, degree, time_aug, lead_lag, end_time,
+        correction, method, ps_split, n_jobs)

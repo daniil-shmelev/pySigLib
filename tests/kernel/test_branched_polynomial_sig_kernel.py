@@ -36,6 +36,19 @@ def test_native_argument_contract(device, dtype, ctype, suffix, depth):
     backend = "_cuda" if device == "cuda" else ""
     forward = getattr(lib, "branched_sig_kernel_poly" + backend + "_" + suffix)
     backward = getattr(lib, "branched_sig_kernel_poly_backprop" + backend + "_" + suffix)
+    cpu_tail_types = (ct.c_int,) if device == "cpu" else ()
+    forward.argtypes = (
+        ct.POINTER(ctype), ct.POINTER(ctype), ct.POINTER(ctype),
+        ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool,
+        *cpu_tail_types,
+    )
+    forward.restype = ct.c_int
+    backward.argtypes = (
+        ct.POINTER(ctype), ct.POINTER(ctype), ct.POINTER(ctype), ct.POINTER(ctype),
+        ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool,
+        *cpu_tail_types,
+    )
+    backward.restype = ct.c_int
     tensor = torch.zeros(16, dtype=dtype, device=device)
     pointer = ct.cast(tensor.data_ptr(), ct.POINTER(ctype))
     tail = [1] if device == "cpu" else []

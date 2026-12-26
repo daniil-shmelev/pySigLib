@@ -19,18 +19,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_log_sig_method, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import (
-    CPSIG_SIG_TO_LOG_SIG,
-    CUSIG_SIG_TO_LOG_SIG,
-    CPSIG_LOG_SIG_FROM_PATH,
-    CUSIG_LOG_SIG_FROM_PATH,
-)
-from ..basis.sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
+from .._core.param_checks import check_type
+from ..load_siglib import _pysiglib
 from ..sig.sig import sig
-from .._core.data_handlers import SigOutputHandler, SigInputHandler, PathInputHandler, CorrectionInputHandler, call_cuda
-from ..load_siglib import CPSIG, CUSIG, BUILT_WITH_CUDA
+from .._core.data_handlers import PathInputHandler, CorrectionInputHandler
 from ..sig.transform_path import transform_path
 
 
@@ -82,17 +74,7 @@ def set_cache_dir(
     if not p.is_dir():
         raise ValueError(f"Path is not a directory: {p}")
 
-    err_code = CPSIG.set_cache_dir(dir.encode("utf-8"))
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.set_cache_dir: " + err_msg(err_code, "cpu"))
-
-    if BUILT_WITH_CUDA:
-        err_code = CUSIG.set_cache_dir_cuda(dir.encode("utf-8"))
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.set_cache_dir (CUDA): "
-                + err_msg(err_code, "cuda"))
+    _pysiglib.set_cache_dir(dir)
 
 
 def prepare_log_sig(
@@ -154,41 +136,8 @@ def prepare_log_sig(
         X_log_sig = pysiglib.log_sig(X, 3, lead_lag=True, method=2)
 
     """
-    check_type(dimension, "dimension", int)
-    check_type(degree, "degree", int)
-    check_type(method, "method", int)
-    check_log_sig_method(method)
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(device, "device", str)
-
-    if device not in ("cpu", "cuda", "both"):
-        raise ValueError("device must be 'cpu', 'cuda', or 'both'")
-
-    if method == 0:
-        return
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-
-    if device in ("cpu", "both"):
-        err_code = CPSIG.prepare_log_sig(
-            aug_dimension,
-            degree,
-            method,
-            use_disk
-        )
-
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_log_sig: "
-                + err_msg(err_code, "cpu"))
-
-    if BUILT_WITH_CUDA and device in ("cuda", "both"):
-        err_code = CUSIG.prepare_log_sig_cuda(aug_dimension, degree, method, use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_log_sig (CUDA): "
-                + err_msg(err_code, "cuda"))
+    _pysiglib.prepare_log_sig(
+        dimension, degree, method, time_aug, lead_lag, use_disk, device)
 
 def clear_cache(
         *,
@@ -224,22 +173,7 @@ def clear_cache(
         pysiglib.clear_cache() # Clear cache from memory but keep on disk
 
     """
-    if device not in ("cpu", "cuda", "both"):
-        raise ValueError("device must be 'cpu', 'cuda', or 'both'")
-
-    if device in ("cpu", "both"):
-        err_code = CPSIG.clear_cache(use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.clear_cache: "
-                + err_msg(err_code, "cpu"))
-
-    if BUILT_WITH_CUDA and device in ("cuda", "both"):
-        err_code = CUSIG.clear_cache_cuda(use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.clear_cache (CUDA): "
-                + err_msg(err_code, "cuda"))
+    _pysiglib.clear_cache(use_disk, device)
 
 def sig_to_log_sig(
         sig : Union[np.ndarray, torch.Tensor],
@@ -294,43 +228,8 @@ def sig_to_log_sig(
         X_sig = pysiglib.sig(X, 3, lead_lag=True)
         X_log_sig = pysiglib.sig_to_log_sig(X_sig, 5, 3, lead_lag=True, method=2)
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(method, "method", int)
-    check_log_sig_method(method)
-    if method == 3:
-        raise ValueError("method=3 is not supported in sig_to_log_sig. Use log_sig(path, degree, method=3) instead.")
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    scalar_term = _infer_scalar_term(sig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag)
-
-    sig_len = sig_length(aug_dimension, degree, scalar_term=scalar_term)
-    data = SigInputHandler(sig, sig_len, "sig")
-    out_len = log_sig_length(aug_dimension, degree) if method else sig_length(aug_dimension, degree, scalar_term=scalar_term)
-    result = SigOutputHandler(data, out_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    check_n_jobs(n_jobs)
-    if data.device == "cpu":
-        err_code = CPSIG_SIG_TO_LOG_SIG[data.dtype](
-            data.data_ptr, result.data_ptr, data.batch_size,
-            dimension, degree, time_aug, lead_lag, method, scalar_term, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_TO_LOG_SIG[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, data.batch_size,
-            aug_dimension, degree, method, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_to_log_sig: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.sig_to_log_sig(
+        sig, dimension, degree, time_aug, lead_lag, method, n_jobs)
 
 def log_sig(
         path : Union[np.ndarray, torch.Tensor],
@@ -448,26 +347,7 @@ def log_sig(
                 raise ValueError("correction is not supported with log_sig method=3")
         if time_aug or lead_lag:
             path = transform_path(path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-        aug_dim = path.shape[-1]
-        ls_len = log_sig_length(aug_dim, degree)
-        data = PathInputHandler(path, False, False, 1.0, "path")
-        result = SigOutputHandler(data, ls_len)
-        if data.batch_size == 0:
-            return result.data
-        if data.device == "cpu":
-            err_code = CPSIG_LOG_SIG_FROM_PATH[data.dtype](
-                data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_length, aug_dim, degree, n_jobs)
-        else:
-            err_code = call_cuda(
-                CUSIG_LOG_SIG_FROM_PATH[data.dtype], data.torch_device,
-                data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_length, aug_dim, degree)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.log_sig (method=3): "
-                + err_msg(err_code, result.device))
-        return result.data
+        return _pysiglib.log_sig_from_path(path, degree, n_jobs)
 
     # Methods 0-2: compute sig then project to log sig.
     sig_ = sig(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,

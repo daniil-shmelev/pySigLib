@@ -14,7 +14,7 @@ build-backend = "scikit_build_core.build"
 name = "pysiglib-cuda"
 dynamic = ["version", "dependencies"]
 description = "CUDA plugin for pysiglib. Ships cusig and pysiglib_jax_ffi_cuda."
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "Apache-2.0"
 readme = "README.md"
 authors = [
@@ -74,7 +74,7 @@ PYSIGLIB_CUDA_COMPILE_THREADS = {env = "CUDA_COMPILE_THREADS", default = "2"}
 CMAKE_BUILD_PARALLEL_LEVEL = "4"
 
 [tool.cibuildwheel]
-build = "cp311-*"
+build = "cp312-*"
 skip = "*-musllinux_* *-win32 *i686"
 build-verbosity = 1
 

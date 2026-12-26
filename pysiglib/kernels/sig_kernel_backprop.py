@@ -14,7 +14,6 @@
 # =========================================================================
 
 from typing import Union, Tuple, Optional
-from ctypes import POINTER, cast
 from math import prod
 
 import numpy as np
@@ -25,54 +24,24 @@ from ..sig.transform_path_backprop import transform_path_backprop
 from .sig_kernel import (
     sig_kernel, _ensure_3d, _validate_gram_tensor, _parse_sig_kernel_method,
     _builtin_static_kernel_spec, _use_fused_sig_kernel_paths,
-    _auto_gram_chunk_size, _array_ptr, _alloc_array, _maybe_transform_pair,
+    _auto_gram_chunk_size, _alloc_array, _maybe_transform_pair,
 )
 from .._core.param_checks import check_type, check_n_jobs, dyadic_grid_length
-from .._core.error_codes import err_msg
-from .._core.dtypes import DTYPES
-from ..load_siglib import (
-    CPSIG_SIG_KERNEL,
-    CPSIG_SIG_KERNEL_POLY_BACKPROP,
-    CPSIG_SIG_KERNEL_BACKPROP,
-    CPSIG_SIG_KERNEL_PATHS_BACKPROP,
-    CUSIG_SIG_KERNEL,
-    CUSIG_SIG_KERNEL_POLY_BACKPROP,
-    CUSIG_SIG_KERNEL_BACKPROP,
-    CUSIG_SIG_KERNEL_PATHS_BACKPROP,
-)
+from ..load_siglib import _pysiglib
 from .._core.data_handlers import (
-    MultiplePathInputHandler, ScalarInputHandler, GridOutputHandler,
-    PathInputHandler, PathOutputHandler, check_handlers_compatible, call_cuda,
+    MultiplePathInputHandler, ScalarInputHandler,
+    PathInputHandler, PathOutputHandler, check_handlers_compatible,
 )
 from .static_kernels import StaticKernel, LinearKernel, Context
 
 def _fused_sig_kernel_paths_backprop(
-        p1_arr, p2_arr, derivs_ptr, batch1, batch2, is_gram, symmetric,
-        do1, do2, k_type, k_param, dtype_str, type_, device,
+        p1_arr, p2_arr, derivs_arr, is_gram, symmetric,
+        do1, do2, k_type, k_param,
         left_deriv, right_deriv, time_aug, lead_lag, end_time, n_jobs, func_name
 ):
-    out_dev = p1_arr.device if type_ == "torch" else "cpu"
-    ld = _alloc_array(p1_arr.shape, dtype_str, type_, device=out_dev) if left_deriv else None
-    rd = _alloc_array(p2_arr.shape, dtype_str, type_, device=out_dev) if right_deriv else None
-    if device == "cpu":
-        err_code = CPSIG_SIG_KERNEL_PATHS_BACKPROP[dtype_str](
-            _array_ptr(p1_arr, dtype_str), _array_ptr(p2_arr, dtype_str), derivs_ptr,
-            _array_ptr(ld, dtype_str) if left_deriv else None,
-            _array_ptr(rd, dtype_str) if right_deriv else None,
-            batch1, batch2, is_gram, symmetric,
-            p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
-            do1, do2, k_type, k_param, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_KERNEL_PATHS_BACKPROP[dtype_str], out_dev,
-            _array_ptr(p1_arr, dtype_str), _array_ptr(p2_arr, dtype_str), derivs_ptr,
-            _array_ptr(ld, dtype_str) if left_deriv else None,
-            _array_ptr(rd, dtype_str) if right_deriv else None,
-            batch1, batch2, is_gram, symmetric,
-            p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
-            do1, do2, k_type, k_param)
-    if err_code:
-        raise RuntimeError("Error in pysiglib." + func_name + ": " + err_msg(err_code, device))
+    ld, rd = _pysiglib.sig_kernel_paths_backprop(
+        p1_arr, p2_arr, derivs_arr, is_gram, symmetric,
+        do1, do2, k_type, k_param, left_deriv, right_deriv, n_jobs, func_name)
     if lead_lag or time_aug:
         ld = transform_path_backprop(ld, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if left_deriv else None
         rd = transform_path_backprop(rd, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs) if right_deriv else None
@@ -83,7 +52,7 @@ def gram_deriv(
         derivs_data,
         data,
         gram : Union[np.ndarray, torch.Tensor],
-        k_grid_data : Union[np.ndarray, torch.Tensor],
+        k_grid_arr : Optional[Union[np.ndarray, torch.Tensor]],
         dyadic_order_1,
         dyadic_order_2,
         return_grid : bool = False,
@@ -92,40 +61,13 @@ def gram_deriv(
         order : Optional[int] = None,
         state : Optional[torch.Tensor] = None
 ) -> Union[np.ndarray, torch.Tensor]:
-
-    result = GridOutputHandler(data.length[0] - 1, data.length[1] - 1, derivs_data) #Derivatives with respect to gram matrix
-    gram = gram.contiguous()
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
-
-    if method == "polynomial":
-        state_ptr = None if state is None else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))
-        if data.device == "cpu":
-            err_code = CPSIG_SIG_KERNEL_POLY_BACKPROP[data.dtype](
-                gram_ptr, result.data_ptr, derivs_data.data_ptr, state_ptr,
-                data.batch_size, data.dimension, data.length[0], data.length[1],
-                order, return_grid, n_jobs)
-        else:
-            err_code = call_cuda(
-                CUSIG_SIG_KERNEL_POLY_BACKPROP[data.dtype], data.torch_device,
-                gram_ptr, result.data_ptr, derivs_data.data_ptr, state_ptr,
-                data.batch_size, data.dimension, data.length[0], data.length[1],
-                order, return_grid)
-    elif data.device == "cpu":
-        err_code = CPSIG_SIG_KERNEL_BACKPROP[data.dtype](
-            gram_ptr, result.data_ptr, derivs_data.data_ptr, k_grid_data.data_ptr,
-            data.batch_size, data.dimension, data.length[0], data.length[1],
-            dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_KERNEL_BACKPROP[data.dtype], data.torch_device,
-            gram_ptr, result.data_ptr, derivs_data.data_ptr, k_grid_data.data_ptr,
-            data.batch_size, data.dimension, data.length[0], data.length[1],
-            dyadic_order_1, dyadic_order_2, return_grid)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_kernel_backprop: "
-            + err_msg(err_code, result.device))
-    return torch.as_tensor(result.data)
+    derivs_arr = derivs_data.path if return_grid else derivs_data.data
+    return _pysiglib.sig_kernel_backprop_gram(
+        gram, derivs_arr, k_grid_arr, state,
+        list(derivs_data.batch_shape), data.dimension,
+        data.length[0], data.length[1], dyadic_order_1, dyadic_order_2,
+        method == "polynomial", 0 if order is None else order,
+        return_grid, n_jobs)
 
 def sig_kernel_backprop(
         derivs : Union[np.ndarray, torch.Tensor],
@@ -367,10 +309,10 @@ def sig_kernel_backprop(
             data.device, data.dimension, dyadic_order_1, dyadic_order_2, False, data.dtype, builtin_spec[0]
         ):
             return _fused_sig_kernel_paths_backprop(
-                data.path[0], data.path[1], derivs_data.data_ptr,
-                data.batch_size, data.batch_size, False, False,
+                data.path[0], data.path[1], derivs_data.data,
+                False, False,
                 dyadic_order_1, dyadic_order_2, builtin_spec[0], builtin_spec[1],
-                data.dtype, data.type_, data.device, left_deriv, right_deriv,
+                left_deriv, right_deriv,
                 time_aug, lead_lag, end_time, n_jobs, "sig_kernel_backprop")
 
     torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))  # Avoids data copy
@@ -380,30 +322,17 @@ def sig_kernel_backprop(
     sk = LinearKernel() if static_kernel is None else static_kernel
     gram = _validate_gram_tensor(sk(ctx, torch_path1, torch_path2), data)
 
+    k_grid_arr = None if k_grid_data is None else k_grid_data.path
     if method == "finite_difference" and k_grid is None:
-        dl1 = dyadic_grid_length(data.length[0], dyadic_order_1)
-        dl2 = dyadic_grid_length(data.length[1], dyadic_order_2)
-        k_grid_out = GridOutputHandler(dl1, dl2, data)
-        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
-        if data.device == "cpu":
-            err_code = CPSIG_SIG_KERNEL[data.dtype](
-                gram_ptr, k_grid_out.data_ptr, data.batch_size, data.dimension,
-                data.length[0], data.length[1], dyadic_order_1, dyadic_order_2, True, n_jobs)
-        else:
-            err_code = call_cuda(
-                CUSIG_SIG_KERNEL[data.dtype], data.torch_device,
-                gram_ptr, k_grid_out.data_ptr, data.batch_size, data.dimension,
-                data.length[0], data.length[1], dyadic_order_1, dyadic_order_2, True)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.sig_kernel_backprop: "
-                + err_msg(err_code, data.device))
-        k_grid_data = k_grid_out
+        k_grid_arr = _pysiglib.sig_kernel_from_gram(
+            gram, list(data.batch_shape), data.dimension,
+            data.length[0], data.length[1], dyadic_order_1, dyadic_order_2,
+            True, False, n_jobs)
 
     gram = gram.squeeze()
 
     gram_derivs = gram_deriv(
-        derivs_data, data, gram, k_grid_data, dyadic_order_1, dyadic_order_2,
+        derivs_data, data, gram, k_grid_arr, dyadic_order_1, dyadic_order_2,
         return_grid, n_jobs, method=method, order=order, state=_state)
 
     ld = sk.grad_x(ctx, gram_derivs) if left_deriv else None
@@ -613,8 +542,8 @@ def sig_kernel_gram_backprop(
             p1_arr, p2_arr = _maybe_transform_pair(
                 data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
             ld, rd = _fused_sig_kernel_paths_backprop(
-                p1_arr, p2_arr, derivs_data.data_ptr, batch1, batch2, True, (symmetric and do1 == do2),
-                do1, do2, builtin_spec[0], builtin_spec[1], data.dtype, data.type_, data.device,
+                p1_arr, p2_arr, derivs_data.data, True, (symmetric and do1 == do2),
+                do1, do2, builtin_spec[0], builtin_spec[1],
                 left_deriv, right_deriv, time_aug, lead_lag, end_time, n_jobs, "sig_kernel_gram_backprop")
             if ld is not None:
                 ld = ld.reshape(*batch_shape_1, *ld.shape[-2:])
