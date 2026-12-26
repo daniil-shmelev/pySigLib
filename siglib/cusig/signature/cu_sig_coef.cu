@@ -430,7 +430,10 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 			offset += work;
 		}
 	}
-	if (temp_meta.get()) CUDA_CHECK(cudaStreamSynchronize(stream));
+	// Always synchronize stream 0 before returning so callers on non-blocking
+	// CUDA streams (such as JAX/XLA FFI) do not race against kernels or
+	// cudaMemsetAsync launched here, and cached ws.meta_device is safe to reuse.
+	CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void release_sig_coef_state() {
