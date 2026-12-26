@@ -18,10 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.data_handlers import PathOutputHandler, PathInputHandler, call_cuda
-from .._core.param_checks import check_type, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_TRANSFORM_PATH, CUSIG_TRANSFORM_PATH
+from ..load_siglib import _pysiglib
 
 def transform_path(
     path : Union[np.ndarray, torch.Tensor],
@@ -118,35 +115,5 @@ def transform_path(
         transformed = pysiglib.transform_path(path, time_aug=True, lead_lag=True)
         print(transformed)
     """
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-
-    if (not time_aug) and (not lead_lag):
-        return path
-
-    check_n_jobs(n_jobs)
-    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-    if time_aug and data.data_length < 2:
-        raise ValueError(
-            f"transform_path(time_aug=True) requires path length >= 2, got {data.data_length}. "
-        )
-    result = PathOutputHandler(data.length, data.dimension, data)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_TRANSFORM_PATH[data.dtype](
-            data.data_ptr, result.data_ptr, data.batch_size, data.data_dimension,
-            data.data_length, data.time_aug, data.lead_lag, data.end_time, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_TRANSFORM_PATH[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, data.batch_size, data.data_dimension,
-            data.data_length, data.time_aug, data.lead_lag, data.end_time)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.transform_path: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.transform_path(
+        path, time_aug, lead_lag, end_time, n_jobs)

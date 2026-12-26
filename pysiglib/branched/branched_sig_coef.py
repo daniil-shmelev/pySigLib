@@ -13,17 +13,14 @@
 # limitations under the License.
 # =========================================================================
 
-from ctypes import POINTER, c_uint64
 from typing import Union
 
 import numpy as np
 import torch
 
-from .._core.data_handlers import CorrectionInputHandler, PathInputHandler, SigOutputHandler, validate_sig_array, call_cuda
-from ..load_siglib import CPSIG_BRANCHED_SIG_COEF, CUSIG_BRANCHED_SIG_COEF
-from .._core.error_codes import err_msg
-from ..load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
-from .._core.param_checks import check_n_jobs, check_non_neg, check_type
+from .._core.data_handlers import validate_sig_array
+from ..load_siglib import _pysiglib
+from .._core.param_checks import check_dtype, check_non_neg, check_type, check_type_multiple
 from ..basis.sig_length import aug_dim
 from ..basis.trees import _as_planar_forest_tuple, forest_to_idx, tree_to_idx
 
@@ -212,29 +209,8 @@ def prepare_branched_sig_coef(
     augmented_dimension = aug_dim(dimension, time_aug, lead_lag)
     _, degree, tree_data = _branched_coef_data(
         trees, augmented_dimension, planar)
-    tree_data_arr = np.asarray(tree_data, dtype=np.uint64)
-    tree_data_ptr = tree_data_arr.ctypes.data_as(POINTER(c_uint64))
-    if device in ("cpu", "both"):
-        err_code = CPSIG.prepare_branched_sig_coef(
-            tree_data_ptr, len(tree_data), dimension, augmented_dimension,
-            degree, planar, use_disk,
-        )
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_branched_sig_coef: "
-                + err_msg(err_code, "cpu")
-            )
-
-    if BUILT_WITH_CUDA and device in ("cuda", "both"):
-        err_code = CUSIG.prepare_branched_sig_coef_cuda(
-            tree_data_ptr, len(tree_data), dimension, augmented_dimension,
-            degree, planar, use_disk,
-        )
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_branched_sig_coef (CUDA): "
-                + err_msg(err_code, "cuda")
-            )
+    _pysiglib.prepare_branched_sig_coef(
+        tree_data, dimension, augmented_dimension, degree, planar, use_disk, device)
 
 
 def branched_sig_coef(
@@ -294,44 +270,16 @@ def branched_sig_coef(
         coefs = pysiglib.branched_sig_coef(path, requested)
 
     """
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-    check_type(planar, "planar", bool)
-    check_n_jobs(n_jobs)
-
-    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-    if data.lead_lag and data.data_length == 0:
+    check_type_multiple(path, "path", (np.ndarray, torch.Tensor))
+    check_dtype(path, "path")
+    if path.ndim < 2:
+        raise ValueError(f"path must have at least rank 2, got rank {path.ndim}.")
+    if path.shape[-1] == 0:
+        raise ValueError("path has 0 channels (dimension). Path dimension must be at least 1.")
+    if lead_lag and path.shape[-2] == 0:
         raise ValueError("lead_lag requires a path with at least one point")
-    basis_elements, degree, tree_data = _branched_coef_data(
-        trees, data.dimension, planar)
-    correction_data = CorrectionInputHandler(correction, data, degree)
-    tree_data_arr = np.asarray(tree_data, dtype=np.uint64)
-    tree_data_ptr = tree_data_arr.ctypes.data_as(POINTER(c_uint64))
-    result = SigOutputHandler(data, len(basis_elements))
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_COEF[data.dtype](
-            data.data_ptr, result.data_ptr, tree_data_ptr, len(tree_data),
-            data.batch_size, data.data_dimension, data.data_length, degree,
-            n_jobs, data.time_aug, data.lead_lag, data.end_time, planar,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride,
-        )
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_COEF[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, tree_data_ptr, len(tree_data),
-            data.batch_size, data.data_dimension, data.data_length, degree,
-            data.time_aug, data.lead_lag, data.end_time, planar,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride,
-        )
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_coef: "
-            + err_msg(err_code, result.device))
-    return result.data
+    ad = aug_dim(path.shape[-1], time_aug, lead_lag)
+    basis_elements, degree, tree_data = _branched_coef_data(trees, ad, planar)
+    return _pysiglib.branched_sig_coef(
+        path, tree_data, len(basis_elements), degree,
+        time_aug, lead_lag, end_time, planar, correction, n_jobs)

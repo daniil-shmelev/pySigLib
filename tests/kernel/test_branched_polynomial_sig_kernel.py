@@ -239,6 +239,12 @@ def test_native_argument_contract(device):
         assert not hasattr(lib, "branched_sig_kernel_poly_backprop"+backend+"_"+suffix)
     forward = getattr(lib,"branched_sig_kernel_polynomial"+backend+"_d")
     backward = getattr(lib,"branched_sig_kernel_polynomial_backprop"+backend+"_d")
+    ptr_d = ct.POINTER(ct.c_double)
+    tail_types = [ct.c_int] if device == "cpu" else []
+    forward.argtypes = [ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, *tail_types]
+    forward.restype = ct.c_int
+    backward.argtypes = [ptr_d, ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, *tail_types]
+    backward.restype = ct.c_int
     tensor=torch.zeros(16,dtype=torch.float64,device=device)
     pointer=ct.cast(tensor.data_ptr(),ct.POINTER(ct.c_double))
     tail=[1] if device=="cpu" else []
@@ -260,6 +266,10 @@ def test_native_argument_contract(device):
     # Only the CPU solver takes paths directly.
     paths_forward = lib.branched_sig_kernel_polynomial_paths_d
     paths_backward = lib.branched_sig_kernel_polynomial_paths_backprop_d
+    paths_forward.argtypes = [ptr_d, ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, ct.c_int, ct.c_double, ptr_d, ct.c_int]
+    paths_forward.restype = ct.c_int
+    paths_backward.argtypes = [ptr_d, ptr_d, ptr_d, ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, ct.c_int, ct.c_double, ptr_d, ptr_d, ct.c_int]
+    paths_backward.restype = ct.c_int
     for kind, param in [(2, 1.), (0, -1.), (1, 0.), (1, float("inf"))]:
         assert paths_forward(pointer, pointer, pointer, None, *sizes[:5], kind, param, pointer, *tail) == 2
     assert paths_forward(None, pointer, pointer, None, *sizes[:5], 0, 1., pointer, *tail) == 2

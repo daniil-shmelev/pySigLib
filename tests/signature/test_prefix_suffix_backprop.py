@@ -449,11 +449,14 @@ def test_concurrent_calls_and_cleanup(device, backward):
 
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(run, range(6)))
+    if device == "cuda": torch.cuda.synchronize()
     for result in results: torch.testing.assert_close(result, expected, atol=1e-10, rtol=1e-10)
     if device == "cuda":
         from pysiglib.load_siglib import CUSIG
         CUSIG.cusig_shutdown()
-        torch.testing.assert_close(run(0), expected, atol=1e-10, rtol=1e-10)
+        out = run(0)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, expected, atol=1e-10, rtol=1e-10)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

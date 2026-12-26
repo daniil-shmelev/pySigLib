@@ -28,20 +28,14 @@ from ._branched_correction import (
 from ._branched_polynomial import branched_increment_gram, scaled_pairs
 from .branched_sig_kernel import _parse_branched_kernel_method
 from .._core.data_handlers import (
-    GridOutputHandler,
     MultiplePathInputHandler,
     PathInputHandler,
     ScalarInputHandler,
-    call_cuda,
     check_handlers_compatible,
 )
-from ..load_siglib import (
-    CPSIG_BRANCHED_SIG_KERNEL_BACKPROP,
-    CUSIG_BRANCHED_SIG_KERNEL_BACKPROP,
-)
-from .._core.error_codes import err_msg
+from ..load_siglib import _pysiglib
 from .._core.param_checks import check_n_jobs, check_type, dyadic_grid_length
-from .sig_kernel import _array_ptr, _auto_gram_chunk_size, _ensure_3d, _maybe_transform_pair
+from .sig_kernel import _auto_gram_chunk_size, _ensure_3d, _maybe_transform_pair
 from .static_kernels import StaticKernel
 from ..sig.transform_path_backprop import transform_path_backprop
 
@@ -57,26 +51,13 @@ def branched_gram_deriv(
         return_grid: bool = False,
         n_jobs: int = 1,
 ) -> torch.Tensor:
-    result = GridOutputHandler(data.length[0] - 1, data.length[1] - 1, derivs_data)
-    gram_ptr = _array_ptr(gram, data.dtype)
-    k_stack_ptr = None if k_stack_data is None else k_stack_data.data_ptr
-
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype](
-            gram_ptr, result.data_ptr, derivs_data.data_ptr, k_stack_ptr,
-            data.batch_size, data.dimension, data.length[0], data.length[1],
-            depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype], data.torch_device,
-            gram_ptr, result.data_ptr, derivs_data.data_ptr, k_stack_ptr,
-            data.batch_size, data.dimension, data.length[0], data.length[1],
-            depth, dyadic_order_1, dyadic_order_2, return_grid)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_kernel_backprop: "
-            + err_msg(err_code, result.device))
-    return torch.as_tensor(result.data)
+    derivs_arr = derivs_data.path if return_grid else derivs_data.data
+    k_stack_arr = None if k_stack_data is None else k_stack_data.path
+    return _pysiglib.branched_sig_kernel_backprop_gram(
+        gram, derivs_arr, k_stack_arr,
+        list(derivs_data.batch_shape), data.dimension,
+        data.length[0], data.length[1], depth,
+        dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
 
 
 def _as_input(correction, path):

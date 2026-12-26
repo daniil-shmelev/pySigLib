@@ -26,12 +26,8 @@ from ._branched_correction import (
     select,
 )
 from ._branched_polynomial import branched_increment_gram, scaled_pairs
-from .._core.data_handlers import GridOutputHandler, MultiplePathInputHandler, ScalarOutputHandler, call_cuda
-from ..load_siglib import (
-    CPSIG_BRANCHED_SIG_KERNEL,
-    CUSIG_BRANCHED_SIG_KERNEL,
-)
-from .._core.error_codes import err_msg
+from .._core.data_handlers import GridOutputHandler, MultiplePathInputHandler, ScalarOutputHandler
+from ..load_siglib import _pysiglib
 from .._core.param_checks import (
     check_n_jobs,
     check_non_neg,
@@ -39,7 +35,6 @@ from .._core.param_checks import (
     dyadic_grid_length,
 )
 from .sig_kernel import (
-    _array_ptr,
     _auto_gram_chunk_size,
     _ensure_3d,
     _has_non_finite,
@@ -220,14 +215,11 @@ def branched_sig_kernel(
         result.data = corrected(torch_path1, torch_path2, *corrections, return_grid)
     else:
         _, _, gram = branched_increment_gram(static_kernel, torch_path1, torch_path2)
-        args = (_array_ptr(gram, data.dtype), result.data_ptr, data.batch_size, data.dimension,
-                *data.length, depth, dyadic_order_1, dyadic_order_2, return_grid)
-        if data.device == "cpu":
-            err_code = CPSIG_BRANCHED_SIG_KERNEL[data.dtype](*args, n_jobs)
-        else:
-            err_code = call_cuda(CUSIG_BRANCHED_SIG_KERNEL[data.dtype], data.torch_device, *args)
-        if err_code:
-            raise RuntimeError("Error in pysiglib.branched_sig_kernel: " + err_msg(err_code, result.device))
+        result.data = _pysiglib.branched_sig_kernel_from_gram(
+            gram, list(data.batch_shape), data.dimension,
+            data.length[0], data.length[1], depth,
+            dyadic_order_1, dyadic_order_2, return_grid,
+            data.type_ == "numpy", n_jobs)
 
     if _has_non_finite(result.data):
         warnings.warn(

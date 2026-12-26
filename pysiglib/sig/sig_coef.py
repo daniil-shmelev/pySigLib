@@ -13,18 +13,15 @@
 # limitations under the License.
 # =========================================================================
 
-from ctypes import c_uint64, POINTER
-from itertools import chain
 from typing import Union
 
 import numpy as np
 import torch
 
-from .._core.param_checks import check_word_or_word_list, check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
+from .._core.param_checks import check_word_or_word_list, check_type, check_non_neg
 from ..basis.sig_length import aug_dim
-from ..load_siglib import CPSIG_SIG_COEF, CUSIG_SIG_COEF
-from .._core.data_handlers import PathInputHandler, SigOutputHandler, validate_sig_array, call_cuda
+from ..load_siglib import _pysiglib
+from .._core.data_handlers import validate_sig_array
 
 
 def _check_coef_method(method):
@@ -33,21 +30,6 @@ def _check_coef_method(method):
     if method == "horner":
         return 0
     raise ValueError("method must be 'horner' or 'ps'")
-
-
-def _pack_words(words):
-    num_words = len(words)
-    degrees_arr = np.fromiter((len(w) for w in words), dtype=np.uint64, count=num_words)
-    total_idx = int(degrees_arr.sum())
-    prefix_len = total_idx + int(np.count_nonzero(degrees_arr == 0))
-    multi_indices_arr = np.fromiter(chain.from_iterable(words), dtype=np.uint64, count=total_idx)
-    return (
-        degrees_arr,
-        multi_indices_arr,
-        degrees_arr.ctypes.data_as(POINTER(c_uint64)),
-        multi_indices_arr.ctypes.data_as(POINTER(c_uint64)),
-        prefix_len,
-    )
 
 
 def extract_sig_coef(
@@ -237,45 +219,5 @@ def sig_coef(
         print(coefs)
 
     """
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-    check_type(prefixes, "prefixes", bool)
-    method_code = _check_coef_method(method)
-
-    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-
-    words = check_word_or_word_list(words, data.dimension, "word")
-
-    if len(words) == 0:
-        raise ValueError("words must be a non-empty list of multi-indices.")
-
-    num_multi_indices = len(words)
-    degrees_arr, multi_indices_arr, degrees_ptr, multi_indices_ptr, prefix_len = _pack_words(words)
-    result_length = prefix_len if prefixes else num_multi_indices
-
-    result = SigOutputHandler(data, result_length)
-
-    if data.batch_size == 0:
-        return result.data
-
-    check_n_jobs(n_jobs)
-    if data.device == "cpu":
-        err_code = CPSIG_SIG_COEF[data.dtype](
-            data.data_ptr, result.data_ptr,
-            multi_indices_ptr, num_multi_indices, degrees_ptr,
-            data.batch_size, data.data_dimension, data.data_length,
-            data.time_aug, data.lead_lag, data.end_time, prefixes, n_jobs, method_code)
-    else:
-        err_code = call_cuda(
-            CUSIG_SIG_COEF[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr,
-            multi_indices_ptr, num_multi_indices, degrees_ptr,
-            data.batch_size, data.data_dimension, data.data_length,
-            data.time_aug, data.lead_lag, data.end_time, prefixes, method_code)
-    del degrees_arr, multi_indices_arr
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_coef: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.sig_coef(
+        path, words, time_aug, lead_lag, end_time, prefixes, method, n_jobs)

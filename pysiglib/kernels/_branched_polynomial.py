@@ -27,28 +27,9 @@ import numpy as np
 import torch
 
 from ._branched_correction import check_correction_method, correction_levels
-from ..load_siglib import (
-    CPSIG_BRANCHED_SIG_KERNEL_POLY,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_BACKPROP,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_SCALE,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_PATHS,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_PATHS_BACKPROP,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_SCALE,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_BACKPROP,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_SCALE,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE_LINEAR,
-)
-from .._core.data_handlers import call_cuda
-from .._core.error_codes import err_msg
+from ..load_siglib import _pysiglib
 from .sig_kernel import (
     _AUTO_GRAM_BUDGET_BYTES,
-    _array_ptr,
     _auto_gram_chunk_size,
     _builtin_static_kernel_spec,
     _validate_gram_tensor,
@@ -121,16 +102,12 @@ class _ScaledPairs:
             fits = first, first if same else self._fit(1)
         self.fits = fits
 
-    def _call(self, cpu, cuda, *args):
-        """Run a native function. On CUDA it uses the caller's active stream."""
-        device, dtype = self.paths[0].device, str(self.solver_dtype)[6:]
-        args = [_array_ptr(a, dtype) if isinstance(a, torch.Tensor) else a for a in args]
-        if device.type == "cpu":
-            error = cpu[dtype](*args, self.n_jobs)
+    def _call(self, fn, *args, with_n_jobs=True):
+        """Run a native nanobind function. On CUDA it uses the caller's active stream."""
+        if with_n_jobs:
+            fn(*args, self.n_jobs)
         else:
-            error = call_cuda(cuda[dtype], device, *args)
-        if error:
-            raise ValueError("Error in the branched polynomial kernel: " + err_msg(error, device.type))
+            fn(*args)
 
     def _split(self, index, grid):
         """Yield chunks of pairs, as positions in the output and in both batches."""
@@ -249,14 +226,15 @@ class ClosedFormPairs(_ScaledPairs):
             increments = torch.diff(path, dim=1)
             if spec[1] != 1.:
                 increments.mul_(spec[1] ** .5)
-            self._call(None, CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE_LINEAR, increments, fit, *increments.shape)
+            self._call(_pysiglib.branched_sig_kernel_polynomial_scale_linear_cuda,
+                       increments, fit, *increments.shape, with_n_jobs=False)
             return fit
         for chunk in self._self_chunks(side):
             x = path[chunk]
             if type(self.static_kernel) is RBFKernel:  # which loses precision far from the origin
                 x = x - x[:, :1]
             _, _, gram = branched_increment_gram(self.static_kernel, x, x)
-            self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_SCALE, CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE,
+            self._call(_pysiglib.branched_sig_kernel_polynomial_scale,
                        gram, fit[chunk], len(x), gram.shape[-1])
         return fit
 
@@ -276,10 +254,10 @@ class ClosedFormPairs(_ScaledPairs):
         out = x.new_empty(len(x), x.shape[1], y.shape[1]) if grid else x.new_empty(len(x))
         spec = self._fused_spec(sides)
         if spec is not None:
-            self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_PATHS, None, x, y, out, state, *sizes, *spec, gain)
+            self._call(_pysiglib.branched_sig_kernel_polynomial_paths, x, y, out, state, *sizes, *spec, gain)
         else:
             _, _, gram = branched_increment_gram(self.static_kernel, x, y)
-            self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY, CUSIG_BRANCHED_SIG_KERNEL_POLY,
+            self._call(_pysiglib.branched_sig_kernel_polynomial,
                        gram * gain[:, None, None], out, state, *sizes)
         return out
 
@@ -290,13 +268,13 @@ class ClosedFormPairs(_ScaledPairs):
         if spec is not None:
             grads = [torch.empty_like(p) if w else None for p, w in zip((x, y), wanted)]
             pull = torch.empty_like(gain)
-            self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_PATHS_BACKPROP, None,
+            self._call(_pysiglib.branched_sig_kernel_polynomial_paths_backprop,
                        x, y, derivs, state, *grads, *sizes, *spec, gain, pull)
         else:
             kernel, ctx, gram = branched_increment_gram(self.static_kernel, x, y)
             gram = gram * gain[:, None, None]
             h = torch.empty_like(gram)
-            self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP, CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
+            self._call(_pysiglib.branched_sig_kernel_polynomial_backprop,
                        gram, h, derivs, state, *sizes)
             pull = (h * gram).sum((1, 2))
             h = h * gain[:, None, None]
@@ -339,7 +317,7 @@ class CorrectedPairs(_ScaledPairs):
     def _fit(self, side):
         gen = self.generators[side].contiguous()
         fit = gen.new_empty(len(gen), 2)
-        self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_SCALE, CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_SCALE,
+        self._call(_pysiglib.branched_sig_kernel_polynomial_corrected_scale,
                    gen, fit, len(gen), gen.shape[1], self.dimension, self.levels, self.order)
         return fit
 
@@ -353,7 +331,7 @@ class CorrectedPairs(_ScaledPairs):
     def _solve(self, pair, sides, grid, state=None):
         gens, sizes = self._gather(pair, sides, grid)
         out = gens[0].new_empty((len(gens[0]), *(g.shape[1] + 1 for g in gens)) if grid else len(gens[0]))
-        self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED, CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED,
+        self._call(_pysiglib.branched_sig_kernel_polynomial_corrected,
                    *gens, out, *sizes)
         return out.to(self.dtype)
 
@@ -362,7 +340,7 @@ class CorrectedPairs(_ScaledPairs):
         gens, sizes = self._gather(pair, sides, grid)
         grads = [g.new_empty(*g.shape[:2], self.dimension) if w else None for g, w in zip(gens, wanted)]
         pulls = [g.new_empty(len(g)) if w else None for g, w in zip(gens, wanted)]
-        self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_BACKPROP, CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_BACKPROP,
+        self._call(_pysiglib.branched_sig_kernel_polynomial_corrected_backprop,
                    *gens, derivs.double().contiguous(), *grads, *pulls, *sizes)
         return grads, pulls
 

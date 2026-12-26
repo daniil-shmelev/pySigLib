@@ -18,17 +18,8 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..basis.sig_length import aug_dim
-from ..load_siglib import (
-    CPSIG_BRANCHED_SIG,
-    CPSIG_BRANCHED_SIG_COMBINE,
-    CUSIG_BRANCHED_SIG,
-    CUSIG_BRANCHED_SIG_COMBINE,
-)
-from .._core.data_handlers import PathInputHandler, SigOutputHandler, MultipleSigInputHandler, CorrectionInputHandler, call_cuda
-from ..load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
+from .._core.param_checks import check_type
+from ..load_siglib import _pysiglib
 
 
 def prepare_branched_sig(
@@ -72,36 +63,11 @@ def prepare_branched_sig(
         ``"cuda"``, or ``"both"``.
     :type device: str
     """
-    check_type(dimension, "dimension", int)
-    check_type(degree, "degree", int)
-    check_type(use_disk, "use_disk", bool)
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(planar, "planar", bool)
-    check_type(device, "device", str)
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    if device not in ("cpu", "cuda", "both"):
-        raise ValueError("device must be 'cpu', 'cuda', or 'both'")
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    if device in ("cpu", "both"):
-        err_code = CPSIG.prepare_branched_sig(
-            aug_dimension, degree, planar, use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_branched_sig: "
-                + err_msg(err_code, "cpu"))
-
-    if BUILT_WITH_CUDA and device in ("cuda", "both"):
-        err_code = CUSIG.prepare_branched_sig_cuda(
-            aug_dimension, degree, planar, use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_branched_sig (CUDA): "
-                + err_msg(err_code, "cuda"))
+    _pysiglib.prepare_branched_sig(
+        dimension, degree, use_disk, time_aug, lead_lag, planar, device)
 
 
+@torch._dynamo.assume_constant_result
 def branched_sig_length(dimension: int, degree: int, *, planar: bool = False, scalar_term: bool = False) -> int:
     """
     Returns the length of a truncated branched signature.
@@ -124,12 +90,9 @@ def branched_sig_length(dimension: int, degree: int, *, planar: bool = False, sc
     """
     check_type(dimension, "dimension", int)
     check_type(degree, "degree", int)
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    out = CPSIG.branched_sig_length(dimension, degree, planar)
-    if out == 0:
-        raise ValueError("Invalid parameters or integer overflow in branched_sig_length")
-    return out - (0 if scalar_term else 1)
+    check_type(planar, "planar", bool)
+    check_type(scalar_term, "scalar_term", bool)
+    return _pysiglib.branched_sig_length(dimension, degree, planar, scalar_term)
 
 
 def _infer_branched_scalar_term(bsig, dimension: int, degree: int, planar: bool = False) -> bool:
@@ -258,44 +221,8 @@ def branched_sig(
             path, N, correction=correction, end_time=T)
         print(ito_bsig)
     """
-    check_type(degree, "degree", int)
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(end_time, "end_time", float)
-    check_type(planar, "planar", bool)
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
-    correction_data = CorrectionInputHandler(correction, data, degree)
-    dimension = data.data_dimension
-    aug_dimension = data.dimension
-    bsig_len = branched_sig_length(aug_dimension, degree, planar=planar, scalar_term=scalar_term)
-    result = SigOutputHandler(data, bsig_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG[data.dtype](
-            data.data_ptr, result.data_ptr, data.batch_size,
-            dimension, data.data_length, degree, n_jobs,
-            data.time_aug, data.lead_lag, data.end_time, planar, scalar_term,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, data.batch_size,
-            dimension, data.data_length, degree,
-            data.time_aug, data.lead_lag, data.end_time, planar, scalar_term,
-            correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.branched_sig(
+        path, degree, time_aug, lead_lag, end_time, planar, scalar_term, correction, n_jobs)
 
 
 def branched_sig_combine(
@@ -325,32 +252,5 @@ def branched_sig_combine(
     :type n_jobs: int
     :return: Combined branched signature, in the same ordering and scalar-term format as the inputs.
     """
-    check_type(dimension, "dimension", int)
-    check_type(degree, "degree", int)
-    check_type(planar, "planar", bool)
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    scalar_term = _infer_branched_scalar_term(bsig1, dimension, degree, planar=planar)
-    bsig_len = branched_sig_length(dimension, degree, planar=planar, scalar_term=scalar_term)
-    data = MultipleSigInputHandler([bsig1, bsig2], bsig_len, ["bsig1", "bsig2"])
-    result = SigOutputHandler(data, bsig_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_COMBINE[data.dtype](
-            data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
-            data.batch_size, dimension, degree, n_jobs, planar, scalar_term)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_COMBINE[data.dtype], data.torch_device,
-            data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
-            data.batch_size, dimension, degree, planar, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_combine: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.branched_sig_combine(
+        bsig1, bsig2, dimension, degree, planar, n_jobs)

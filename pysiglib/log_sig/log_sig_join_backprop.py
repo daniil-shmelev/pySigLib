@@ -18,13 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_LOG_SIG_JOIN_BACKPROP, CUSIG_LOG_SIG_JOIN_BACKPROP
-from ..basis.sig_length import log_sig_length
-from .._core.data_handlers import (
-    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
-)
+from ..load_siglib import _pysiglib
 
 
 def log_sig_join_backprop(
@@ -93,40 +87,5 @@ def log_sig_join_backprop(
         print(d_logsig.shape, d_displacement.shape)
 
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    ls_len = log_sig_length(dimension, degree)
-
-    d_out_data = SigInputHandler(d_out, ls_len, "d_out")
-    logsig_data = SigInputHandler(log_sig, ls_len, "log_sig")
-    disp_data = SigInputHandler(displacement, dimension, "displacement")
-
-    check_handlers_compatible(d_out_data, logsig_data, "d_out and log_sig")
-    check_handlers_compatible(logsig_data, disp_data, "log_sig and displacement")
-
-    d_logsig = SigOutputHandler(d_out_data, ls_len)
-    d_disp = SigOutputHandler(d_out_data, dimension)
-
-    if d_out_data.batch_size == 0:
-        return d_logsig.data, d_disp.data
-
-    if d_out_data.device == "cpu":
-        err_code = CPSIG_LOG_SIG_JOIN_BACKPROP[d_out_data.dtype](
-            d_out_data.data_ptr, d_logsig.data_ptr, d_disp.data_ptr,
-            logsig_data.data_ptr, disp_data.data_ptr,
-            d_out_data.batch_size, dimension, degree, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_LOG_SIG_JOIN_BACKPROP[d_out_data.dtype], d_out_data.torch_device,
-            d_out_data.data_ptr, d_logsig.data_ptr, d_disp.data_ptr,
-            logsig_data.data_ptr, disp_data.data_ptr,
-            d_out_data.batch_size, dimension, degree)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.log_sig_join_backprop: "
-            + err_msg(err_code, d_logsig.device))
-    return d_logsig.data, d_disp.data
+    return _pysiglib.log_sig_join_backprop(
+        d_out, log_sig, displacement, dimension, degree, n_jobs)
