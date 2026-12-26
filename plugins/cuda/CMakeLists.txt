@@ -92,6 +92,7 @@ if(PYSIGLIB_JAX_FFI AND JAXLIB_FOUND)
         "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_log_sig.cc"
         "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_kernels.cc"
         "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_branched.cc"
+        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_branched_polynomial.cc"
     )
     target_compile_definitions(pysiglib_jax_ffi_cuda PRIVATE PYSIGLIB_JAX_WITH_CUDA)
     set_target_properties(pysiglib_jax_ffi_cuda PROPERTIES

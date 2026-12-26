@@ -1,13 +1,17 @@
 pysiglib.branched_sig_kernel
 ================================
 
-``pysiglib.branched_sig_kernel`` computes the depth-truncated BCK branched
+``pysiglib.branched_sig_kernel`` computes the BCK branched
 signature kernel for one pair of paths or a batch of path pairs. It uses the
 same ``static_kernel`` interface as ``pysiglib.sig_kernel``, so linear, scaled
 linear, RBF, Matern, rational quadratic, and custom static kernels can be used.
 
-The ``depth`` parameter truncates by rooted-tree depth. Select ``method="finite_difference"`` with ``dyadic_order`` for grid refinement, or ``method="polynomial"`` with ``order`` for Gauss–Legendre product integration. Polynomial order ``p`` uses ``p + 1`` nodes per coordinate, with supported orders 0 through 64.
+``method="polynomial"`` computes the infinite-depth kernel with one scale per feature path. Omit ``depth`` and ``dyadic_order``. See :doc:`../branched_signature_kernels` for the scaling rule and convergence guarantee.
 
-``return_grid=True`` returns the final recursion grid instead of only the endpoint value: the refined grid for finite differences, or values at the original path vertices for the polynomial method. Both methods support explicit backpropagation, PyTorch autograd and JAX differentiation on CPU and CUDA.
+With the default ``method="finite_difference"``, ``depth`` truncates the unscaled recursion by rooted-tree depth and ``dyadic_order`` controls grid refinement.
+
+Pass ``correction1`` and ``correction2`` to compare non-geometric lifts such as Ito. They take the same arrays as ``correction`` in :doc:`../branched_signatures/branched_sig`. With ``method="polynomial"``, ``order`` then sets the polynomial order of the solver. See :ref:`branched-kernel-corrections`.
+
+Use ``return_grid=True`` for values at every vertex. The polynomial method uses the original transformed vertices and the scale fitted to the full path. Finite differences use the refined grid. Both methods support explicit backpropagation, PyTorch autograd and JAX differentiation on CPU and CUDA.
 
 .. autofunction:: pysiglib.branched_sig_kernel

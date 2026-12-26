@@ -151,6 +151,22 @@ _TARGETS = {
         "cpu": ("pysiglib_sig_kernel_poly_pde_backprop_cpu", "PySigLibSigKernelPolyPdeBackpropCpu"),
         "cuda": ("pysiglib_sig_kernel_poly_pde_backprop_cuda", "PySigLibSigKernelPolyPdeBackpropCuda"),
     },
+    "branched_sig_kernel_poly_corrected_scale": {
+        "cpu": ("pysiglib_branched_sig_kernel_poly_corrected_scale_cpu", "PySigLibBranchedSigKernelPolyCorrectedScaleCpu"),
+        "cuda": ("pysiglib_branched_sig_kernel_poly_corrected_scale_cuda", "PySigLibBranchedSigKernelPolyCorrectedScaleCuda"),
+    },
+    "branched_sig_kernel_poly_corrected": {
+        "cpu": ("pysiglib_branched_sig_kernel_poly_corrected_cpu", "PySigLibBranchedSigKernelPolyCorrectedCpu"),
+        "cuda": ("pysiglib_branched_sig_kernel_poly_corrected_cuda", "PySigLibBranchedSigKernelPolyCorrectedCuda"),
+    },
+    "branched_sig_kernel_poly_corrected_backprop": {
+        "cpu": ("pysiglib_branched_sig_kernel_poly_corrected_backprop_cpu", "PySigLibBranchedSigKernelPolyCorrectedBackpropCpu"),
+        "cuda": ("pysiglib_branched_sig_kernel_poly_corrected_backprop_cuda", "PySigLibBranchedSigKernelPolyCorrectedBackpropCuda"),
+    },
+    "branched_sig_kernel_poly_scale": {
+        "cpu": ("pysiglib_branched_sig_kernel_poly_scale_cpu", "PySigLibBranchedSigKernelPolyScaleCpu"),
+        "cuda": ("pysiglib_branched_sig_kernel_poly_scale_cuda", "PySigLibBranchedSigKernelPolyScaleCuda"),
+    },
     "branched_sig_kernel_poly_pde": {
         "cpu": ("pysiglib_branched_sig_kernel_poly_pde_cpu", "PySigLibBranchedSigKernelPolyPdeCpu"),
         "cuda": ("pysiglib_branched_sig_kernel_poly_pde_cuda", "PySigLibBranchedSigKernelPolyPdeCuda"),
@@ -678,23 +694,58 @@ def sig_kernel_poly_pde_backprop_ffi_call(gram, derivs, state, dimension, order,
         "sig_kernel_poly_pde_backprop", (gram, derivs, state), out_type, call_kwargs)
 
 
-def branched_sig_kernel_poly_pde_ffi_call(gram, dimension, depth, order, return_grid, n_jobs):
+def _corrected_attributes(dimension, levels, order, n_jobs, **options):
+    return dict(dimension=np.int64(dimension), levels=np.int64(levels), order=np.int64(order),
+                n_jobs=np.int64(n_jobs), **options)
+
+
+def branched_sig_kernel_poly_corrected_scale_ffi_call(gen, dimension, levels, order, n_jobs):
+    _normalize_dtype(gen.dtype)
+    fit = jax.ShapeDtypeStruct((*gen.shape[:-2], 2), gen.dtype)
+    return _make_ffi_call("branched_sig_kernel_poly_corrected_scale", (gen,), fit,
+                          _corrected_attributes(dimension, levels, order, n_jobs))
+
+
+def branched_sig_kernel_poly_corrected_ffi_call(gen1, gen2, dimension, levels, order, return_grid, n_jobs):
+    _check_same_dtype(gen1, gen2)
+    grid = (gen1.shape[-2] + 1, gen2.shape[-2] + 1) if return_grid else ()
+    out = jax.ShapeDtypeStruct((*gen1.shape[:-2], *grid), gen1.dtype)
+    return _make_ffi_call("branched_sig_kernel_poly_corrected", (gen1, gen2), out,
+                          _corrected_attributes(dimension, levels, order, n_jobs, return_grid=np.bool_(return_grid)))
+
+
+def branched_sig_kernel_poly_corrected_backprop_ffi_call(gen1, gen2, derivs, dimension, levels, order, return_grid, n_jobs):
+    """Derivatives with respect to the scaled increments and the logarithms of the scales."""
+    _check_same_dtype(gen1, gen2, derivs)
+    grads = [jax.ShapeDtypeStruct((*g.shape[:-1], dimension), g.dtype) for g in (gen1, gen2)]
+    pulls = [jax.ShapeDtypeStruct(g.shape[:-2], g.dtype) for g in (gen1, gen2)]
+    return _make_ffi_call("branched_sig_kernel_poly_corrected_backprop", (gen1, gen2, derivs), (*grads, *pulls),
+                          _corrected_attributes(dimension, levels, order, n_jobs, return_grid=np.bool_(return_grid)))
+
+
+def branched_sig_kernel_poly_scale_ffi_call(gram, n_jobs):
+    _normalize_dtype(gram.dtype)
+    fit = jax.ShapeDtypeStruct((*gram.shape[:-2], 2), gram.dtype)
+    return _make_ffi_call("branched_sig_kernel_poly_scale", (gram,), fit, dict(n_jobs=np.int64(n_jobs)))
+
+
+def branched_sig_kernel_poly_pde_ffi_call(gram, dimension, return_grid, n_jobs, *, save_state=True):
     _normalize_dtype(gram.dtype)
     length1 = gram.shape[-2] + 1
     length2 = gram.shape[-1] + 1
     out_shape = (*gram.shape[:-2], length1, length2) if return_grid else gram.shape[:-2]
-    state_shape = (*gram.shape[:-2], depth if depth > 1 else 0, gram.shape[-2] * (order + 1), gram.shape[-1] * (order + 1))
+    state_shape = (*gram.shape[:-2], length1, length2) if save_state else (0,)
     out_type = jax.ShapeDtypeStruct(out_shape, gram.dtype)
     state_type = jax.ShapeDtypeStruct(state_shape, gram.dtype)
-    call_kwargs = dict(dimension=np.int64(dimension), depth=np.int64(depth), order=np.int64(order),
+    call_kwargs = dict(dimension=np.int64(dimension),
                        return_grid=np.bool_(return_grid), n_jobs=np.int64(n_jobs))
     return _make_ffi_call("branched_sig_kernel_poly_pde", (gram,), (out_type, state_type), call_kwargs)
 
 
-def branched_sig_kernel_poly_pde_backprop_ffi_call(gram, derivs, state, dimension, depth, order, return_grid, n_jobs):
+def branched_sig_kernel_poly_pde_backprop_ffi_call(gram, derivs, state, dimension, return_grid, n_jobs):
     _check_same_dtype(gram, derivs, state)
     out_type = jax.ShapeDtypeStruct(gram.shape, gram.dtype)
-    call_kwargs = dict(dimension=np.int64(dimension), depth=np.int64(depth), order=np.int64(order),
+    call_kwargs = dict(dimension=np.int64(dimension),
                        return_grid=np.bool_(return_grid), n_jobs=np.int64(n_jobs))
     return _make_ffi_call(
         "branched_sig_kernel_poly_pde_backprop", (gram, derivs, state), out_type, call_kwargs)

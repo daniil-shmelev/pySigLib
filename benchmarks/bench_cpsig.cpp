@@ -793,81 +793,97 @@ static void BM_branched_sig_kernel_backprop(benchmark::State& state) {
 }
 BENCHMARK(BM_branched_sig_kernel_backprop)->Unit(benchmark::kMicrosecond);
 
-static void BM_branched_sig_kernel_poly(benchmark::State& state) {
+template<typename T>
+static std::vector<T> branched_gram() {
+    // 16 pairs of paths with 31 segments
     auto gram = random_data(16 * 31 * 31, 1);
     for (auto& x : gram) x *= 0.01;
+    return { gram.begin(), gram.end() };
+}
+
+static void BM_branched_sig_kernel_poly(benchmark::State& state) {
+    auto gram = branched_gram<double>();
     std::vector<double> out(16);
-    check(::branched_sig_kernel_poly_d(
-        gram.data(), out.data(), nullptr, 16, 3, 32, 32, 3, 3),
-        "branched_sig_kernel_poly_d");
+    check(::branched_sig_kernel_polynomial_d(
+        gram.data(), out.data(), nullptr, 16, 3, 32, 32, false),
+        "branched_sig_kernel_polynomial_d");
     for (auto _ : state) {
-        ::branched_sig_kernel_poly_d(
-            gram.data(), out.data(), nullptr, 16, 3, 32, 32, 3, 3);
+        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_d(
+            gram.data(), out.data(), nullptr, 16, 3, 32, 32, false));
         benchmark::DoNotOptimize(out.data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_kernel_poly_float32(benchmark::State& state) {
-    auto gram_d = random_data(16 * 31 * 31, 1);
-    std::vector<float> gram(gram_d.size());
-    for (size_t i = 0; i < gram.size(); ++i)
-        gram[i] = static_cast<float>(0.01 * gram_d[i]);
+    auto gram = branched_gram<float>();
     std::vector<float> out(16);
-    check(::branched_sig_kernel_poly_f(
-        gram.data(), out.data(), nullptr, 16, 3, 32, 32, 3, 3),
-        "branched_sig_kernel_poly_f");
+    check(::branched_sig_kernel_polynomial_f(
+        gram.data(), out.data(), nullptr, 16, 3, 32, 32, false),
+        "branched_sig_kernel_polynomial_f");
     for (auto _ : state) {
-        ::branched_sig_kernel_poly_f(
-            gram.data(), out.data(), nullptr, 16, 3, 32, 32, 3, 3);
+        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_f(
+            gram.data(), out.data(), nullptr, 16, 3, 32, 32, false));
         benchmark::DoNotOptimize(out.data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly_float32)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_kernel_poly_backprop(benchmark::State& state) {
-    auto gram = random_data(16 * 31 * 31, 1);
-    for (auto& x : gram) x *= 0.01;
+    auto gram = branched_gram<double>();
     auto deriv = random_data(16, 2);
-    std::vector<double> forward(16), out(16 * 31 * 31);
-    // Saved state: batch * depth * (segments * nodes)^2.
-    std::vector<double> tape(16 * 3 * 31 * 31 * 4 * 4);
-    check(::branched_sig_kernel_poly_d(
-        gram.data(), forward.data(), tape.data(), 16, 3, 32, 32, 3, 3),
-        "branched_sig_kernel_poly_d");
-    check(::branched_sig_kernel_poly_backprop_d(
-        gram.data(), out.data(), deriv.data(), tape.data(), 16, 3, 32, 32, 3, 3),
-        "branched_sig_kernel_poly_backprop_d");
+    std::vector<double> forward(16), out(gram.size()), saved(16 * 32 * 32);
+    check(::branched_sig_kernel_polynomial_d(
+        gram.data(), forward.data(), saved.data(), 16, 3, 32, 32, false),
+        "branched_sig_kernel_polynomial_d");
+    check(::branched_sig_kernel_polynomial_backprop_d(
+        gram.data(), out.data(), deriv.data(), saved.data(), 16, 3, 32, 32, false),
+        "branched_sig_kernel_polynomial_backprop_d");
     for (auto _ : state) {
-        ::branched_sig_kernel_poly_backprop_d(
-            gram.data(), out.data(), deriv.data(), tape.data(), 16, 3, 32, 32, 3, 3);
+        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_backprop_d(
+            gram.data(), out.data(), deriv.data(), saved.data(), 16, 3, 32, 32, false));
         benchmark::DoNotOptimize(out.data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly_backprop)->Unit(benchmark::kMicrosecond);
 
-static void BM_branched_sig_kernel_poly_backprop_float32(benchmark::State& state) {
-    auto gram_d = random_data(16 * 31 * 31, 1);
-    std::vector<float> gram(gram_d.size());
-    for (size_t i = 0; i < gram.size(); ++i)
-        gram[i] = static_cast<float>(0.01 * gram_d[i]);
-    auto deriv_d = random_data(16, 2);
-    std::vector<float> deriv(deriv_d.begin(), deriv_d.end());
-    std::vector<float> forward(16), out(16 * 31 * 31);
-    std::vector<float> tape(16 * 3 * 31 * 31 * 4 * 4);
-    check(::branched_sig_kernel_poly_f(
-        gram.data(), forward.data(), tape.data(), 16, 3, 32, 32, 3, 3),
-        "branched_sig_kernel_poly_f");
-    check(::branched_sig_kernel_poly_backprop_f(
-        gram.data(), out.data(), deriv.data(), tape.data(), 16, 3, 32, 32, 3, 3),
-        "branched_sig_kernel_poly_backprop_f");
+static std::vector<double> branched_generators(int seed) {
+    // 16 paths with 31 segments in dimension 3, corrected at level 2
+    auto gen = random_data(16 * 31 * 12, seed);
+    for (size_t i = 0; i < gen.size(); ++i) gen[i] *= i % 12 < 3 ? 0.1 : 0.01;
+    return gen;
+}
+
+static void BM_branched_sig_kernel_poly_corrected(benchmark::State& state) {
+    auto gen1 = branched_generators(1), gen2 = branched_generators(2);
+    std::vector<double> out(16);
+    check(::branched_sig_kernel_polynomial_corrected_d(
+        gen1.data(), gen2.data(), out.data(), 16, 3, 2, 31, 31, 2, false),
+        "branched_sig_kernel_polynomial_corrected_d");
     for (auto _ : state) {
-        ::branched_sig_kernel_poly_backprop_f(
-            gram.data(), out.data(), deriv.data(), tape.data(), 16, 3, 32, 32, 3, 3);
+        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_corrected_d(
+            gen1.data(), gen2.data(), out.data(), 16, 3, 2, 31, 31, 2, false));
         benchmark::DoNotOptimize(out.data());
     }
 }
-BENCHMARK(BM_branched_sig_kernel_poly_backprop_float32)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_branched_sig_kernel_poly_corrected)->Unit(benchmark::kMicrosecond);
+
+static void BM_branched_sig_kernel_poly_corrected_backprop(benchmark::State& state) {
+    auto gen1 = branched_generators(1), gen2 = branched_generators(2);
+    auto deriv = random_data(16, 3);
+    std::vector<double> grad1(16 * 31 * 3), grad2(16 * 31 * 3), pull1(16), pull2(16);
+    check(::branched_sig_kernel_polynomial_corrected_backprop_d(
+        gen1.data(), gen2.data(), deriv.data(), grad1.data(), grad2.data(), pull1.data(), pull2.data(),
+        16, 3, 2, 31, 31, 2, false),
+        "branched_sig_kernel_polynomial_corrected_backprop_d");
+    for (auto _ : state) {
+        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_corrected_backprop_d(
+            gen1.data(), gen2.data(), deriv.data(), grad1.data(), grad2.data(), pull1.data(), pull2.data(),
+            16, 3, 2, 31, 31, 2, false));
+        benchmark::DoNotOptimize(grad1.data());
+    }
+}
+BENCHMARK(BM_branched_sig_kernel_poly_corrected_backprop)->Unit(benchmark::kMicrosecond);
 
 // =========================================================================
 // Branched sig / backprop / combine / combine_backprop

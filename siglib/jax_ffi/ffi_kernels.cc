@@ -29,8 +29,6 @@ struct KernelCpuFns<float> {
     static constexpr auto sig_kernel_backprop = sig_kernel_backprop_f;
     static constexpr auto sig_kernel_poly = sig_kernel_poly_f;
     static constexpr auto sig_kernel_poly_backprop = sig_kernel_poly_backprop_f;
-    static constexpr auto branched_sig_kernel_poly = branched_sig_kernel_poly_f;
-    static constexpr auto branched_sig_kernel_poly_backprop = branched_sig_kernel_poly_backprop_f;
     static constexpr auto branched_sig_kernel = branched_sig_kernel_f;
     static constexpr auto branched_sig_kernel_backprop = branched_sig_kernel_backprop_f;
 };
@@ -41,8 +39,6 @@ struct KernelCpuFns<double> {
     static constexpr auto sig_kernel_backprop = sig_kernel_backprop_d;
     static constexpr auto sig_kernel_poly = sig_kernel_poly_d;
     static constexpr auto sig_kernel_poly_backprop = sig_kernel_poly_backprop_d;
-    static constexpr auto branched_sig_kernel_poly = branched_sig_kernel_poly_d;
-    static constexpr auto branched_sig_kernel_poly_backprop = branched_sig_kernel_poly_backprop_d;
     static constexpr auto branched_sig_kernel = branched_sig_kernel_d;
     static constexpr auto branched_sig_kernel_backprop = branched_sig_kernel_backprop_d;
 };
@@ -58,8 +54,6 @@ struct KernelCudaFns<float> {
     static constexpr auto sig_kernel_backprop = sig_kernel_backprop_cuda_f;
     static constexpr auto sig_kernel_poly = sig_kernel_poly_cuda_f;
     static constexpr auto sig_kernel_poly_backprop = sig_kernel_poly_backprop_cuda_f;
-    static constexpr auto branched_sig_kernel_poly = branched_sig_kernel_poly_cuda_f;
-    static constexpr auto branched_sig_kernel_poly_backprop = branched_sig_kernel_poly_backprop_cuda_f;
     static constexpr auto branched_sig_kernel = branched_sig_kernel_cuda_f;
     static constexpr auto branched_sig_kernel_backprop = branched_sig_kernel_backprop_cuda_f;
 };
@@ -70,8 +64,6 @@ struct KernelCudaFns<double> {
     static constexpr auto sig_kernel_backprop = sig_kernel_backprop_cuda_d;
     static constexpr auto sig_kernel_poly = sig_kernel_poly_cuda_d;
     static constexpr auto sig_kernel_poly_backprop = sig_kernel_poly_backprop_cuda_d;
-    static constexpr auto branched_sig_kernel_poly = branched_sig_kernel_poly_cuda_d;
-    static constexpr auto branched_sig_kernel_poly_backprop = branched_sig_kernel_poly_backprop_cuda_d;
     static constexpr auto branched_sig_kernel = branched_sig_kernel_cuda_d;
     static constexpr auto branched_sig_kernel_backprop = branched_sig_kernel_backprop_cuda_d;
 };
@@ -315,129 +307,6 @@ ffi::Error SigKernelPolyPdeBackpropImpl(
 }
 
 // ---------------------------------------------------------------------------
-// branched_sig_kernel polynomial PDE solver
-// ---------------------------------------------------------------------------
-
-template <bool Cuda>
-ffi::Error BranchedSigKernelPolyPdeImpl(
-    [[maybe_unused]] void* stream,
-    std::int64_t dimension,
-    std::int64_t depth,
-    std::int64_t order,
-    bool return_grid,
-    [[maybe_unused]] std::int64_t n_jobs,
-    ffi::AnyBuffer& gram,
-    ffi::Result<ffi::AnyBuffer>& out,
-    ffi::Result<ffi::AnyBuffer>& state
-) {
-    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty())
-        return InvalidArgument(msg);
-    if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty())
-        return InvalidArgument(msg);
-
-    GramSpec spec;
-    if (auto msg = GetGramSpec(gram, spec); !msg.empty()) return InvalidArgument(msg);
-
-    const auto length1 = spec.length1 + 1;
-    const auto length2 = spec.length2 + 1;
-
-    return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
-        T* state_ptr = BufferElementCount(state) == 0 ? nullptr : BufferData<T>(state);
-        if constexpr (Cuda) {
-#ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
-            const int err_code = KernelCudaFns<T>::branched_sig_kernel_poly(
-                BufferData<T>(gram), BufferData<T>(out), state_ptr,
-                spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension), length1, length2,
-                static_cast<std::uint64_t>(depth), static_cast<std::uint64_t>(order),
-                return_grid
-            );
-            return err_code ? NativeCallErrorCuda("branched_sig_kernel_poly_cuda", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CUDA FFI support is not enabled");
-#endif
-        } else {
-#ifdef PYSIGLIB_JAX_WITH_CPU
-            const int err_code = KernelCpuFns<T>::branched_sig_kernel_poly(
-                BufferData<T>(gram), BufferData<T>(out), state_ptr,
-                spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension), length1, length2,
-                static_cast<std::uint64_t>(depth), static_cast<std::uint64_t>(order),
-                return_grid, static_cast<int>(n_jobs)
-            );
-            return err_code ? NativeCallErrorCpu("branched_sig_kernel_poly", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CPU FFI support is not enabled");
-#endif
-        }
-    });
-}
-
-template <bool Cuda>
-ffi::Error BranchedSigKernelPolyPdeBackpropImpl(
-    [[maybe_unused]] void* stream,
-    std::int64_t dimension,
-    std::int64_t depth,
-    std::int64_t order,
-    bool return_grid,
-    [[maybe_unused]] std::int64_t n_jobs,
-    ffi::AnyBuffer& gram,
-    ffi::AnyBuffer& derivs,
-    ffi::AnyBuffer& state,
-    ffi::Result<ffi::AnyBuffer>& out
-) {
-    if (auto msg = ValidateSameFloatDtype("gram", gram, "derivs", derivs); !msg.empty())
-        return InvalidArgument(msg);
-    if (auto msg = ValidateSameFloatDtype("gram", gram, "state", state); !msg.empty())
-        return InvalidArgument(msg);
-    if (auto msg = ValidateSameFloatDtype("gram", gram, "out", out); !msg.empty())
-        return InvalidArgument(msg);
-
-    GramSpec spec;
-    if (auto msg = GetGramSpec(gram, spec); !msg.empty()) return InvalidArgument(msg);
-
-    const auto length1 = spec.length1 + 1;
-    const auto length2 = spec.length2 + 1;
-
-    return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
-        const T* state_ptr = BufferElementCount(state) == 0 ? nullptr : BufferData<T>(state);
-        if constexpr (Cuda) {
-#ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
-            const int err_code = KernelCudaFns<T>::branched_sig_kernel_poly_backprop(
-                BufferData<T>(gram), BufferData<T>(out), BufferData<T>(derivs),
-                state_ptr, spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension), length1, length2,
-                static_cast<std::uint64_t>(depth), static_cast<std::uint64_t>(order),
-                return_grid
-            );
-            return err_code ? NativeCallErrorCuda("branched_sig_kernel_poly_backprop_cuda", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CUDA FFI support is not enabled");
-#endif
-        } else {
-#ifdef PYSIGLIB_JAX_WITH_CPU
-            const int err_code = KernelCpuFns<T>::branched_sig_kernel_poly_backprop(
-                BufferData<T>(gram), BufferData<T>(out), BufferData<T>(derivs),
-                state_ptr, spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension), length1, length2,
-                static_cast<std::uint64_t>(depth), static_cast<std::uint64_t>(order),
-                return_grid, static_cast<int>(n_jobs)
-            );
-            return err_code ? NativeCallErrorCpu("branched_sig_kernel_poly_backprop", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CPU FFI support is not enabled");
-#endif
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------
 // branched_sig_kernel PDE solver
 // ---------------------------------------------------------------------------
 
@@ -613,26 +482,6 @@ ffi::Error SigKernelPolyPdeBackpropCpu(
     );
 }
 
-ffi::Error BranchedSigKernelPolyPdeCpu(
-    std::int64_t dimension, std::int64_t depth, std::int64_t order, bool return_grid,
-    std::int64_t n_jobs, ffi::AnyBuffer gram,
-    ffi::Result<ffi::AnyBuffer> out, ffi::Result<ffi::AnyBuffer> state
-) {
-    return BranchedSigKernelPolyPdeImpl<false>(
-        nullptr, dimension, depth, order, return_grid, n_jobs, gram, out, state
-    );
-}
-
-ffi::Error BranchedSigKernelPolyPdeBackpropCpu(
-    std::int64_t dimension, std::int64_t depth, std::int64_t order, bool return_grid,
-    std::int64_t n_jobs, ffi::AnyBuffer gram, ffi::AnyBuffer derivs,
-    ffi::AnyBuffer state, ffi::Result<ffi::AnyBuffer> out
-) {
-    return BranchedSigKernelPolyPdeBackpropImpl<false>(
-        nullptr, dimension, depth, order, return_grid, n_jobs, gram, derivs, state, out
-    );
-}
-
 ffi::Error BranchedSigKernelPdeCpu(
     std::int64_t dimension, std::int64_t depth,
     std::int64_t dyadic_order_1, std::int64_t dyadic_order_2,
@@ -702,28 +551,6 @@ ffi::Error SigKernelPolyPdeBackpropCuda(
 ) {
     return SigKernelPolyPdeBackpropImpl<true>(
         stream, dimension, order, return_grid, n_jobs, gram, derivs, state, out
-    );
-}
-
-ffi::Error BranchedSigKernelPolyPdeCuda(
-    cudaStream_t stream,
-    std::int64_t dimension, std::int64_t depth, std::int64_t order, bool return_grid,
-    std::int64_t n_jobs, ffi::AnyBuffer gram,
-    ffi::Result<ffi::AnyBuffer> out, ffi::Result<ffi::AnyBuffer> state
-) {
-    return BranchedSigKernelPolyPdeImpl<true>(
-        stream, dimension, depth, order, return_grid, n_jobs, gram, out, state
-    );
-}
-
-ffi::Error BranchedSigKernelPolyPdeBackpropCuda(
-    cudaStream_t stream,
-    std::int64_t dimension, std::int64_t depth, std::int64_t order, bool return_grid,
-    std::int64_t n_jobs, ffi::AnyBuffer gram, ffi::AnyBuffer derivs,
-    ffi::AnyBuffer state, ffi::Result<ffi::AnyBuffer> out
-) {
-    return BranchedSigKernelPolyPdeBackpropImpl<true>(
-        stream, dimension, depth, order, return_grid, n_jobs, gram, derivs, state, out
     );
 }
 
@@ -801,39 +628,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 );
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedSigKernelPolyPdeCpu,
-    BranchedSigKernelPolyPdeCpu,
-    ffi::Ffi::Bind()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("depth")
-        .Attr<std::int64_t>("order")
-        .Attr<bool>("return_grid")
-        .Attr<std::int64_t>("n_jobs")
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
     PySigLibSigKernelPolyPdeBackpropCpu,
     SigKernelPolyPdeBackpropCpu,
     ffi::Ffi::Bind()
         .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("order")
-        .Attr<bool>("return_grid")
-        .Attr<std::int64_t>("n_jobs")
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedSigKernelPolyPdeBackpropCpu,
-    BranchedSigKernelPolyPdeBackpropCpu,
-    ffi::Ffi::Bind()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("depth")
         .Attr<std::int64_t>("order")
         .Attr<bool>("return_grid")
         .Attr<std::int64_t>("n_jobs")
@@ -920,42 +718,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 );
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedSigKernelPolyPdeCuda,
-    BranchedSigKernelPolyPdeCuda,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("depth")
-        .Attr<std::int64_t>("order")
-        .Attr<bool>("return_grid")
-        .Attr<std::int64_t>("n_jobs")
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
     PySigLibSigKernelPolyPdeBackpropCuda,
     SigKernelPolyPdeBackpropCuda,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("order")
-        .Attr<bool>("return_grid")
-        .Attr<std::int64_t>("n_jobs")
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedSigKernelPolyPdeBackpropCuda,
-    BranchedSigKernelPolyPdeBackpropCuda,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("depth")
         .Attr<std::int64_t>("order")
         .Attr<bool>("return_grid")
         .Attr<std::int64_t>("n_jobs")

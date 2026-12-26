@@ -19,10 +19,16 @@ sig_kernel_backprop_cuda
 .. doxygengroup:: sig_kernel_backprop_cuda_functions
    :content-only:
 
-branched_sig_kernel_poly_cuda
------------------------------
+branched_sig_kernel_polynomial_cuda
+-----------------------------------
 
-.. doxygengroup:: branched_sig_kernel_poly_cuda_functions
+.. doxygengroup:: branched_sig_kernel_polynomial_cuda_functions
+   :content-only:
+
+branched_sig_kernel_polynomial_corrected_cuda
+---------------------------------------------
+
+.. doxygengroup:: branched_sig_kernel_polynomial_corrected_cuda_functions
    :content-only:
 
 branched_sig_kernel_cuda

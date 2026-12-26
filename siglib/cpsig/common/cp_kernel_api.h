@@ -52,16 +52,31 @@ template<std::floating_point T>
 void branched_log_sig_from_path_backprop_(const T* derivs, T* path_derivs, const T* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
 
 template<std::floating_point T>
-void branched_sig_kernel_poly_(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid, int jobs);
-
-template<std::floating_point T>
-void branched_sig_kernel_poly_backprop_(const T* gram, T* grad, const T* derivs, const T* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid, int jobs);
-
-template<std::floating_point T>
 void branched_sig_coef_(const T* path, T* out, const uint64_t* tree_data, uint64_t tree_data_len, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
 
 template<std::floating_point T>
 void branched_sig_coef_backprop_(const T* path, T* out, const T* coefs, const T* derivs, const uint64_t* tree_data, uint64_t tree_data_len, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int jobs);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_backprop_(const T* gram, T* grad, const T* derivs, const T* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int jobs);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_paths_(const T* x, const T* y, T* out, T* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int kernel_type, T param, const T* gain, int jobs);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_paths_backprop_(const T* x, const T* y, const T* derivs, const T* state, T* dx, T* dy, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int kernel_type, T param, const T* gain, T* pullback, int jobs);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_corrected_scale_(const T* gen, T* fit, uint64_t batch, uint64_t segments, uint64_t dim, uint64_t levels, uint64_t order, int jobs);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_corrected_(const T* gen1, const T* gen2, T* out, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid, int jobs);
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_corrected_backprop_(const T* gen1, const T* gen2, const T* derivs, T* grad1, T* grad2, T* pull1, T* pull2, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid, int jobs);
 
 template<std::floating_point T>
 void branched_sig_kernel_(const T* gram, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t depth, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs);
