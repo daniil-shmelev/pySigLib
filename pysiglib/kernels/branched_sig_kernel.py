@@ -14,21 +14,13 @@
 # =========================================================================
 
 from typing import Optional, Union
-from ctypes import POINTER, cast
 import warnings
 
 import numpy as np
 import torch
 
-from .._core.data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
-from .._core.dtypes import DTYPES
-from ..load_siglib import (
-    CPSIG_BRANCHED_SIG_KERNEL,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY,
-    CUSIG_BRANCHED_SIG_KERNEL,
-)
-from .._core.error_codes import err_msg
+from .._core.data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
+from ..load_siglib import _pysiglib
 from .._core.param_checks import (
     check_non_neg,
     check_n_jobs,
@@ -131,17 +123,16 @@ def branched_sig_kernel(
 
     data = MultiplePathInputHandler([path1, path2], False, False, 0., ["path1", "path2"])
 
-    if not return_grid:
-        result = ScalarOutputHandler(data)
-    else:
-        dyadic_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
-        dyadic_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
-        result = GridOutputHandler(dyadic_len_1, dyadic_len_2, data)
-
-    state = torch.as_tensor(data.path[0]).new_empty(_branched_poly_state_shape(
-        data.batch_size, *data.length, depth, order)) if _return_state else None
     if data.batch_size == 0:
-        return (result.data, state) if _return_state else result.data
+        if not return_grid:
+            result_data = ScalarOutputHandler(data).data
+        else:
+            dyadic_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
+            dyadic_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
+            result_data = GridOutputHandler(dyadic_len_1, dyadic_len_2, data).data
+        state = torch.as_tensor(data.path[0]).new_empty(_branched_poly_state_shape(
+            data.batch_size, *data.length, depth, order)) if _return_state else None
+        return (result_data, state) if _return_state else result_data
 
     torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
     torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
@@ -153,36 +144,18 @@ def branched_sig_kernel(
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
 
     gram = _validate_gram_tensor(static_kernel(ctx, torch_path1, torch_path2), data)
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
 
-    if method == "polynomial":
-        state_ptr = None if state is None or state.numel() == 0 else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))
-        args = (gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
-                *data.length, depth, order, return_grid)
-        if data.device == "cpu":
-            err_code = CPSIG_BRANCHED_SIG_KERNEL_POLY[data.dtype](*args, n_jobs)
-        else:
-            err_code = call_cuda(CUSIG_BRANCHED_SIG_KERNEL_POLY[data.dtype], data.torch_device, *args)
-    elif data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_KERNEL[data.dtype](
-            gram_ptr, result.data_ptr, data.batch_size, data.dimension,
-            data.length[0], data.length[1], depth,
-            dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_KERNEL[data.dtype], data.torch_device,
-            gram_ptr, result.data_ptr, data.batch_size, data.dimension,
-            data.length[0], data.length[1], depth,
-            dyadic_order_1, dyadic_order_2, return_grid)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_kernel: "
-            + err_msg(err_code, result.device))
+    result_data, state = _pysiglib.branched_sig_kernel_from_gram(
+        gram, list(data.batch_shape), data.dimension,
+        data.length[0], data.length[1], depth,
+        dyadic_order_1, dyadic_order_2, method == "polynomial",
+        0 if order is None else order, return_grid, _return_state,
+        data.type_ == "numpy", n_jobs)
 
-    if isinstance(result.data, np.ndarray):
-        has_bad = np.isnan(result.data).any() or np.isinf(result.data).any()
+    if isinstance(result_data, np.ndarray):
+        has_bad = np.isnan(result_data).any() or np.isinf(result_data).any()
     else:
-        has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
+        has_bad = torch.isnan(result_data).any().item() or torch.isinf(result_data).any().item()
 
     if has_bad:
         warnings.warn(
@@ -196,9 +169,9 @@ def branched_sig_kernel(
     if normalize:
         k1 = branched_sig_kernel(path1, path1, depth, dyadic_order, method=method, order=order, static_kernel=static_kernel, n_jobs=n_jobs)
         k2 = branched_sig_kernel(path2, path2, depth, dyadic_order, method=method, order=order, static_kernel=static_kernel, n_jobs=n_jobs)
-        result.data = _safe_normalize(result.data, k1, k2, "branched_sig_kernel(normalize=True)")
+        result_data = _safe_normalize(result_data, k1, k2, "branched_sig_kernel(normalize=True)")
 
-    return (result.data, state) if _return_state else result.data
+    return (result_data, state) if _return_state else result_data
 
 
 def branched_sig_kernel_gram(

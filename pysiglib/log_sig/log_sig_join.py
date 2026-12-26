@@ -18,13 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_LOG_SIG_JOIN, CUSIG_LOG_SIG_JOIN
-from ..basis.sig_length import log_sig_length
-from .._core.data_handlers import (
-    SigInputHandler, SigOutputHandler, check_handlers_compatible, call_cuda,
-)
+from ..load_siglib import _pysiglib
 
 
 def log_sig_join(
@@ -87,34 +81,5 @@ def log_sig_join(
         displacement = np.random.uniform(size=(dimension,))
         extended_ls = pysiglib.log_sig_join(ls, displacement, dimension, degree)
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    ls_len = log_sig_length(dimension, degree)
-    logsig_data = SigInputHandler(log_sig, ls_len, "log_sig")
-    disp_data = SigInputHandler(displacement, dimension, "displacement")
-
-    check_handlers_compatible(logsig_data, disp_data, "log_sig and displacement")
-
-    result = SigOutputHandler(logsig_data, ls_len)
-
-    if logsig_data.batch_size == 0:
-        return result.data
-
-    if logsig_data.device == "cpu":
-        err_code = CPSIG_LOG_SIG_JOIN[logsig_data.dtype](
-            logsig_data.data_ptr, disp_data.data_ptr, result.data_ptr,
-            logsig_data.batch_size, dimension, degree, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_LOG_SIG_JOIN[logsig_data.dtype], logsig_data.torch_device,
-            logsig_data.data_ptr, disp_data.data_ptr, result.data_ptr,
-            logsig_data.batch_size, dimension, degree)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.log_sig_join: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.log_sig_join(
+        log_sig, displacement, dimension, degree, n_jobs)

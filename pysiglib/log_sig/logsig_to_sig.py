@@ -18,11 +18,7 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import CPSIG_LOGSIG_TO_SIG, CUSIG_LOGSIG_TO_SIG
-from ..basis.sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
-from .._core.data_handlers import SigOutputHandler, SigInputHandler, call_cuda
+from ..load_siglib import _pysiglib
 
 
 def logsig_to_sig(
@@ -83,44 +79,5 @@ def logsig_to_sig(
         sig_recovered = pysiglib.logsig_to_sig(log_sig, 5, degree, method=0)
         # sig_recovered \approx sig
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(method, "method", int)
-    if method not in (0, 1, 2):
-        raise ValueError("method must be 0, 1, or 2")
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-
-    # Method 0: log_sig is sig-shaped; auto-detect format and match output to it.
-    # Methods 1,2: log_sig is log-sig-shaped (no scalar_term concept); use user-specified output format.
-    if method == 0:
-        scalar_term = _infer_scalar_term(log_sig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag)
-        input_len = sig_length(aug_dimension, degree, scalar_term=scalar_term)
-    else:
-        input_len = log_sig_length(aug_dimension, degree)
-    out_len = sig_length(aug_dimension, degree, scalar_term=scalar_term)
-    data = SigInputHandler(log_sig, input_len, "log_sig")
-    result = SigOutputHandler(data, out_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    check_n_jobs(n_jobs)
-    if data.device == "cpu":
-        err_code = CPSIG_LOGSIG_TO_SIG[data.dtype](
-            data.data_ptr, result.data_ptr, data.batch_size,
-            dimension, degree, time_aug, lead_lag, method, scalar_term, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_LOGSIG_TO_SIG[data.dtype], data.torch_device,
-            data.data_ptr, result.data_ptr, data.batch_size,
-            aug_dimension, degree, method, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.logsig_to_sig: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.logsig_to_sig(
+        log_sig, dimension, degree, time_aug, lead_lag, method, scalar_term, n_jobs)

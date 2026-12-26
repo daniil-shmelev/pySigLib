@@ -13,7 +13,9 @@
 # limitations under the License.
 # =========================================================================
 
-from ..load_siglib import CPSIG
+import torch
+
+from ..load_siglib import _pysiglib
 from .._core.param_checks import check_type, check_non_neg, check_pos
 
 
@@ -22,6 +24,7 @@ def aug_dim(dimension: int, time_aug: bool, lead_lag: bool) -> int:
     return (2 * dimension if lead_lag else dimension) + (1 if time_aug else 0)
 
 
+@torch._dynamo.assume_constant_result
 def sig_length(
         dimension : int,
         degree : int,
@@ -90,18 +93,13 @@ def sig_length(
     """
     check_type(dimension, "dimension", int)
     check_type(degree, "degree", int)
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
+    check_type(scalar_term, "scalar_term", bool)
 
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
+    return _pysiglib.sig_length(dimension, degree, time_aug, lead_lag, scalar_term)
 
-    out = CPSIG.sig_length(aug_dimension, degree)
-    if out == 0:
-        raise ValueError("Integer overflow encountered in sig_length")
-    return out - (0 if scalar_term else 1)
-
+@torch._dynamo.assume_constant_result
 def log_sig_length(
         dimension : int,
         degree : int,
@@ -157,17 +155,10 @@ def log_sig_length(
     """
     check_type(dimension, "dimension", int)
     check_type(degree, "degree", int)
-    check_pos(dimension, "dimension")
-    check_pos(degree, "degree")
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
 
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-
-    out = CPSIG.log_sig_length(aug_dimension, degree)
-    if out == 0:
-        raise ValueError("Integer overflow encountered in log_sig_length")
-    return out
+    return _pysiglib.log_sig_length(dimension, degree, time_aug, lead_lag)
 
 
 def _infer_scalar_term(sig, dimension: int, degree: int, time_aug: bool = False, lead_lag: bool = False) -> bool:

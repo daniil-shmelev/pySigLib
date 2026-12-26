@@ -22,17 +22,23 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
 endif()
 
 include(CheckLanguage)
-find_package(Python COMPONENTS Interpreter REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Options
 # ---------------------------------------------------------------------------
 option(PYSIGLIB_AVX  "Enable runtime CPU SIMD dispatch (SSE2/AVX2/NEON)"      ON)
+option(PYSIGLIB_PYTHON_BINDINGS "Build nanobind Python bindings" ON)
 option(PYSIGLIB_JAX_FFI "Build JAX FFI support when headers are available" ON)
 option(PYSIGLIB_BENCHMARKS "Build CodSpeed / Google Benchmark harness" OFF)
 option(PYSIGLIB_TESTS "Build C++ unit tests (Google Test)" OFF)
 option(PYSIGLIB_CUDA "Build CUDA plugin targets" OFF)
 option(PYSIGLIB_TEST_APP "Build the legacy manual C++ test app (requires CUDA)" OFF)
+
+if(PYSIGLIB_PYTHON_BINDINGS)
+    find_package(Python 3.12 COMPONENTS Interpreter Development.Module OPTIONAL_COMPONENTS Development.SABIModule REQUIRED)
+else()
+    find_package(Python COMPONENTS Interpreter REQUIRED)
+endif()
 set(PYSIGLIB_CPSIG_PREBUILT_LIBRARY "" CACHE FILEPATH
     "Path to a prebuilt cpsig shared library")
 set(PYSIGLIB_CPSIG_PREBUILT_IMPLIB "" CACHE FILEPATH
@@ -67,6 +73,21 @@ if(PYSIGLIB_JAX_FFI)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindJaxlib.cmake)
 endif()
 
+if(PYSIGLIB_PYTHON_BINDINGS)
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        OUTPUT_VARIABLE nanobind_ROOT
+        RESULT_VARIABLE _nanobind_rc
+    )
+    if(NOT _nanobind_rc EQUAL 0)
+        message(FATAL_ERROR
+            "nanobind not found in ${Python_EXECUTABLE}. "
+            "Install it with `pip install nanobind` or pass -DPYSIGLIB_PYTHON_BINDINGS=OFF.")
+    endif()
+    find_package(nanobind CONFIG REQUIRED)
+endif()
+
 message(STATUS "")
 message(STATUS "  ---- pysiglib build summary ----")
 message(STATUS "  System        : ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}")
@@ -93,6 +114,7 @@ if(PYSIGLIB_JAX_FFI AND JAXLIB_PROBE_LOG)
     endforeach()
 endif()
 message(STATUS "  CPU SIMD      : ${PYSIGLIB_AVX}")
+message(STATUS "  Python binds  : ${PYSIGLIB_PYTHON_BINDINGS}")
 message(STATUS "  --------------------------------")
 message(STATUS "")
 
@@ -163,6 +185,10 @@ if(PYSIGLIB_CPSIG_PREBUILT_LIBRARY)
     add_subdirectory(siglib/shared/preparation)
 else()
     add_subdirectory(siglib/cpsig)
+endif()
+
+if(PYSIGLIB_PYTHON_BINDINGS)
+    add_subdirectory(siglib/py_bindings)
 endif()
 
 if(JAXLIB_FOUND)

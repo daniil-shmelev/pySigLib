@@ -21,7 +21,7 @@ import torch
 import pysiglib
 import pysiglib.torch_api as pt
 from pysiglib._core.dtypes import DTYPES
-from pysiglib.load_siglib import CUSIG_SIG_KERNEL_PATHS, CUSIG_SIG_KERNEL_PATHS_BACKPROP
+from pysiglib.load_siglib import CUSIG
 from conftest import CUDA_AVAILABLE, make_brownian_paths, make_fused_static_kernel as _make_kernel
 
 
@@ -282,11 +282,28 @@ def test_cuda_direct_paths_c_abi_general_fallback(do1, do2, kernel_type, param):
     g2 = torch.empty_like(y)
 
     ptr = lambda t: ctypes.cast(t.data_ptr(), ctypes.POINTER(DTYPES["float64"]))
-    err = CUSIG_SIG_KERNEL_PATHS["float64"](
+    fwd = CUSIG.sig_kernel_paths_cuda_d
+    fwd.argtypes = (
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_bool, ctypes.c_bool,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_int, ctypes.c_double,
+    )
+    fwd.restype = ctypes.c_int
+    bwd = CUSIG.sig_kernel_paths_backprop_cuda_d
+    bwd.argtypes = (
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_bool, ctypes.c_bool,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_int, ctypes.c_double,
+    )
+    bwd.restype = ctypes.c_int
+    err = fwd(
         ptr(x), ptr(y), ptr(out), 4, 5, True, False, 3, 10, 8, do1, do2, kernel_type, param
     )
     assert err == 0
-    err = CUSIG_SIG_KERNEL_PATHS_BACKPROP["float64"](
+    err = bwd(
         ptr(x), ptr(y), ptr(derivs), ptr(g1), ptr(g2), 4, 5, True, False, 3, 10, 8, do1, do2, kernel_type, param
     )
     assert err == 0

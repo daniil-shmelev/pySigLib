@@ -14,7 +14,6 @@
 # =========================================================================
 
 from typing import Optional, Tuple, Union
-from ctypes import POINTER, cast
 from math import prod
 
 import numpy as np
@@ -22,22 +21,13 @@ import torch
 
 from .branched_sig_kernel import branched_sig_kernel, _parse_branched_kernel_method, _branched_poly_state_shape
 from .._core.data_handlers import (
-    GridOutputHandler,
     MultiplePathInputHandler,
     PathInputHandler,
     PathOutputHandler,
     ScalarInputHandler,
     check_handlers_compatible,
-    call_cuda,
 )
-from .._core.dtypes import DTYPES
-from ..load_siglib import (
-    CPSIG_BRANCHED_SIG_KERNEL_BACKPROP,
-    CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
-    CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP,
-    CUSIG_BRANCHED_SIG_KERNEL_BACKPROP,
-)
-from .._core.error_codes import err_msg
+from ..load_siglib import _pysiglib
 from .._core.param_checks import check_non_neg, check_n_jobs, check_type, dyadic_grid_length
 from .sig_kernel import _ensure_3d, _validate_gram_tensor
 from .static_kernels import Context, LinearKernel, StaticKernel
@@ -57,35 +47,14 @@ def branched_gram_deriv(
         n_jobs: int = 1,
         method="finite_difference", order=None, state=None,
 ) -> torch.Tensor:
-    result = GridOutputHandler(data.length[0] - 1, data.length[1] - 1, derivs_data)
-    gram = gram.contiguous()
-    gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
-    k_stack_ptr = None if k_stack_data is None else k_stack_data.data_ptr
-
-    if method == "polynomial":
-        state_ptr = None if state is None or state.numel() == 0 else cast(state.data_ptr(), POINTER(DTYPES[data.dtype]))
-        args = (gram_ptr, result.data_ptr, derivs_data.data_ptr, state_ptr,
-                data.batch_size, data.dimension, *data.length, depth, order, return_grid)
-        if data.device == "cpu":
-            err_code = CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP[data.dtype](*args, n_jobs)
-        else:
-            err_code = call_cuda(CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP[data.dtype], data.torch_device, *args)
-    elif data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype](
-            gram_ptr, result.data_ptr, derivs_data.data_ptr, k_stack_ptr,
-            data.batch_size, data.dimension, data.length[0], data.length[1],
-            depth, dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_KERNEL_BACKPROP[data.dtype], data.torch_device,
-            gram_ptr, result.data_ptr, derivs_data.data_ptr, k_stack_ptr,
-            data.batch_size, data.dimension, data.length[0], data.length[1],
-            depth, dyadic_order_1, dyadic_order_2, return_grid)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_kernel_backprop: "
-            + err_msg(err_code, result.device))
-    return torch.as_tensor(result.data)
+    derivs_arr = derivs_data.path if return_grid else derivs_data.data
+    k_stack_arr = None if k_stack_data is None else k_stack_data.path
+    return _pysiglib.branched_sig_kernel_backprop_gram(
+        gram, derivs_arr, k_stack_arr, state,
+        list(derivs_data.batch_shape), data.dimension,
+        data.length[0], data.length[1], depth,
+        dyadic_order_1, dyadic_order_2, method == "polynomial",
+        0 if order is None else order, return_grid, n_jobs)
 
 
 def branched_sig_kernel_backprop(

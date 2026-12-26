@@ -18,28 +18,10 @@ from typing import Optional, Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import (
-    CPSIG_BRANCHED_LOG_SIG_FROM_PATH,
-    CPSIG_BRANCHED_SIG_TO_LOG_SIG,
-    CUSIG_BRANCHED_LOG_SIG_FROM_PATH,
-    CUSIG_BRANCHED_SIG_TO_LOG_SIG,
-)
-from .._core.data_handlers import (
-    CorrectionInputHandler,
-    MultipleSigInputHandler,
-    PathInputHandler,
-    SigOutputHandler,
-    call_cuda,
-)
-from ..basis.sig_length import aug_dim
-from ..load_siglib import BUILT_WITH_CUDA, CPSIG, CUSIG
-from .branched_sig import (
-    _infer_branched_scalar_term,
-    branched_sig,
-    branched_sig_length,
-)
+from .._core.param_checks import check_type
+from ..load_siglib import _pysiglib
+from .._core.data_handlers import CorrectionInputHandler, PathInputHandler
+from .branched_sig import branched_sig
 from ..sig.transform_path import transform_path
 
 
@@ -82,39 +64,10 @@ def prepare_branched_log_sig(
         ``"cuda"``, or ``"both"``.
     :type device: str
     """
-    check_type(dimension, "dimension", int)
-    check_type(degree, "degree", int)
-    check_type(use_disk, "use_disk", bool)
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(planar, "planar", bool)
     check_type(method, "method", int)
     method = _resolve_branched_log_sig_method(method, planar)
-    check_type(device, "device", str)
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    if device not in ("cpu", "cuda", "both"):
-        raise ValueError("device must be 'cpu', 'cuda', or 'both'")
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    if device in ("cpu", "both"):
-        err_code = CPSIG.prepare_branched_log_sig(
-            aug_dimension, degree, method, planar, use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_branched_log_sig: "
-                + err_msg(err_code, "cpu"))
-
-    if (method == 3 and degree > 20 and BUILT_WITH_CUDA
-            and device in ("cuda", "both")):
-        raise NotImplementedError(
-            "CUDA MKW BCH method supports degree at most 20")
-    if BUILT_WITH_CUDA and device in ("cuda", "both"):
-        err_code = CUSIG.prepare_branched_log_sig_cuda(
-            aug_dimension, degree, method, planar, use_disk)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.prepare_branched_log_sig (CUDA): "
-                + err_msg(err_code, "cuda"))
+    _pysiglib.prepare_branched_log_sig(
+        dimension, degree, method, use_disk, time_aug, lead_lag, planar, device)
 
 
 def _resolve_branched_log_sig_method(method: Optional[int], planar: bool) -> int:
@@ -130,6 +83,7 @@ def _resolve_branched_log_sig_method(method: Optional[int], planar: bool) -> int
     return method
 
 
+@torch._dynamo.assume_constant_result
 def branched_log_sig_length(
         dimension: int,
         degree: int,
@@ -144,15 +98,7 @@ def branched_log_sig_length(
     check_type(dimension, "dimension", int)
     check_type(degree, "degree", int)
     check_type(planar, "planar", bool)
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    if dimension > 255:
-        raise ValueError("branched log signature dimension must be <= 255")
-    out = CPSIG.branched_log_sig_length(dimension, degree, planar)
-    if out == 0 and dimension > 0 and degree > 0:
-        raise ValueError(
-            "Invalid parameters or integer overflow in branched_log_sig_length")
-    return out
+    return _pysiglib.branched_log_sig_length(dimension, degree, planar)
 
 
 def branched_sig_to_log_sig(
@@ -214,45 +160,13 @@ def branched_sig_to_log_sig(
         blogsig = pysiglib.branched_sig_to_log_sig(bsig, 5, 3)
         print(blogsig)
     """
-    check_type(dimension, "dimension", int)
-    check_type(degree, "degree", int)
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(planar, "planar", bool)
     method = _resolve_branched_log_sig_method(method, planar)
     if method == 3:
         raise ValueError(
             "method=3 is not supported in branched_sig_to_log_sig. "
             "Use branched_log_sig(path, degree, method=3) instead.")
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    scalar_term = _infer_branched_scalar_term(bsig, aug_dimension, degree, planar=planar)
-    bsig_len = branched_sig_length(aug_dimension, degree, planar=planar, scalar_term=scalar_term)
-    data = MultipleSigInputHandler([bsig], bsig_len, ["bsig"])
-    out_len = (bsig_len if method == 0 else
-               branched_log_sig_length(aug_dimension, degree, planar=True))
-    result = SigOutputHandler(data, out_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_TO_LOG_SIG[data.dtype](
-            data.sig_ptr[0], result.data_ptr, data.batch_size,
-            aug_dimension, degree, method, n_jobs, planar, scalar_term)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_TO_LOG_SIG[data.dtype], data.torch_device,
-            data.sig_ptr[0], result.data_ptr, data.batch_size,
-            aug_dimension, degree, method, planar, scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_to_log_sig: "
-            + err_msg(err_code, result.device))
-
-    return result.data
+    return _pysiglib.branched_sig_to_log_sig(
+        bsig, dimension, degree, time_aug, lead_lag, planar, method, n_jobs)
 
 
 def branched_log_sig(
@@ -396,31 +310,7 @@ def branched_log_sig(
             path = transform_path(
                 path, time_aug=time_aug, lead_lag=lead_lag,
                 end_time=end_time, n_jobs=n_jobs)
-            data = PathInputHandler(path, False, False, 1.0, "path")
-        else:
-            data = input_data
-        if data.device != "cpu" and degree > 20:
-            raise NotImplementedError(
-                "CUDA MKW BCH method supports degree at most 20")
-        out_len = branched_log_sig_length(
-            data.data_dimension, degree, planar=True)
-        result = SigOutputHandler(data, out_len)
-        if data.batch_size == 0:
-            return result.data
-        if data.device == "cpu":
-            err_code = CPSIG_BRANCHED_LOG_SIG_FROM_PATH[data.dtype](
-                data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_length, data.data_dimension, degree, n_jobs)
-        else:
-            err_code = call_cuda(
-                CUSIG_BRANCHED_LOG_SIG_FROM_PATH[data.dtype], data.torch_device,
-                data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_length, data.data_dimension, degree)
-        if err_code:
-            raise RuntimeError(
-                "Error in pysiglib.branched_log_sig (method=3): "
-                + err_msg(err_code, result.device))
-        return result.data
+        return _pysiglib.branched_log_sig_from_path(path, degree, n_jobs)
 
     bsig = branched_sig(
         path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,

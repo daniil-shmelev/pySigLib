@@ -20,6 +20,6 @@ and ``jax.grad`` differentiation. Explicit ``*_backprop`` functions are intentio
 
 .. note::
 
-    pySigLib must be built with JAX FFI support enabled (requires ``jax >= 0.9.1`` / ``jaxlib >= 0.9.1``, Python 3.11+).
+    pySigLib must be built with JAX FFI support enabled (requires ``jax >= 0.9.1`` / ``jaxlib >= 0.9.1``, Python 3.12+).
     Install with ``pip install "pysiglib[jax]"`` (or ``pip install "jax>=0.9.1"``) and check
     ``pysiglib.BUILT_WITH_JAX_FFI`` to verify.

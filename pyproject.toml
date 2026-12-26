@@ -4,6 +4,7 @@
 requires = [
     "scikit-build-core>=1.0",
     "ninja>=1.11",
+    "nanobind>=2.4",
     "jaxlib>=0.9.1",
 ]
 build-backend = "scikit_build_core.build"
@@ -29,7 +30,7 @@ keywords = [
     "pytorch",
     "jax",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "Apache-2.0"
 readme = "README.md"
 authors = [
@@ -67,7 +68,7 @@ Homepage = "https://github.com/daniil-shmelev/pySigLib"
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["pysiglib"]
-wheel.py-api = "py3"
+wheel.py-api = "cp312"
 # Required for the custom _pin_provider metadata provider below
 # (scikit-build-core gates non-built-in providers behind this flag).
 experimental = true
@@ -105,7 +106,7 @@ CMAKE_BUILD_PARALLEL_LEVEL = "4"
 
 # cibuildwheel config (release.yml only). `pip install .` ignores this.
 [tool.cibuildwheel]
-build = "cp311-*"
+build = "cp312-*"
 skip = "*-musllinux_* *-win32 *i686"
 build-verbosity = 1
 environment = { SIGLIB_VEC = "ON" }

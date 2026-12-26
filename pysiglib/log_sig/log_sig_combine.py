@@ -18,16 +18,7 @@ from typing import Tuple, Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import (
-    CPSIG_LOG_SIG_COMBINE,
-    CUSIG_LOG_SIG_COMBINE,
-    CPSIG_LOG_SIG_COMBINE_BACKPROP,
-    CUSIG_LOG_SIG_COMBINE_BACKPROP,
-)
-from ..basis.sig_length import log_sig_length, aug_dim
-from .._core.data_handlers import MultipleSigInputHandler, SigOutputHandler, call_cuda
+from ..load_siglib import _pysiglib
 
 
 def log_sig_combine(
@@ -78,37 +69,8 @@ def log_sig_combine(
     :return: Combined log-signature (Lyndon basis)
     :rtype: numpy.ndarray | torch.Tensor
     """
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_n_jobs(n_jobs)
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-
-    ls_len = log_sig_length(aug_dimension, degree)
-    data = MultipleSigInputHandler([log_sig1, log_sig2], ls_len, ["log_sig1", "log_sig2"])
-    result = SigOutputHandler(data, ls_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_LOG_SIG_COMBINE[data.dtype](
-            data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
-            data.batch_size, aug_dimension, degree, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_LOG_SIG_COMBINE[data.dtype], data.torch_device,
-            data.sig_ptr[0], data.sig_ptr[1], result.data_ptr,
-            data.batch_size, aug_dimension, degree)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.log_sig_combine: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.log_sig_combine(
+        log_sig1, log_sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
 
 def log_sig_combine_backprop(
@@ -147,37 +109,5 @@ def log_sig_combine_backprop(
     :rtype: Tuple[numpy.ndarray | torch.Tensor, numpy.ndarray | torch.Tensor]
     """
 
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_n_jobs(n_jobs)
-
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-
-    ls_len = log_sig_length(aug_dimension, degree)
-    data = MultipleSigInputHandler([ls1, ls2, deriv], ls_len, ["ls1", "ls2", "deriv"])
-    result1 = SigOutputHandler(data, ls_len)
-    result2 = SigOutputHandler(data, ls_len)
-
-    if data.batch_size == 0:
-        return result1.data, result2.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_LOG_SIG_COMBINE_BACKPROP[data.dtype](
-            data.sig_ptr[2], result1.data_ptr, result2.data_ptr,
-            data.sig_ptr[0], data.sig_ptr[1],
-            data.batch_size, aug_dimension, degree, n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_LOG_SIG_COMBINE_BACKPROP[data.dtype], data.torch_device,
-            data.sig_ptr[2], result1.data_ptr, result2.data_ptr,
-            data.sig_ptr[0], data.sig_ptr[1],
-            data.batch_size, aug_dimension, degree)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.log_sig_combine_backprop: "
-            + err_msg(err_code, result1.device))
-    return result1.data, result2.data
+    return _pysiglib.log_sig_combine_backprop(
+        deriv, ls1, ls2, dimension, degree, time_aug, lead_lag, n_jobs)

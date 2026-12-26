@@ -18,27 +18,8 @@ from typing import Optional, Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
-from .._core.error_codes import err_msg
-from ..load_siglib import (
-    CPSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP,
-    CPSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP,
-    CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP,
-    CUSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP,
-)
-from .._core.data_handlers import (
-    PathInputHandler, PathOutputHandler, SigInputHandler, SigOutputHandler,
-    check_handlers_compatible, call_cuda,
-)
-from ..basis.sig_length import aug_dim
-from .branched_sig import (
-    _infer_branched_scalar_term,
-    branched_sig_length,
-)
-from .branched_log_sig import (
-    _resolve_branched_log_sig_method,
-    branched_log_sig_length,
-)
+from ..load_siglib import _pysiglib
+from .branched_log_sig import _resolve_branched_log_sig_method
 
 
 def branched_sig_to_log_sig_backprop(
@@ -110,50 +91,13 @@ def branched_sig_to_log_sig_backprop(
         )
         print(bsig_derivs)
     """
-    check_type(dimension, "dimension", int)
-    check_type(degree, "degree", int)
-    check_type(time_aug, "time_aug", bool)
-    check_type(lead_lag, "lead_lag", bool)
-    check_type(planar, "planar", bool)
     method = _resolve_branched_log_sig_method(method, planar)
     if method == 3:
         raise ValueError(
             "method=3 is not supported in branched_sig_to_log_sig_backprop. "
             "Use the direct branched_log_sig path backward instead.")
-    check_non_neg(dimension, "dimension")
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-    aug_dimension = aug_dim(dimension, time_aug, lead_lag)
-    scalar_term = _infer_branched_scalar_term(bsig, aug_dimension, degree, planar=planar)
-    bsig_len = branched_sig_length(aug_dimension, degree, planar=planar, scalar_term=scalar_term)
-    blogsig_len = (bsig_len if method == 0 else
-                   branched_log_sig_length(aug_dimension, degree, planar=True))
-    data = SigInputHandler(bsig, bsig_len, "bsig")
-    derivs_data = SigInputHandler(
-        blogsig_derivs, blogsig_len, "blogsig_derivs", allow_scalar_strip=(method == 0))
-    check_handlers_compatible(data, derivs_data, "bsig and blogsig_derivs")
-
-    result = SigOutputHandler(data, bsig_len)
-
-    if data.batch_size == 0:
-        return result.data
-
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP[data.dtype](
-            data.data_ptr, derivs_data.data_ptr, result.data_ptr,
-            data.batch_size, aug_dimension, degree, method, n_jobs, planar, scalar_term)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_SIG_TO_LOG_SIG_BACKPROP[data.dtype], data.torch_device,
-            data.data_ptr, derivs_data.data_ptr, result.data_ptr,
-            data.batch_size, aug_dimension, degree, method, planar,
-            scalar_term)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_sig_to_log_sig_backprop: "
-            + err_msg(err_code, result.device))
-
-    return result.data
+    return _pysiglib.branched_sig_to_log_sig_backprop(
+        bsig, blogsig_derivs, dimension, degree, time_aug, lead_lag, planar, method, n_jobs)
 
 
 def _branched_log_sig_from_path_backprop(
@@ -164,37 +108,4 @@ def _branched_log_sig_from_path_backprop(
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
     """Backpropagates through the MKW method=3 computation."""
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    data = PathInputHandler(path, False, False, 1.0, "path")
-    if data.data_length == 0:
-        raise ValueError(
-            "branched_log_sig method 3 received an empty path")
-    if data.device != "cpu" and degree > 20:
-        raise NotImplementedError(
-            "CUDA MKW BCH method supports degree at most 20")
-    out_len = branched_log_sig_length(
-        data.data_dimension, degree, planar=True)
-    derivs_data = SigInputHandler(grad_output, out_len, "grad_output")
-    check_handlers_compatible(data, derivs_data, "grad_output and path")
-
-    result = PathOutputHandler(data.data_length, data.data_dimension, data)
-    if data.batch_size == 0:
-        return result.data
-    if data.device == "cpu":
-        err_code = CPSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP[data.dtype](
-            derivs_data.data_ptr, result.data_ptr, data.data_ptr,
-            data.batch_size, data.data_length, data.data_dimension, degree,
-            n_jobs)
-    else:
-        err_code = call_cuda(
-            CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP[data.dtype], data.torch_device,
-            derivs_data.data_ptr, result.data_ptr, data.data_ptr,
-            data.batch_size, data.data_length, data.data_dimension, degree)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.branched_log_sig_from_path_backprop: "
-            + err_msg(err_code, result.device))
-    return result.data
+    return _pysiglib.branched_log_sig_from_path_backprop(grad_output, path, degree, n_jobs)

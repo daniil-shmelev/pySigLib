@@ -13,7 +13,6 @@
 # limitations under the License.
 # =========================================================================
 from typing import Union, Optional
-from ctypes import POINTER, cast
 import warnings
 
 import numpy as np
@@ -21,17 +20,8 @@ import torch
 
 from ..sig.transform_path import transform_path
 from .._core.param_checks import check_type, parse_dyadic_order, dyadic_grid_length, check_n_jobs
-from .._core.error_codes import err_msg
-from .._core.dtypes import DTYPES
-from ..load_siglib import (
-    CPSIG_SIG_KERNEL_POLY,
-    CPSIG_SIG_KERNEL,
-    CPSIG_SIG_KERNEL_PATHS,
-    CUSIG_SIG_KERNEL_POLY,
-    CUSIG_SIG_KERNEL,
-    CUSIG_SIG_KERNEL_PATHS,
-)
-from .._core.data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler, call_cuda
+from ..load_siglib import _pysiglib
+from .._core.data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
 from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
 
 
@@ -115,7 +105,7 @@ def _safe_normalize(result, k1, k2, func_name, stacklevel=2):
             warnings.warn(func_name + ": " + _NORMALIZE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
         return np.where(bad, np.nan, result / np.sqrt(np.maximum(denom, 1e-30)))
     bad = denom <= 0
-    if bad.any():
+    if not torch.compiler.is_compiling() and bad.any():
         warnings.warn(func_name + ": " + _NORMALIZE_WARNING, RuntimeWarning, stacklevel=stacklevel + 1)
     safe = torch.sqrt(torch.clamp(denom, min=1e-30))
     return torch.where(bad, float('nan'), result / safe)
@@ -176,12 +166,6 @@ def _has_negative(arr):
     if arr.device.type == "cpu":
         return bool((arr.detach().numpy() < 0).any())
     return (arr < 0).any().item()
-
-
-def _array_ptr(arr, dtype_str):
-    if isinstance(arr, np.ndarray):
-        return arr.ctypes.data_as(POINTER(DTYPES[dtype_str]))
-    return cast(arr.data_ptr(), POINTER(DTYPES[dtype_str]))
 
 
 def _alloc_array(shape, dtype_str, type_, device="cpu", zero=False):
@@ -370,19 +354,18 @@ def sig_kernel(
     data = MultiplePathInputHandler([path1, path2], False, False, 0., ["path1", "path2"])
 
 
-    if not return_grid:
-        result = ScalarOutputHandler(data)
-    else:
-        dyadic_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
-        dyadic_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
-        result = GridOutputHandler(dyadic_len_1, dyadic_len_2, data)
-
     if data.batch_size == 0:
+        if not return_grid:
+            result_data = ScalarOutputHandler(data).data
+        else:
+            dyadic_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
+            dyadic_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
+            result_data = GridOutputHandler(dyadic_len_1, dyadic_len_2, data).data
         if _return_state:
             state = torch.as_tensor(data.path[0]).new_empty(
                 (0, data.length[0] - 1, data.length[1] - 1, 2, order + 1))
-            return result.data, state
-        return result.data
+            return result_data, state
+        return result_data
 
     if static_kernel is not None and not isinstance(static_kernel, StaticKernel):
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
@@ -397,21 +380,12 @@ def sig_kernel(
     ):
         builtin_spec = None
 
+    state = None
     if builtin_spec is not None:
         k_type, k_param = builtin_spec
-        if data.device == "cpu":
-            err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
-                data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
-                data.batch_size, data.batch_size, False, False,
-                data.dimension, data.length[0], data.length[1],
-                dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
-        else:
-            err_code = call_cuda(
-                CUSIG_SIG_KERNEL_PATHS[data.dtype], data.torch_device,
-                data.data[0].data_ptr, data.data[1].data_ptr, result.data_ptr,
-                data.batch_size, data.batch_size, False, False,
-                data.dimension, data.length[0], data.length[1],
-                dyadic_order_1, dyadic_order_2, k_type, k_param)
+        result_data = _pysiglib.sig_kernel_paths(
+            data.path[0], data.path[1], False, False,
+            dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
     else:
         torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
         torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
@@ -419,44 +393,22 @@ def sig_kernel(
         ctx = Context()
         sk = LinearKernel() if static_kernel is None else static_kernel
         gram = _validate_gram_tensor(sk(ctx, torch_path1, torch_path2), data)
-        gram_ptr = cast(gram.data_ptr(), POINTER(DTYPES[data.dtype]))
 
         if method == "polynomial":
-            state = gram.new_empty(
-                (data.batch_size, data.length[0] - 1, data.length[1] - 1, 2, order + 1)
-            ) if _return_state else None
-            state_ptr = None if state is None else cast(
-                state.data_ptr(), POINTER(DTYPES[data.dtype]))
-
-        if method == "polynomial" and data.device == "cpu":
-            err_code = CPSIG_SIG_KERNEL_POLY[data.dtype](
-                gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
-                data.length[0], data.length[1], order, return_grid, n_jobs)
-        elif method == "polynomial":
-            err_code = call_cuda(
-                CUSIG_SIG_KERNEL_POLY[data.dtype], data.torch_device,
-                gram_ptr, result.data_ptr, state_ptr, data.batch_size, data.dimension,
-                data.length[0], data.length[1], order, return_grid)
-        elif data.device == "cpu":
-            err_code = CPSIG_SIG_KERNEL[data.dtype](
-                gram_ptr, result.data_ptr, data.batch_size, data.dimension,
-                data.length[0], data.length[1],
-                dyadic_order_1, dyadic_order_2, return_grid, n_jobs)
+            result_data, state = _pysiglib.sig_kernel_poly_from_gram(
+                gram, list(data.batch_shape), data.dimension,
+                data.length[0], data.length[1], order, return_grid, _return_state,
+                data.type_ == "numpy", n_jobs)
         else:
-            err_code = call_cuda(
-                CUSIG_SIG_KERNEL[data.dtype], data.torch_device,
-                gram_ptr, result.data_ptr, data.batch_size, data.dimension,
-                data.length[0], data.length[1],
-                dyadic_order_1, dyadic_order_2, return_grid)
-    if err_code:
-        raise RuntimeError(
-            "Error in pysiglib.sig_kernel: "
-            + err_msg(err_code, result.device))
+            result_data = _pysiglib.sig_kernel_from_gram(
+                gram, list(data.batch_shape), data.dimension,
+                data.length[0], data.length[1], dyadic_order_1, dyadic_order_2,
+                return_grid, data.type_ == "numpy", n_jobs)
 
-    has_bad = _warn_if_non_finite(result.data, stacklevel=2)
+    has_bad = _warn_if_non_finite(result_data, stacklevel=2)
 
     if path1 is path2 and not has_bad and not return_grid:
-        if _has_negative(result.data):
+        if _has_negative(result_data):
             warnings.warn(
                 "sig_kernel produced negative K(X, X) values."
                 "This is typically caused by PDE-solver instability at large "
@@ -472,11 +424,11 @@ def sig_kernel(
                         static_kernel=static_kernel, n_jobs=n_jobs)
         k2 = sig_kernel(path2, path2, dyadic_order=dyadic_order, method=method, order=order,
                         static_kernel=static_kernel, n_jobs=n_jobs)
-        result.data = _safe_normalize(result.data, k1, k2, "sig_kernel(normalize=True)")
+        result_data = _safe_normalize(result_data, k1, k2, "sig_kernel(normalize=True)")
 
     if _return_state:
-        return result.data, state
-    return result.data
+        return result_data, state
+    return result_data
 
 
 def sig_kernel_gram(
@@ -659,26 +611,12 @@ def sig_kernel_gram(
             data.device, data.dimension, do1, do2, True, data.dtype, builtin_spec[0]
         ):
             k_type, k_param = builtin_spec
-            out_dev = data.path[0].device if data.type_ == "torch" else "cpu"
-            res = _alloc_array((batch1, batch2), data.dtype, data.type_, device=out_dev)
             if batch1 > 0 and batch2 > 0:
                 p1_arr, p2_arr = _maybe_transform_pair(
                     data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
-                if data.device == "cpu":
-                    err_code = CPSIG_SIG_KERNEL_PATHS[data.dtype](
-                        _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
-                        _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
-                        p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
-                        do1, do2, k_type, k_param, n_jobs)
-                else:
-                    err_code = call_cuda(
-                        CUSIG_SIG_KERNEL_PATHS[data.dtype], data.torch_device,
-                        _array_ptr(p1_arr, data.dtype), _array_ptr(p2_arr, data.dtype),
-                        _array_ptr(res, data.dtype), batch1, batch2, True, (symmetric and do1 == do2),
-                        p1_arr.shape[-1], p1_arr.shape[-2], p2_arr.shape[-2],
-                        do1, do2, k_type, k_param)
-                if err_code:
-                    raise RuntimeError("Error in pysiglib.sig_kernel_gram: " + err_msg(err_code, data.device))
+                res = _pysiglib.sig_kernel_paths(
+                    p1_arr, p2_arr, True, (symmetric and do1 == do2),
+                    do1, do2, k_type, k_param, n_jobs)
                 _warn_if_non_finite(res, stacklevel=2)
                 if normalize:
                     d1 = sig_kernel(p1_arr, p1_arr, dyadic_order=dyadic_order, method=method,
@@ -687,6 +625,9 @@ def sig_kernel_gram(
                         p2_arr, p2_arr, dyadic_order=dyadic_order, method=method,
                         static_kernel=static_kernel, n_jobs=n_jobs)
                     res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
+            else:
+                out_dev = data.path[0].device if data.type_ == "torch" else "cpu"
+                res = _alloc_array((batch1, batch2), data.dtype, data.type_, device=out_dev)
             return res.reshape(out_shape) if out_shape else res.squeeze()
 
     # Use torch for fallback paths (large-dimension CUDA, return_grid=True, polynomial, custom static kernels)
