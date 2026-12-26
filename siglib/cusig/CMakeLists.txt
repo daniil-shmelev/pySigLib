@@ -78,6 +78,7 @@ if(_pysiglib_broken_cccl_header)
 endif()
 
 add_library(cusig SHARED
+    kernels/cu_branched_polynomial_corrected_sig_kernel.cu
     kernels/cu_branched_polynomial_sig_kernel.cu
     branched/cu_branched_log_bch.cu
     branched/cu_branched_log_signature.cu

@@ -16,206 +16,273 @@
 #include "cusig.h"
 #include "common/cu_utils.h"
 #include "common/cu_macros.h"
-#include "cache_lifecycle/cu_poly_table_cache.h"
+#include "kernels/cu_branched_polynomial.cuh"
 #include "../../shared/branched_polynomial.h"
-#include "../../shared/preparation/polynomial_sig_kernel/branched_polynomial_tables.h"
-#include <algorithm>
-#include <type_traits>
 
-struct BranchedPolyTableTag {};
-static CudaPolyTableCache<BranchedPolyTableTag> branched_poly_table_cache_;
-
-template<typename T>
-static const T* get_branched_poly_tables_(uint64_t order) {
-	return branched_poly_table_cache_.get_or_build<T>(order, [](uint64_t table_order) {
-		const BranchedPolynomialTables<T> prepared(table_order);
-		return prepared.data;
-	});
+DeviceWorkspacePool<CudaBatchWorkspaceSlot>& branched_poly_workspaces() {
+    static DeviceWorkspacePool<CudaBatchWorkspaceSlot> workspaces;
+    return workspaces;
 }
 
 void release_branched_sig_kernel_poly_state() {
-	branched_poly_table_cache_.release();
+    branched_poly_workspaces().release();
 }
-
 
 namespace {
-template<typename T> struct CudaPolyOps {
-    T* reduction;
-    __device__ static uint64_t index() { return threadIdx.x; }
-    __device__ static uint64_t stride() { return blockDim.x; }
-    __device__ static void sync() { __syncthreads(); }
-    __device__ static void exp(T* values, uint64_t count) {
-        for (uint64_t k = index(); k < count; k += stride()) values[k] = ::exp(values[k]);
-    }
-    __device__ static void exp_grid(const T* cells, T* out, uint64_t nx, uint64_t ny) {
-        for (uint64_t k = index(); k < (nx+1)*(ny+1); k += stride()) {
-            const uint64_t i = k/(ny+1), j = k%(ny+1);
-            out[k] = i && j ? ::exp(cells[(i-1)*ny+j-1]) : T(1);
-        }
-    }
-    __device__ static void exp_grid_backprop(T* cells, const T* derivs, uint64_t nx, uint64_t ny) {
-        for (uint64_t k = index(); k < nx*ny; k += stride())
-            cells[k] = ::exp(cells[k])*derivs[(k/ny+1)*(ny+1)+k%ny+1];
-    }
-    __device__ T sum(T val) {
-        reduction[threadIdx.x] = val; sync();
-        for (unsigned s = blockDim.x/2; s; s >>= 1) {
-            if (threadIdx.x < s) reduction[threadIdx.x] += reduction[threadIdx.x+s];
-            sync();
-        }
-        return reduction[0];
-    }
-    __device__ void integrate_x(const T* src, T* dst, uint64_t nx, uint64_t width,
-                                uint64_t q, const T* A, const T* w, bool transpose) {
-        for (uint64_t j = index(); j < width; j += stride()) {
-            T prefix = 0;
-            for (uint64_t k = 0; k < nx; ++k) {
-                const auto i = transpose ? nx-1-k : k;
-                for (uint64_t a = 0; a < q; ++a) {
-                    T val = (transpose ? w[a] : T(1))*prefix;
-                    for (uint64_t b = 0; b < q; ++b)
-                        val += (transpose ? A[b*q+a] : A[a*q+b])*src[(i*q+b)*width+j];
-                    dst[(i*q+a)*width+j] = val;
-                }
-                for (uint64_t b = 0; b < q; ++b)
-                    prefix += (transpose ? T(1) : w[b])*src[(i*q+b)*width+j];
+// One block owns each pair and keeps three diagonals of W in double precision.
+template<class T>
+__device__ bool poly_pair(const T* gram, T* out, T* state, double* work,
+                          BranchedPolyDims d, bool grid, int* status) {
+    const bool transpose = d.rows < d.cols;
+    const uint64_t rows = transpose ? d.cols : d.rows;
+    const uint64_t cols = transpose ? d.rows : d.cols;
+    for (uint64_t s = 0; s < rows+cols-1; ++s) {
+        int error = 0;
+        double* w = work+(s%3)*cols;
+        const double* prev = work+((s+2)%3)*cols;
+        const double* prev2 = work+((s+1)%3)*cols;
+        const uint64_t first = s < rows ? 0 : s-rows+1;
+        const uint64_t last = s < cols ? s : cols-1;
+        for (uint64_t j = first+threadIdx.x; j <= last; j += blockDim.x) {
+            const uint64_t i = s-j;
+            const uint64_t x = transpose ? j : i, y = transpose ? i : j;
+            double val = 1.;
+            if (i && j) {
+                const double delta = gram[(x-1)*(d.cols-1)+y-1];
+                if (!isfinite(delta)) error |= 1;
+                val = fma(prev[j-1], prev[j], -.5*delta)/prev2[j-1];
+                if (!(val > 0.) || !isfinite(val)) error |= 4;
+            }
+            w[j] = val;
+            const uint64_t k = x*d.cols+y;
+            if (state) state[k] = T(val);
+            if (out && (grid || k == d.vertices-1)) {
+                const T result = T(1./val/val);
+                out[grid ? k : 0] = result;
+                if (!isfinite(result)) error |= 8;
             }
         }
-        sync();
+        if (__syncthreads_or(error)) {
+            if (error) atomicOr(status, error);
+            return false;
+        }
     }
-    __device__ void integrate_y(const T* src, T* dst, uint64_t height, uint64_t ny,
-                                uint64_t q, const T* A, const T* w, bool transpose) {
-        const uint64_t width = ny*q;
-        for (uint64_t i = index(); i < height; i += stride()) {
-            T prefix = 0;
-            for (uint64_t k = 0; k < ny; ++k) {
-                const auto j = transpose ? ny-1-k : k;
-                for (uint64_t a = 0; a < q; ++a) {
-                    T val = (transpose ? w[a] : T(1))*prefix;
-                    for (uint64_t b = 0; b < q; ++b)
-                        val += (transpose ? A[b*q+a] : A[a*q+b])*src[i*width+j*q+b];
-                    dst[i*width+j*q+a] = val;
-                }
-                for (uint64_t b = 0; b < q; ++b)
-                    prefix += (transpose ? T(1) : w[b])*src[i*width+j*q+b];
-            }
-        }
-        sync();
+    return true;
+}
+
+template<class T>
+__global__ void forward_kernel(const T* gram, T* out, T* state, double* work,
+                               BranchedPolyDims d, bool grid, uint64_t elements,
+                               int* status, uint64_t offset, uint64_t count) {
+    const uint64_t local = cuda_batch_index();
+    if (local >= count) return;
+    const uint64_t b = local+offset;
+    extern __shared__ double ring[];
+    poly_pair(gram+b*d.cells, out+b*d.output,
+               state ? state+b*d.vertices : nullptr, elements ? work+local*elements : ring,
+               d, grid, status);
+}
+
+// Pack the optional forward state in the double-aligned workspace.
+template<class T>
+__host__ __device__ uint64_t state_words(BranchedPolyDims d) {
+    return (d.vertices*sizeof(T)+sizeof(double)-1)/sizeof(double);
+}
+
+template<class T>
+__global__ void backward_kernel(const T* gram, T* grad, const T* derivs,
+                                const T* state, double* work, BranchedPolyDims d,
+                                bool grid, uint64_t elements, int* status,
+                                uint64_t offset, uint64_t count) {
+    const uint64_t local = cuda_batch_index();
+    if (local >= count) return;
+    const uint64_t b = local+offset;
+    extern __shared__ double ring[];
+    const bool short_rows = d.rows < d.cols;
+    const uint64_t width = short_rows ? d.rows : d.cols;
+    double* scratch = work+local*elements;
+    T* recomputed = reinterpret_cast<T*>(scratch);
+    const uint64_t saved = state ? 0 : state_words<T>(d);
+    double* row = elements > saved ? scratch+saved : ring;
+    const T* w = state ? state+b*d.vertices : recomputed;
+    if (!state && !poly_pair(gram+b*d.cells, static_cast<T*>(nullptr), recomputed, row, d, false, status))
+        return;
+
+    bool invalid = false;
+    for (uint64_t k = threadIdx.x; k < d.vertices; k += blockDim.x)
+        invalid |= !(w[k] > 0) || !isfinite(w[k]);
+    for (uint64_t i = threadIdx.x; i < d.rows; i += blockDim.x)
+        invalid |= w[i*d.cols] != T(1);
+    for (uint64_t j = threadIdx.x; j < d.cols; j += blockDim.x)
+        invalid |= w[j] != T(1);
+    if (__syncthreads_or(invalid)) {
+        if (!threadIdx.x) atomicOr(status, 16);
+        return;
     }
-    __device__ void prefix(T* values, uint64_t nx, uint64_t ny, bool reverse) {
-        for (uint64_t j = index(); j < ny; j += stride()) {
-            T val = 0;
-            for (uint64_t k = 0; k < nx; ++k) {
-                const auto i = reverse ? nx-1-k : k;
-                val += values[i*ny+j]; values[i*ny+j] = val;
-            }
+
+    const T* seed = derivs+b*d.output;
+    for (uint64_t s = d.rows+d.cols-1; s-- > 2;) {
+        double* current = row+(s%3)*width;
+        const double* next = row+((s+1)%3)*width;
+        const double* next2 = row+((s+2)%3)*width;
+        const uint64_t first = s < d.rows ? 1 : s-d.rows+1;
+        const uint64_t last = s-1 < d.cols ? s-1 : d.cols-1;
+        for (uint64_t j = first+threadIdx.x; j <= last; j += blockDim.x) {
+            const uint64_t i = s-j, k = i*d.cols+j;
+            // Index each diagonal along the shorter axis.
+            const uint64_t q = short_rows ? i : j;
+            const double down = i+1 < d.rows ? next[short_rows ? q+1 : q] : 0.;
+            const double right = j+1 < d.cols ? next[short_rows ? q : q+1] : 0.;
+            const double diagonal = i+1 < d.rows && j+1 < d.cols ? next2[q+1] : 0.;
+            const double v = grid ? seed[k] : (k == d.vertices-1 ? seed[0] : 0.);
+            const double g = branched_poly_gradient(w, v, down, right, diagonal, i, j, d.rows, d.cols);
+            current[q] = g;
+            grad[b*d.cells+(i-1)*(d.cols-1)+j-1] = T(g);
         }
-        sync();
-        for (uint64_t i = index(); i < nx; i += stride()) {
-            T val = 0;
-            for (uint64_t k = 0; k < ny; ++k) {
-                const auto j = reverse ? ny-1-k : k;
-                val += values[i*ny+j]; values[i*ny+j] = val;
-            }
-        }
-        sync();
+        __syncthreads();
+    }
+}
+
+// Reuse the increments of narrow linear paths across all root trials.
+// Other kernels supply a dense matrix of feature increment inner products.
+template<class T, bool Linear>
+struct SelfIncrements {
+    const T* values;
+    uint64_t stride;
+
+    __device__ double operator()(uint64_t i, uint64_t j) const {
+        if constexpr (!Linear) return values[i*stride+j];
+        double value = 0.;
+        for (uint64_t k = 0; k < stride; ++k)
+            value += double(values[i*stride+k])*values[j*stride+k];
+        return value;
     }
 };
-template<typename T>
-__global__ void forward_kernel(const T* gram, T* out, T* state, T* storage,
-                               BranchedPolyDims d, uint64_t depth, bool grid,
-                               const T* tables, uint64_t offset, uint64_t count) {
-    const auto local = cuda_batch_index();
+
+// Traverse the lower triangle by antidiagonals. Thread zero owns every
+// diagonal vertex, including the first maximising prefix in case of ties.
+template<class T, bool Linear>
+__global__ void scale_kernel(const T* gram, T* fit, uint64_t n, uint64_t stride, double* work, uint64_t elements,
+                             int* status, uint64_t offset, uint64_t count) {
+    const uint64_t local = cuda_batch_index();
     if (local >= count) return;
-    const auto b = local + offset;
-    __shared__ T reduction[256];
-    BranchedPolyWorkspace<T> work(storage+local*d.scratch, d);
-    branched_poly_forward_pair(gram+b*d.cells, out+b*d.output,
-        state ? state+b*d.state : nullptr, work, d, depth, tables, grid, CudaPolyOps<T>{reduction});
+    const uint64_t b = local+offset, width = n+1;
+    extern __shared__ double ring[];
+    double* row = elements ? work+local*elements : ring;
+    const SelfIncrements<T, Linear> g{n ? gram+b*n*stride : nullptr, stride};
+    BranchedScaleSearch root;
+    if (!threadIdx.x) {
+        double largest = 0.;
+        for (uint64_t i = 0; i < n; ++i) largest = fmax(largest, g(i,i));
+        if (largest > 1.) root.a = root.hi = fmin(1., 2.*sqrt(log(4.)/largest));
+        row[0] = root.a;
+    }
+    __syncthreads();
+    double a = row[0];
+    __syncthreads();
+    while (true) {
+        double w = 1.;
+        uint64_t active = 0;
+        const double h = -.5*a*a;
+        for (uint64_t s = 0; s <= 2*n; ++s) {
+            double* current = row+(s%3)*width;
+            const double* previous = row+((s+2)%3)*width;
+            const double* corner = row+((s+1)%3)*width;
+            const uint64_t first = s > n ? s-n : 0;
+            bool invalid = false;
+            for (uint64_t k = threadIdx.x; k <= s/2-first; k += blockDim.x) {
+                const uint64_t j = s/2-k, i = s-j;
+                double v = 1.;
+                if (j) {
+                    const double up = previous[i == j ? j-1 : j];
+                    const double delta = g(i-1,j-1);
+                    if (!isfinite(delta)) atomicOr(status, 1);
+                    v = fma(previous[j-1], up, h*delta)/corner[j-1];
+                    invalid |= !(v > 0.) || !isfinite(v);
+                }
+                current[j] = v;
+                if (i == j && v < w) { w = v; active = i; }
+            }
+            if (__syncthreads_or(invalid)) { w = 0.; break; }
+        }
+        if (!threadIdx.x) {
+            const bool done = root.update(w, sizeof(T) == 4 ? 1.e-8 : 2.e-13);
+            if (done) {
+                if (!root.a) atomicOr(status, 2);
+                fit[2*b] = T(root.a);
+                fit[2*b+1] = T(active);
+            }
+            row[0] = done ? 0. : root.a;
+        }
+        __syncthreads();
+        a = row[0];
+        __syncthreads();
+        if (!a) return;
+    }
 }
 
-template<typename T>
-__global__ void backprop_kernel(const T* gram, T* grad, const T* derivs,
-                                const T* state, T* storage, BranchedPolyDims d,
-                                uint64_t depth, bool grid, const T* tables, uint64_t row_elements,
-                                uint64_t offset, uint64_t count) {
-    const auto local = cuda_batch_index();
-    if (local >= count) return;
-    const auto b = local + offset;
-    __shared__ T reduction[256];
-    BranchedPolyWorkspace<T> work(storage+local*row_elements, d);
-    branched_poly_backprop_pair(gram+b*d.cells, grad+b*d.cells, derivs+b*d.output,
-        state ? state+b*d.state : nullptr, work, d, depth, tables, grid, CudaPolyOps<T>{reduction});
-}
-
-template<typename T>
-void forward(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim,
-             uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid) {
-    const BranchedPolyDims d(l1, l2, depth, order, grid, batch, dim);
+template<bool Linear, class T>
+void fit_scales(const T* gram, T* fit, uint64_t batch, uint64_t n, uint64_t stride, cudaStream_t stream) {
+    const BranchedPolyDims dims(n+1, n+1, false, batch, 1);
     if (!batch) return;
-    if (!out) throw std::invalid_argument("branched polynomial kernel output pointer must not be null");
-    if (d.cells && !gram) throw std::invalid_argument("branched polynomial kernel gram pointer must not be null");
-    if (depth <= 1 || !d.cells) {
-        int error;
-        if constexpr (std::is_same_v<T, float>)
-            error = branched_sig_kernel_cuda_f(gram, out, batch, dim, l1, l2, depth, 0, 0, grid);
-        else
-            error = branched_sig_kernel_cuda_d(gram, out, batch, dim, l1, l2, depth, 0, 0, grid);
-        if (error) throw std::runtime_error(get_pysiglib_last_error());
-        return;
-    }
-    CudaBatchWorkspace<T> work(batch, d.scratch, "branched polynomial kernel");
-    const T* tables = get_branched_poly_tables_<T>(order);
-    for (uint64_t offset = 0; offset < batch;) {
-        const auto count = std::min<uint64_t>(work.capacity(), batch-offset);
-        const auto chunk = make_cuda_batch_grid_chunk(1, count, 0);
-        forward_kernel<T><<<chunk.grid, 256>>>(gram, out, state,
-            work.get(), d, depth, grid, tables, offset, chunk.size);
-        offset += chunk.size;
-    }
-    check_cuda_kernel_launch();
+    if (!fit || (n && !gram)) throw std::invalid_argument("null branched scale buffer");
+    if (Linear && !stride) throw std::invalid_argument("linear dimension must be positive");
+    branched_poly_mul(branched_poly_mul(n, batch), branched_poly_mul(stride, sizeof(T)));
+    run_branched_poly(scale_kernel<T, Linear>, batch, dims.rows, 3*dims.rows, 0, stream,
+        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+            scale_kernel<T, Linear><<<chunk.grid, threads, shared, stream>>>(
+                gram, fit, n, stride, work, elements, status, chunk.offset, chunk.size);
+        });
 }
 
-template<typename T>
-void backprop(const T* gram, T* grad, const T* derivs, const T* state,
-              uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2,
-              uint64_t depth, uint64_t order, bool grid) {
-    const BranchedPolyDims d(l1, l2, depth, order, grid, batch, dim);
+template<class T>
+void forward(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim,
+             uint64_t l1, uint64_t l2, bool grid, cudaStream_t stream) {
+    const BranchedPolyDims d(l1, l2, grid, batch, dim);
+    if (!batch) return;
+    if (!out || (d.cells && !gram)) throw std::invalid_argument("null branched polynomial kernel buffer");
+    const uint64_t width = std::min(l1, l2);
+    run_branched_poly(forward_kernel<T>, batch, width, 3*width, 0, stream,
+        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+            forward_kernel<<<chunk.grid, threads, shared, stream>>>(
+                gram, out, state, work, d, grid, elements, status, chunk.offset, chunk.size);
+        });
+}
+
+template<class T>
+void backward(const T* gram, T* grad, const T* derivs, const T* state,
+              uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, cudaStream_t stream) {
+    const BranchedPolyDims d(l1, l2, grid, batch, dim);
     if (!batch || !d.cells) return;
-    if (!gram) throw std::invalid_argument("branched polynomial kernel gram pointer must not be null");
-    if (!grad) throw std::invalid_argument("branched polynomial kernel gram derivative pointer must not be null");
-    if (!derivs) throw std::invalid_argument("branched polynomial kernel output derivative pointer must not be null");
-    if (depth <= 1) {
-        int error;
-        if constexpr (std::is_same_v<T, float>)
-            error = branched_sig_kernel_backprop_cuda_f(gram, grad, derivs, nullptr, batch, dim, l1, l2, depth, 0, 0, grid);
-        else
-            error = branched_sig_kernel_backprop_cuda_d(gram, grad, derivs, nullptr, batch, dim, l1, l2, depth, 0, 0, grid);
-        if (error) throw std::runtime_error(get_pysiglib_last_error());
-        return;
-    }
-    const auto elements = branched_poly_add(d.scratch, state ? 0 : d.state);
-    CudaBatchWorkspace<T> work(batch, elements, "branched polynomial kernel backprop");
-    const T* tables = get_branched_poly_tables_<T>(order);
-    for (uint64_t offset = 0; offset < batch;) {
-        const auto count = std::min<uint64_t>(work.capacity(), batch-offset);
-        const auto chunk = make_cuda_batch_grid_chunk(1, count, 0);
-        backprop_kernel<T><<<chunk.grid, 256>>>(gram, grad, derivs, state,
-            work.get(), d, depth, grid, tables, elements, offset, chunk.size);
-        offset += chunk.size;
-    }
-    check_cuda_kernel_launch();
+    if (!gram || !derivs || !grad) throw std::invalid_argument("null branched polynomial kernel backward buffer");
+    const uint64_t width = std::min(l1, l2);
+    run_branched_poly(backward_kernel<T>, batch, width, 3*width, state ? 0 : state_words<T>(d), stream,
+        [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+            backward_kernel<<<chunk.grid, threads, shared, stream>>>(
+                gram, grad, derivs, state, work, d, grid, elements, status, chunk.offset, chunk.size);
+        });
 }
+} // namespace
+
+#define POLY_API(T, suffix) \
+extern "C" CUSIG_API int branched_sig_kernel_polynomial_scale_cuda_##suffix( \
+    const T* gram, T* fit, uint64_t batch, uint64_t n, void* stream) noexcept { \
+    CUDA_SAFE_CALL(fit_scales<false>(gram, fit, batch, n, n, static_cast<cudaStream_t>(stream))); \
+} \
+extern "C" CUSIG_API int branched_sig_kernel_polynomial_scale_linear_cuda_##suffix( \
+    const T* increments, T* fit, uint64_t batch, uint64_t n, uint64_t dim, void* stream) noexcept { \
+    CUDA_SAFE_CALL(fit_scales<true>(increments, fit, batch, n, dim, static_cast<cudaStream_t>(stream))); \
+} \
+extern "C" CUSIG_API int branched_sig_kernel_polynomial_cuda_##suffix( \
+    const T* gram, T* out, T* state, uint64_t batch, uint64_t dim, \
+    uint64_t l1, uint64_t l2, bool grid, void* stream) noexcept { \
+    CUDA_SAFE_CALL(forward(gram, out, state, batch, dim, l1, l2, grid, static_cast<cudaStream_t>(stream))); \
+} \
+extern "C" CUSIG_API int branched_sig_kernel_polynomial_backprop_cuda_##suffix( \
+    const T* gram, T* grad, const T* derivs, const T* state, uint64_t batch, \
+    uint64_t dim, uint64_t l1, uint64_t l2, bool grid, void* stream) noexcept { \
+    CUDA_SAFE_CALL(backward(gram, grad, derivs, state, batch, dim, l1, l2, grid, static_cast<cudaStream_t>(stream))); \
 }
-extern "C" CUSIG_API int branched_sig_kernel_poly_cuda_f(const float* gram, float* out, float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid) noexcept {
-    CUDA_SAFE_CALL(forward<float>(gram, out, state, batch, dim, l1, l2, depth, order, grid));
-}
-extern "C" CUSIG_API int branched_sig_kernel_poly_backprop_cuda_f(const float* gram, float* grad, const float* derivs, const float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid) noexcept {
-    CUDA_SAFE_CALL(backprop<float>(gram, grad, derivs, state, batch, dim, l1, l2, depth, order, grid));
-}
-extern "C" CUSIG_API int branched_sig_kernel_poly_cuda_d(const double* gram, double* out, double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid) noexcept {
-    CUDA_SAFE_CALL(forward<double>(gram, out, state, batch, dim, l1, l2, depth, order, grid));
-}
-extern "C" CUSIG_API int branched_sig_kernel_poly_backprop_cuda_d(const double* gram, double* grad, const double* derivs, const double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid) noexcept {
-    CUDA_SAFE_CALL(backprop<double>(gram, grad, derivs, state, batch, dim, l1, l2, depth, order, grid));
-}
+POLY_API(float, f)
+POLY_API(double, d)
+#undef POLY_API

@@ -172,6 +172,25 @@ def test_branched_sig_kernel_gram_symmetric_grid(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_self_gram_asymmetric_refinement(device):
+    path = _as_torch(2 * _path((3, 5, 2), 17), device)
+    options = dict(depth=3, dyadic_order=(2, 0))
+    actual = pysiglib.branched_sig_kernel_gram(path, path, **options)
+    expected = pysiglib.branched_sig_kernel_gram(path, path.clone(), **options)
+    assert not torch.allclose(expected, expected.T, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_branched_stack_dtype_validation(device):
+    path = _as_torch(_path((2, 5, 2), 12), device)
+    stack = torch.ones((2, 3, 5, 5), device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="k_stack, path1 and path2 must have the same dtype"):
+        pysiglib.branched_sig_kernel_backprop(
+            path.new_ones(2), path, path, 2, 0, k_stack=stack)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_branched_sig_kernel_normalize_self(device):
     path = _as_torch(_path((3, 5, 2), 10), device)
 

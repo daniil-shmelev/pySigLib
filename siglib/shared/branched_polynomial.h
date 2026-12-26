@@ -20,11 +20,36 @@
 #include <limits>
 #include <stdexcept>
 
+// For the full BCK equation K = exp(V K), W = K^(-1/2) is bilinear on
+// every pair of piecewise linear segments. Its vertex determinant is
+// W00*W11 - W10*W01 = -Delta/2.
+// Fit each signed self grid before evaluating any cross pairs.
+// See benchmarks/branched_normalization/normalization.tex.
+
+// Solve min_i W_ii(a) = (4 - 3a^2)^(-1/2) by bracketed interpolation.
+// A failed trial (w = 0) lies above the root. At an admissible scale
+// every displacement is bounded by sqrt(log 4) at the first level.
+struct BranchedScaleSearch {
+    double lo = 0., hi = 1., flo = .5, fhi = 0., a = 1.;
+    int trials = 0;
+
 #ifdef __CUDACC__
-#define BSK_DEVICE __device__
-#else
-#define BSK_DEVICE
+    __host__ __device__
 #endif
+    bool update(double w, double tolerance) {
+        const double f = w - 1./sqrt(4.-3.*a*a);
+        if (w > 0. && (fabs(f) < tolerance || hi-lo < 8.e-15*a)) return true;
+        if (++trials >= 96) {
+            a = 0.;
+            return true;
+        }
+        if (f > 0.) { lo = a; flo = f; }
+        else { hi = a; fhi = f; }
+        const double t = flo/(flo-fhi);
+        a = lo+(hi-lo)*fmin(.95, fmax(.05, t));
+        return false;
+    }
+};
 
 inline uint64_t branched_poly_mul(uint64_t a, uint64_t b) {
     if (b && a > std::numeric_limits<size_t>::max() / b)
@@ -32,178 +57,48 @@ inline uint64_t branched_poly_mul(uint64_t a, uint64_t b) {
     return a * b;
 }
 
-inline uint64_t branched_poly_add(uint64_t a, uint64_t b) {
-    if (a > std::numeric_limits<size_t>::max() - b)
-        throw std::invalid_argument("branched polynomial kernel workspace overflows");
-    return a + b;
-}
-
 struct BranchedPolyDims {
-    uint64_t nx, ny, q, height, width, nodes, cells, state, scratch, output;
-    BranchedPolyDims(uint64_t length1, uint64_t length2, uint64_t depth,
-                    uint64_t order, bool grid, uint64_t batch, uint64_t dimension) {
-        if (!length1 || !length2)
-            throw std::invalid_argument("branched polynomial kernel paths must have length >= 1");
-        if (!dimension)
-            throw std::invalid_argument("branched polynomial kernel dimension must be positive");
-        if (order > 64)
-            throw std::invalid_argument("branched polynomial kernel order must be between 0 and 64");
-        nx = length1 - 1;
-        ny = length2 - 1;
-        q = order + 1;
-        height = branched_poly_mul(nx, q);
-        width = branched_poly_mul(ny, q);
-        cells = branched_poly_mul(nx, ny);
-        nodes = branched_poly_mul(height, width);
-        state = depth > 1 ? branched_poly_mul(depth, nodes) : 0;
-        output = grid ? branched_poly_mul(length1, length2) : 1;
-        scratch = branched_poly_add(branched_poly_mul(3, nodes), branched_poly_add(cells, width));
-        branched_poly_mul(batch, branched_poly_mul(state, sizeof(double)));
-        branched_poly_mul(batch, branched_poly_mul(output, sizeof(double)));
-        branched_poly_mul(scratch, sizeof(double));
+    uint64_t rows, cols, cells, vertices, output;
+    BranchedPolyDims(uint64_t length1, uint64_t length2, bool grid,
+                      uint64_t batch, uint64_t dimension)
+        : rows(length1), cols(length2) {
+        if (!rows || !cols || !dimension)
+            throw std::invalid_argument("branched polynomial kernel path lengths and dimension must be positive");
+        cells = branched_poly_mul(rows - 1, cols - 1);
+        vertices = branched_poly_mul(rows, cols);
+        output = grid ? vertices : 1;
+        branched_poly_mul(batch, branched_poly_mul(vertices, sizeof(double)));
+        branched_poly_mul(vertices, 8 * sizeof(double));
     }
 };
 
-// The first three regions hold nodal values and separable-integration scratch.
-// CPU integration also uses a column-prefix buffer. A reverse call without
-// saved state appends the depth stack after scratch; forward never accesses it.
-template<typename T>
-struct BranchedPolyWorkspace {
-    T* values;
-    T* next_values;
-    T* integrated;
-    T* cell_integrals;
-    T* column_prefix;
-    T* recomputed_state;
-
-    BSK_DEVICE BranchedPolyWorkspace(T* data, const BranchedPolyDims& d)
-        : values(data), next_values(data + d.nodes), integrated(data + 2*d.nodes),
-          cell_integrals(data + 3*d.nodes), column_prefix(cell_integrals + d.cells),
-          recomputed_state(data + d.scratch) {}
-};
-
-// Evaluate K_0,...,K_(depth-1), optionally retaining every depth for reverse.
-// Ops supplies serial CPU loops or cooperative CUDA block operations.
-template<typename T, class Ops>
-BSK_DEVICE const T* branched_poly_depths(
-    const T* gram, T* state, BranchedPolyWorkspace<T>& work,
-    const BranchedPolyDims& d, uint64_t depth, const T* tables, Ops ops
-) {
-    const T* weights = tables + d.q*d.q;
-    T* initial = state ? state : work.values;
-    for (uint64_t k = ops.index(); k < d.nodes; k += ops.stride()) initial[k] = T(1);
-    ops.sync();
-    const T* previous = initial;
-    for (uint64_t m = 1; m < depth; ++m) {
-        T* current = state ? state + m*d.nodes
-                           : (previous == work.values ? work.next_values : work.values);
-        for (uint64_t k = ops.index(); k < d.nodes; k += ops.stride())
-            current[k] = gram[(k/d.width/d.q)*d.ny + (k%d.width)/d.q]*previous[k];
-        ops.sync();
-        ops.integrate_x(current, work.integrated, d.nx, d.width, d.q, tables, weights, false);
-        ops.integrate_y(work.integrated, current, d.height, d.ny, d.q, tables, weights, false);
-        ops.exp(current, d.nodes);
-        ops.sync();
-        previous = current;
-    }
-    return previous;
+inline void branched_poly_check_status(int status) {
+    if (status & 1)
+        throw std::invalid_argument("branched polynomial kernel requires finite static-kernel increments");
+    if (status & 2)
+        throw std::invalid_argument("branched polynomial kernel could not fit a positive scale to the self increments");
+    if (status & 4)
+        throw std::invalid_argument("branched polynomial kernel encountered a nonpositive or nonfinite transformed value, check the static kernel or use float64");
+    if (status & 8)
+        throw std::invalid_argument("branched polynomial kernel output overflow, try float64");
+    if (status & 16)
+        throw std::invalid_argument("invalid branched polynomial kernel state: expected positive finite vertices and unit boundary values from a matching forward call");
 }
 
-// Whole-cell quadrature at the final depth. The returned sum is local to each
-// worker; scalar output reduces it, whereas grid output uses a 2D prefix sum.
-template<typename T, class Ops>
-BSK_DEVICE T branched_poly_integrate_cells(
-    const T* gram, const T* previous, T* cells,
-    const BranchedPolyDims& d, const T* weights, Ops ops
-) {
-    T local = 0;
-    for (uint64_t k = ops.index(); k < d.cells; k += ops.stride()) {
-        const uint64_t i = k/d.ny, j = k%d.ny;
-        T integral = 0;
-        for (uint64_t r = 0; r < d.q; ++r)
-            for (uint64_t s = 0; s < d.q; ++s)
-                integral += weights[r]*weights[s]*previous[(i*d.q+r)*d.width+j*d.q+s];
-        cells[k] = gram[k]*integral;
-        local += cells[k];
-    }
-    ops.sync();
-    return local;
+// G[i,j] = dL/dDelta[i-1,j-1] = -(dL/dW[i,j]) / (2 W[i-1,j-1]).
+// Substituting G into the reverse determinant rule cancels the three
+// neighbouring denominators. Only the next row or two diagonals are needed.
+template<class T>
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline double branched_poly_gradient(const T* w, double seed, double down, double right,
+                                      double diagonal, uint64_t i, uint64_t j,
+                                      uint64_t rows, uint64_t cols) {
+    const uint64_t k = i*cols+j;
+    double g = seed == 0. ? 0. : seed/w[k]/w[k]/w[k];
+    if (i+1 < rows) g += down*w[k+cols-1];
+    if (j+1 < cols) g += right*w[k-cols+1];
+    if (i+1 < rows && j+1 < cols) g -= diagonal*w[k+cols+1];
+    return g/w[k-cols-1];
 }
-
-template<typename T, class Ops>
-BSK_DEVICE void branched_poly_forward_pair(
-    const T* gram, T* out, T* state, BranchedPolyWorkspace<T>& work,
-    const BranchedPolyDims& d, uint64_t depth, const T* tables, bool grid, Ops ops
-) {
-    const T* previous = branched_poly_depths(gram, state, work, d, depth, tables, ops);
-    const T local = branched_poly_integrate_cells(
-        gram, previous, work.cell_integrals, d, tables + d.q*d.q, ops);
-    if (grid) {
-        ops.prefix(work.cell_integrals, d.nx, d.ny, false);
-        ops.exp_grid(work.cell_integrals, out, d.nx, d.ny);
-    } else {
-        const T value = exp(ops.sum(local));
-        if (ops.index() == 0) *out = value;
-    }
-}
-
-template<typename T, class Ops>
-BSK_DEVICE void branched_poly_backprop_pair(
-    const T* gram, T* grad, const T* derivs, const T* state,
-    BranchedPolyWorkspace<T>& work, const BranchedPolyDims& d,
-    uint64_t depth, const T* tables, bool grid, Ops ops
-) {
-    if (!state) {
-        branched_poly_depths(gram, work.recomputed_state, work, d, depth, tables, ops);
-        state = work.recomputed_state;
-    }
-    const T* weights = tables + d.q*d.q;
-    const T* previous = state + (depth-1)*d.nodes;
-    T* cells = work.cell_integrals;
-    T* adjoint = work.values; // Forward scratch is free once the depth stack exists.
-    const T local = branched_poly_integrate_cells(gram, previous, cells, d, weights, ops);
-    if (grid) {
-        ops.prefix(cells, d.nx, d.ny, false);
-        ops.exp_grid_backprop(cells, derivs, d.nx, d.ny);
-        ops.sync();
-        ops.prefix(cells, d.nx, d.ny, true);
-    } else {
-        const T seed = exp(ops.sum(local))*(*derivs);
-        for (uint64_t k = ops.index(); k < d.cells; k += ops.stride()) cells[k] = seed;
-    }
-    ops.sync();
-    for (uint64_t k = ops.index(); k < d.cells; k += ops.stride()) {
-        const uint64_t i = k/d.ny, j = k%d.ny;
-        T value = 0;
-        for (uint64_t r = 0; r < d.q; ++r)
-            for (uint64_t s = 0; s < d.q; ++s) {
-                const uint64_t v = (i*d.q+r)*d.width+j*d.q+s;
-                const T seed = cells[k]*weights[r]*weights[s];
-                value += seed*previous[v];
-                adjoint[v] = seed*gram[k];
-            }
-        grad[k] = value;
-    }
-    ops.sync();
-    for (uint64_t m = depth-1; m > 0; --m) {
-        const T* current = state + m*d.nodes;
-        previous = current - d.nodes;
-        for (uint64_t k = ops.index(); k < d.nodes; k += ops.stride()) adjoint[k] *= current[k];
-        ops.sync();
-        ops.integrate_y(adjoint, work.integrated, d.height, d.ny, d.q, tables, weights, true);
-        ops.integrate_x(work.integrated, adjoint, d.nx, d.width, d.q, tables, weights, true);
-        for (uint64_t k = ops.index(); k < d.cells; k += ops.stride()) {
-            const uint64_t i = k/d.ny, j = k%d.ny;
-            T value = 0;
-            for (uint64_t r = 0; r < d.q; ++r)
-                for (uint64_t s = 0; s < d.q; ++s) {
-                    const uint64_t v = (i*d.q+r)*d.width+j*d.q+s;
-                    value += adjoint[v]*previous[v];
-                    adjoint[v] *= gram[k];
-                }
-            grad[k] += value;
-        }
-        ops.sync();
-    }
-}
-#undef BSK_DEVICE

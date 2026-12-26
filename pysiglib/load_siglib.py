@@ -20,7 +20,7 @@ import sys
 import platform
 import ctypes
 import warnings
-from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, POINTER
+from ctypes import c_char_p, c_float, c_double, c_int, c_uint64, c_bool, c_void_p, POINTER
 from collections.abc import Callable
 
 ######################################################
@@ -344,16 +344,49 @@ CPSIG_BRANCHED_SIG_KERNEL_BACKPROP = _bind_float_pair(
                c_uint64, c_uint64, c_uint64, c_bool, c_int),
 )
 
+CPSIG_BRANCHED_SIG_KERNEL_POLY_SCALE = _bind_float_pair(
+    CPSIG, "branched_sig_kernel_polynomial_scale",
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_int),
+)
+
+CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_SCALE = _bind_float_pair(
+    CPSIG, "branched_sig_kernel_polynomial_corrected_scale",
+    lambda T: (POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_int),
+)
+
+CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED = _bind_float_pair(
+    CPSIG, "branched_sig_kernel_polynomial_corrected",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_int),
+)
+
+CPSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_BACKPROP = _bind_float_pair(
+    CPSIG, "branched_sig_kernel_polynomial_corrected_backprop",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_int),
+)
+
 CPSIG_BRANCHED_SIG_KERNEL_POLY = _bind_float_pair(
-    CPSIG, "branched_sig_kernel_poly",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
-               c_uint64, c_bool, c_int),
+    CPSIG, "branched_sig_kernel_polynomial",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_int),
+)
+
+CPSIG_BRANCHED_SIG_KERNEL_POLY_PATHS = _bind_float_pair(
+    CPSIG, "branched_sig_kernel_polynomial_paths",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_int, T, POINTER(T), c_int),
+)
+
+CPSIG_BRANCHED_SIG_KERNEL_POLY_PATHS_BACKPROP = _bind_float_pair(
+    CPSIG, "branched_sig_kernel_polynomial_paths_backprop",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_int, T, POINTER(T), POINTER(T), c_int),
 )
 
 CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP = _bind_float_pair(
-    CPSIG, "branched_sig_kernel_poly_backprop",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64,
-               c_uint64, c_uint64, c_bool, c_int),
+    CPSIG, "branched_sig_kernel_polynomial_backprop",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_int),
 )
 
 CPSIG_BRANCHED_SIG = _bind_float_pair(
@@ -586,16 +619,42 @@ CUSIG_BRANCHED_SIG_KERNEL_BACKPROP = _bind_float_pair(
                c_uint64, c_uint64, c_uint64, c_bool),
 )
 
+CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE_LINEAR = _bind_float_pair(
+    CUSIG, "branched_sig_kernel_polynomial_scale_linear_cuda",
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_void_p),
+)
+
+CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE = _bind_float_pair(
+    CUSIG, "branched_sig_kernel_polynomial_scale_cuda",
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_void_p),
+)
+
+CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_SCALE = _bind_float_pair(
+    CUSIG, "branched_sig_kernel_polynomial_corrected_scale_cuda",
+    lambda T: (POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_void_p),
+)
+
+CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED = _bind_float_pair(
+    CUSIG, "branched_sig_kernel_polynomial_corrected_cuda",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_void_p),
+)
+
+CUSIG_BRANCHED_SIG_KERNEL_POLY_CORRECTED_BACKPROP = _bind_float_pair(
+    CUSIG, "branched_sig_kernel_polynomial_corrected_backprop_cuda",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T), POINTER(T),
+               c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_void_p),
+)
+
 CUSIG_BRANCHED_SIG_KERNEL_POLY = _bind_float_pair(
-    CUSIG, "branched_sig_kernel_poly_cuda",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
-               c_uint64, c_bool),
+    CUSIG, "branched_sig_kernel_polynomial_cuda",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_void_p),
 )
 
 CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP = _bind_float_pair(
-    CUSIG, "branched_sig_kernel_poly_backprop_cuda",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64,
-               c_uint64, c_uint64, c_bool),
+    CUSIG, "branched_sig_kernel_polynomial_backprop_cuda",
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_void_p),
 )
 
 CUSIG_BRANCHED_SIG = _bind_float_pair(

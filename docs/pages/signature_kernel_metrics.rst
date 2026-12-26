@@ -3,7 +3,7 @@ Signature Kernel Metrics
 
 Scoring rules and maximum mean discrepancy (MMD) computed with signature kernels.
 
-The branched variants use the depth-truncated BCK kernel and accept both finite-difference and polynomial solvers. As with the geometric metrics, use ``pysiglib.torch_api`` or ``pysiglib.jax_api`` when differentiating these quantities.
+The branched variants support the adaptively scaled infinite-depth BCK kernel with ``method="polynomial"`` and the depth-truncated finite-difference solver with ``depth`` and ``dyadic_order``. As with the geometric metrics, use ``pysiglib.torch_api`` or ``pysiglib.jax_api`` when differentiating these quantities.
 
 .. toctree::
    :titlesonly:

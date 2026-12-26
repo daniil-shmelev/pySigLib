@@ -7,6 +7,7 @@ add_library(pysiglib_jax_ffi_cpu SHARED
     ffi_log_sig.cc
     ffi_kernels.cc
     ffi_branched.cc
+    ffi_branched_polynomial.cc
 )
 target_compile_definitions(pysiglib_jax_ffi_cpu PRIVATE PYSIGLIB_JAX_WITH_CPU)
 
