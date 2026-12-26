@@ -1,0 +1,79 @@
+name: macOS Unit Tests
+
+on:
+  schedule:
+    # Run daily at 03:00 UTC if main has new commits since the last successful run.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    name: Check for new commits
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - name: Check whether main changed since last successful run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Manual dispatch; running macOS tests."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          last_sha=$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow macos_tests.yml \
+            --branch "$GITHUB_REF_NAME" \
+            --status success \
+            --limit 1 \
+            --json headSha \
+            --jq '.[0].headSha // ""')
+
+          if [ -n "$last_sha" ] && [ "$last_sha" = "$GITHUB_SHA" ]; then
+            echo "No new commits on $GITHUB_REF_NAME since last successful run ($last_sha); skipping macOS tests."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "HEAD ($GITHUB_SHA) differs from last successful run (${last_sha:-none}); running macOS tests."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: Test on macos-latest with Python 3.14
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install dependencies
+        run: python -m pip install 'jax>=0.9.1'
+
+      - name: Install package (with C++ unit tests)
+        run: python -m pip install "-Cbuild-dir=build_tests" "-Ccmake.define.PYSIGLIB_TESTS=ON" ".[test]"
+
+      - name: Run Python tests
+        run: pytest tests
+
+      - name: Run C++ unit tests
+        run: ctest --test-dir build_tests --output-on-failure -C Release
