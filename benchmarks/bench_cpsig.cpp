@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 // Suppress [[nodiscard]] warnings - we ignore status codes in hot loops.
@@ -793,94 +794,197 @@ static void BM_branched_sig_kernel_backprop(benchmark::State& state) {
 }
 BENCHMARK(BM_branched_sig_kernel_backprop)->Unit(benchmark::kMicrosecond);
 
+// The infinite-depth benchmarks run the same steps as the Python functions on
+// 16 pairs of paths with 31 segments in dimension 3: fit one scale per path,
+// then solve the pairs. The backward passes reuse the scales and the state of
+// the forward pass, and differentiate through the scales.
+constexpr uint64_t POLY_BATCH = 16, POLY_DIM = 3, POLY_LENGTH = 32, POLY_SEGMENTS = POLY_LENGTH - 1;
+
 template<typename T>
-static std::vector<T> branched_gram() {
-    // 16 pairs of paths with 31 segments
-    auto gram = random_data(16 * 31 * 31, 1);
-    for (auto& x : gram) x *= 0.01;
-    return { gram.begin(), gram.end() };
+struct PolyPairs {
+    std::vector<T> path[2], fit[2], gain, out, state;
+
+    PolyPairs() : gain(POLY_BATCH), out(POLY_BATCH), state(POLY_BATCH * POLY_LENGTH * POLY_LENGTH) {
+        for (int side = 0; side < 2; ++side) {
+            const auto steps = random_data(POLY_BATCH * POLY_LENGTH * POLY_DIM, side + 1);
+            path[side].assign(steps.size(), T(0));
+            fit[side].resize(2 * POLY_BATCH);
+            for (uint64_t k = 0; k < steps.size(); ++k)
+                if (k / POLY_DIM % POLY_LENGTH) path[side][k] = path[side][k - POLY_DIM] + T(0.1 * steps[k]);
+        }
+    }
+
+    void fit_scales(int side) {
+        std::vector<T> gram(POLY_BATCH * POLY_SEGMENTS * POLY_SEGMENTS), dx(POLY_SEGMENTS * POLY_DIM);
+        for (uint64_t b = 0; b < POLY_BATCH; ++b) {
+            const T* x = path[side].data() + b * POLY_LENGTH * POLY_DIM;
+            T* to = gram.data() + b * POLY_SEGMENTS * POLY_SEGMENTS;
+            for (uint64_t k = 0; k < dx.size(); ++k) dx[k] = x[k + POLY_DIM] - x[k];
+            for (uint64_t i = 0; i < POLY_SEGMENTS; ++i)
+                for (uint64_t j = 0; j < POLY_SEGMENTS; ++j)
+                    for (uint64_t c = 0; c < POLY_DIM; ++c)
+                        to[i * POLY_SEGMENTS + j] += dx[i * POLY_DIM + c] * dx[j * POLY_DIM + c];
+        }
+        int rc;
+        if constexpr (std::is_same_v<T, float>) rc = ::branched_sig_kernel_polynomial_scale_f(gram.data(), fit[side].data(), POLY_BATCH, POLY_SEGMENTS);
+        else rc = ::branched_sig_kernel_polynomial_scale_d(gram.data(), fit[side].data(), POLY_BATCH, POLY_SEGMENTS);
+        check(rc, "branched_sig_kernel_polynomial_scale");
+    }
+
+    void forward() {
+        fit_scales(0);
+        fit_scales(1);
+        for (uint64_t b = 0; b < POLY_BATCH; ++b) gain[b] = fit[0][2 * b] * fit[1][2 * b];
+        int rc;
+        if constexpr (std::is_same_v<T, float>) rc = ::branched_sig_kernel_polynomial_paths_f(path[0].data(), path[1].data(), out.data(), state.data(),
+            POLY_BATCH, POLY_DIM, POLY_LENGTH, POLY_LENGTH, false, 0, T(1), gain.data());
+        else rc = ::branched_sig_kernel_polynomial_paths_d(path[0].data(), path[1].data(), out.data(), state.data(),
+            POLY_BATCH, POLY_DIM, POLY_LENGTH, POLY_LENGTH, false, 0, T(1), gain.data());
+        check(rc, "branched_sig_kernel_polynomial_paths");
+    }
+};
+
+// dL/dpath = grad - pull / (self_pull + 6 a^2) self_grad, from 4 - 3 a^2 = K(a x, a x) at the active prefix.
+static void add_scale_gradient(std::vector<double>& grad, const std::vector<double>& pull, const std::vector<double>& fit,
+                               const std::vector<double>* self_grad, const std::vector<double>* self_pull) {
+    const uint64_t size = grad.size() / POLY_BATCH;
+    for (uint64_t b = 0; b < POLY_BATCH; ++b) {
+        const double a = fit[2 * b], ratio = pull[b] / (self_pull[0][b] + self_pull[1][b] + 6. * a * a);
+        for (uint64_t k = b * size; k < (b + 1) * size; ++k) grad[k] -= ratio * (self_grad[0][k] + self_grad[1][k]);
+    }
+}
+
+// Seeds the self-kernel at the active prefix of every path.
+static std::vector<double> active_seed(const std::vector<double>& fit) {
+    std::vector<double> seed(POLY_BATCH * POLY_LENGTH * POLY_LENGTH);
+    for (uint64_t b = 0; b < POLY_BATCH; ++b)
+        seed[b * POLY_LENGTH * POLY_LENGTH + static_cast<uint64_t>(fit[2 * b + 1]) * (POLY_LENGTH + 1)] = 1.;
+    return seed;
+}
+
+static void poly_backward(const PolyPairs<double>& p, const std::vector<double>& deriv, std::vector<double>* grad) {
+    std::vector<double> pull(POLY_BATCH);
+    check(::branched_sig_kernel_polynomial_paths_backprop_d(p.path[0].data(), p.path[1].data(), deriv.data(), p.state.data(),
+        grad[0].data(), grad[1].data(), POLY_BATCH, POLY_DIM, POLY_LENGTH, POLY_LENGTH, false, 0, 1., p.gain.data(), pull.data()),
+        "branched_sig_kernel_polynomial_paths_backprop_d");
+    for (int side = 0; side < 2; ++side) {
+        const auto& x = p.path[side];
+        const auto seed = active_seed(p.fit[side]);
+        std::vector<double> gain(POLY_BATCH), self_grad[2], self_pull[2];
+        for (uint64_t b = 0; b < POLY_BATCH; ++b) gain[b] = p.fit[side][2 * b] * p.fit[side][2 * b];
+        for (auto& g : self_grad) g.resize(x.size());
+        for (auto& g : self_pull) g.resize(POLY_BATCH);
+        check(::branched_sig_kernel_polynomial_paths_backprop_d(x.data(), x.data(), seed.data(), nullptr,
+            self_grad[0].data(), self_grad[1].data(), POLY_BATCH, POLY_DIM, POLY_LENGTH, POLY_LENGTH, true, 0, 1., gain.data(), self_pull[0].data()),
+            "branched_sig_kernel_polynomial_paths_backprop_d");
+        self_pull[1] = self_pull[0];
+        add_scale_gradient(grad[side], pull, p.fit[side], self_grad, self_pull);
+    }
 }
 
 static void BM_branched_sig_kernel_poly(benchmark::State& state) {
-    auto gram = branched_gram<double>();
-    std::vector<double> out(16);
-    check(::branched_sig_kernel_polynomial_d(
-        gram.data(), out.data(), nullptr, 16, 3, 32, 32, false),
-        "branched_sig_kernel_polynomial_d");
+    PolyPairs<double> pairs;
+    pairs.forward();
     for (auto _ : state) {
-        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_d(
-            gram.data(), out.data(), nullptr, 16, 3, 32, 32, false));
-        benchmark::DoNotOptimize(out.data());
+        pairs.forward();
+        benchmark::DoNotOptimize(pairs.out.data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_kernel_poly_float32(benchmark::State& state) {
-    auto gram = branched_gram<float>();
-    std::vector<float> out(16);
-    check(::branched_sig_kernel_polynomial_f(
-        gram.data(), out.data(), nullptr, 16, 3, 32, 32, false),
-        "branched_sig_kernel_polynomial_f");
+    PolyPairs<float> pairs;
+    pairs.forward();
     for (auto _ : state) {
-        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_f(
-            gram.data(), out.data(), nullptr, 16, 3, 32, 32, false));
-        benchmark::DoNotOptimize(out.data());
+        pairs.forward();
+        benchmark::DoNotOptimize(pairs.out.data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly_float32)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_kernel_poly_backprop(benchmark::State& state) {
-    auto gram = branched_gram<double>();
-    auto deriv = random_data(16, 2);
-    std::vector<double> forward(16), out(gram.size()), saved(16 * 32 * 32);
-    check(::branched_sig_kernel_polynomial_d(
-        gram.data(), forward.data(), saved.data(), 16, 3, 32, 32, false),
-        "branched_sig_kernel_polynomial_d");
-    check(::branched_sig_kernel_polynomial_backprop_d(
-        gram.data(), out.data(), deriv.data(), saved.data(), 16, 3, 32, 32, false),
-        "branched_sig_kernel_polynomial_backprop_d");
+    PolyPairs<double> pairs;
+    pairs.forward();
+    const auto deriv = random_data(POLY_BATCH, 3);
+    std::vector<double> grad[2] = { pairs.path[0], pairs.path[1] };
+    poly_backward(pairs, deriv, grad);
     for (auto _ : state) {
-        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_backprop_d(
-            gram.data(), out.data(), deriv.data(), saved.data(), 16, 3, 32, 32, false));
-        benchmark::DoNotOptimize(out.data());
+        poly_backward(pairs, deriv, grad);
+        benchmark::DoNotOptimize(grad[0].data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly_backprop)->Unit(benchmark::kMicrosecond);
 
-static std::vector<double> branched_generators(int seed) {
-    // 16 paths with 31 segments in dimension 3, corrected at level 2
-    auto gen = random_data(16 * 31 * 12, seed);
-    for (size_t i = 0; i < gen.size(); ++i) gen[i] *= i % 12 < 3 ? 0.1 : 0.01;
-    return gen;
-}
+// The same paths with corrections of level 2, at the default order.
+struct CorrectedPolyPairs {
+    static constexpr uint64_t WIDTH = POLY_DIM + POLY_DIM * POLY_DIM, ORDER = 2;
+    std::vector<double> gen[2], scaled[2], fit[2], out;
+
+    CorrectedPolyPairs() : out(POLY_BATCH) {
+        const PolyPairs<double> pairs;
+        for (int side = 0; side < 2; ++side) {
+            const auto correction = random_data(POLY_BATCH * POLY_SEGMENTS * WIDTH, side + 4);
+            gen[side].resize(correction.size());
+            fit[side].resize(2 * POLY_BATCH);
+            for (uint64_t k = 0; k < correction.size(); ++k) {
+                const uint64_t row = k / WIDTH, c = k % WIDTH, x = (row + row / POLY_SEGMENTS) * POLY_DIM + c;
+                gen[side][k] = c < POLY_DIM ? pairs.path[side][x + POLY_DIM] - pairs.path[side][x] : 0.01 * correction[k];
+            }
+            scaled[side] = gen[side];
+        }
+    }
+
+    void forward() {
+        for (int side = 0; side < 2; ++side) {
+            check(::branched_sig_kernel_polynomial_corrected_scale_d(gen[side].data(), fit[side].data(),
+                POLY_BATCH, POLY_SEGMENTS, POLY_DIM, 2, ORDER), "branched_sig_kernel_polynomial_corrected_scale_d");
+            for (uint64_t k = 0; k < gen[side].size(); ++k) {
+                const double a = fit[side][k / (WIDTH * POLY_SEGMENTS) * 2];
+                scaled[side][k] = gen[side][k] * (k % WIDTH < POLY_DIM ? a : a * a);
+            }
+        }
+        check(::branched_sig_kernel_polynomial_corrected_d(scaled[0].data(), scaled[1].data(), out.data(),
+            POLY_BATCH, POLY_DIM, 2, POLY_SEGMENTS, POLY_SEGMENTS, ORDER, false), "branched_sig_kernel_polynomial_corrected_d");
+    }
+
+    // Gradients with respect to the increments of the unscaled paths.
+    void backward(const std::vector<double>& deriv, std::vector<double>* grad) const {
+        std::vector<double> pull[2] = { deriv, deriv };
+        check(::branched_sig_kernel_polynomial_corrected_backprop_d(scaled[0].data(), scaled[1].data(), deriv.data(),
+            grad[0].data(), grad[1].data(), pull[0].data(), pull[1].data(),
+            POLY_BATCH, POLY_DIM, 2, POLY_SEGMENTS, POLY_SEGMENTS, ORDER, false), "branched_sig_kernel_polynomial_corrected_backprop_d");
+        for (int side = 0; side < 2; ++side) {
+            const auto seed = active_seed(fit[side]);
+            std::vector<double> self_grad[2] = { grad[side], grad[side] }, self_pull[2] = { deriv, deriv };
+            check(::branched_sig_kernel_polynomial_corrected_backprop_d(scaled[side].data(), scaled[side].data(), seed.data(),
+                self_grad[0].data(), self_grad[1].data(), self_pull[0].data(), self_pull[1].data(),
+                POLY_BATCH, POLY_DIM, 2, POLY_SEGMENTS, POLY_SEGMENTS, ORDER, true), "branched_sig_kernel_polynomial_corrected_backprop_d");
+            add_scale_gradient(grad[side], pull[side], fit[side], self_grad, self_pull);
+            for (uint64_t k = 0; k < grad[side].size(); ++k) grad[side][k] *= fit[side][k / (POLY_SEGMENTS * POLY_DIM) * 2];
+        }
+    }
+};
 
 static void BM_branched_sig_kernel_poly_corrected(benchmark::State& state) {
-    auto gen1 = branched_generators(1), gen2 = branched_generators(2);
-    std::vector<double> out(16);
-    check(::branched_sig_kernel_polynomial_corrected_d(
-        gen1.data(), gen2.data(), out.data(), 16, 3, 2, 31, 31, 2, false),
-        "branched_sig_kernel_polynomial_corrected_d");
+    CorrectedPolyPairs pairs;
+    pairs.forward();
     for (auto _ : state) {
-        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_corrected_d(
-            gen1.data(), gen2.data(), out.data(), 16, 3, 2, 31, 31, 2, false));
-        benchmark::DoNotOptimize(out.data());
+        pairs.forward();
+        benchmark::DoNotOptimize(pairs.out.data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly_corrected)->Unit(benchmark::kMicrosecond);
 
 static void BM_branched_sig_kernel_poly_corrected_backprop(benchmark::State& state) {
-    auto gen1 = branched_generators(1), gen2 = branched_generators(2);
-    auto deriv = random_data(16, 3);
-    std::vector<double> grad1(16 * 31 * 3), grad2(16 * 31 * 3), pull1(16), pull2(16);
-    check(::branched_sig_kernel_polynomial_corrected_backprop_d(
-        gen1.data(), gen2.data(), deriv.data(), grad1.data(), grad2.data(), pull1.data(), pull2.data(),
-        16, 3, 2, 31, 31, 2, false),
-        "branched_sig_kernel_polynomial_corrected_backprop_d");
+    CorrectedPolyPairs pairs;
+    pairs.forward();
+    const auto deriv = random_data(POLY_BATCH, 3);
+    std::vector<double> grad[2];
+    for (auto& g : grad) g.resize(POLY_BATCH * POLY_SEGMENTS * POLY_DIM);
+    pairs.backward(deriv, grad);
     for (auto _ : state) {
-        benchmark::DoNotOptimize(::branched_sig_kernel_polynomial_corrected_backprop_d(
-            gen1.data(), gen2.data(), deriv.data(), grad1.data(), grad2.data(), pull1.data(), pull2.data(),
-            16, 3, 2, 31, 31, 2, false));
-        benchmark::DoNotOptimize(grad1.data());
+        pairs.backward(deriv, grad);
+        benchmark::DoNotOptimize(grad[0].data());
     }
 }
 BENCHMARK(BM_branched_sig_kernel_poly_corrected_backprop)->Unit(benchmark::kMicrosecond);
