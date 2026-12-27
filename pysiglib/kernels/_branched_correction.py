@@ -77,8 +77,6 @@ def check_corrections(corrections, paths, depth, method, static_kernel, lead_lag
             result.append(None)
             continue
         value = torch.as_tensor(handler.correction)
-        if value.device != torch.as_tensor(path).device:
-            raise ValueError(f"{name}: correction and path must be on the same device")
         result.append(value.reshape(-1, *value.shape[-2:]) if value.ndim > 3 else value)
     return None if all(c is None for c in result) else tuple(result)
 

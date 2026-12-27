@@ -632,3 +632,30 @@ def test_linear_products_beyond_dtype_range(device, dtype, amplitude):
         value, grad = jax.jit(jax.value_and_grad(lambda a: pj.branched_sig_kernel_gram(a, a, method="polynomial").sum()))(v)
         np.testing.assert_allclose(value, 8 + 8/9, rtol=1e-6)
         assert jnp.isfinite(grad).all()
+
+
+def rbf_gram(api, path):
+    """A normalized RBF Gram matrix and a gradient, which do not change if the paths are translated."""
+    options = dict(method="polynomial", normalize=True)
+    if api == "torch":
+        path = path.clone().requires_grad_()
+        gram = pt.branched_sig_kernel_gram(path, path, static_kernel=ps.RBFKernel(2.), **options)
+        return gram.detach(), torch.autograd.grad(gram[0, 1], path)[0]
+    jax = pytest.importorskip("jax")
+    jax.config.update("jax_enable_x64", True)
+    import pysiglib.jax_api as pj
+    kernel = lambda a: pj.branched_sig_kernel_gram(a, a, static_kernel=pj.RBFKernel(2.), **options)
+    path = jax.numpy.asarray(path.numpy())
+    return tuple(torch.tensor(np.asarray(a)) for a in (kernel(path), jax.grad(lambda a: kernel(a)[0, 1])(path)))
+
+
+@pytest.mark.parametrize("api, device", [("jax", "cpu"), *(("torch", device) for device in DEVICES)])
+@pytest.mark.parametrize("dtype, offset, tol", [(torch.float32, 2.**13, 5e-4), (torch.float64, 2.**27, 1e-11)])
+@pytest.mark.parametrize("length", [4, 41])
+def test_rbf_translation_invariance(api, device, dtype, offset, tol, length):
+    generator = torch.Generator().manual_seed(7)
+    # Multiples of 1/64, so that the translation is exact.
+    path = torch.randint(-64, 65, (2, length, 2), generator=generator).to(device, dtype) / 64
+    expected = rbf_gram("torch", path.double().cpu())
+    for actual, value in zip(rbf_gram(api, path + offset), expected):
+        torch.testing.assert_close(actual.double().cpu(), value, rtol=tol, atol=tol)

@@ -23,7 +23,7 @@ import numpy as np
 from ._common import jax, jnp, _ensure_3d, _prepare_correction_jax
 from ._branched_polynomial import fit_scale, generators, match_levels, scaled_kernel
 from ._sig import transform_path
-from .static_kernels_jax import LinearKernel, ScaledLinearKernel
+from .static_kernels_jax import LinearKernel, RBFKernel, ScaledLinearKernel
 from ..kernels.static_kernels import StaticKernel as _TorchStaticKernel
 from ..kernels.sig_kernel import (
     sig_kernel as sig_kernel_forward,
@@ -417,6 +417,8 @@ def _branched_solver(method, depth, dyadic_orders, order, kernel, corrected, cha
             return jnp.ones(len(path), path.dtype)
         if corrected:
             return fit_scale(generators(path, correction, channels, scale), path.shape[-1], order, n_jobs)
+        if type(kernel) is RBFKernel:  # which loses precision far from the origin
+            path = path - jax.lax.stop_gradient(path[:, :1])
         return _branched_scale(_branched_increments(kernel, path, path), n_jobs)
 
     def solve(x, y, a, b, correction1, correction2, grid=return_grid):
@@ -425,6 +427,9 @@ def _branched_solver(method, depth, dyadic_orders, order, kernel, corrected, cha
             if corrected:
                 gens = match_levels(*(generators(p, c, channels, scale) for p, c in pairs), dimension)
                 return scaled_kernel(*gens, a, b, dimension, order, grid, n_jobs).astype(x.dtype)
+            if type(kernel) is RBFKernel:
+                origin = jax.lax.stop_gradient(x[:, :1])
+                x, y = x - origin, y - origin
             gram = _branched_increments(kernel, x, y) * (a * b)[:, None, None]
             return _branched_sig_kernel_poly_pde(gram, dimension, grid, n_jobs)
         if corrected:

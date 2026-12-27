@@ -52,7 +52,7 @@ from .sig_kernel import (
     _builtin_static_kernel_spec,
     _validate_gram_tensor,
 )
-from .static_kernels import Context, LinearKernel, StaticKernel
+from .static_kernels import Context, LinearKernel, RBFKernel, StaticKernel
 
 
 def correction_level_count(length, dimension):
@@ -253,6 +253,8 @@ class ClosedFormPairs(_ScaledPairs):
             return fit
         for chunk in self._self_chunks(side):
             x = path[chunk]
+            if type(self.static_kernel) is RBFKernel:  # which loses precision far from the origin
+                x = x - x[:, :1]
             _, _, gram = branched_increment_gram(self.static_kernel, x, x)
             self._call(CPSIG_BRANCHED_SIG_KERNEL_POLY_SCALE, CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE,
                        gram, fit[chunk], len(x), gram.shape[-1])
@@ -265,6 +267,8 @@ class ClosedFormPairs(_ScaledPairs):
         itself = self.paths[sides[0]] is self.paths[sides[1]] and pair[0] is pair[1]
         y = x if itself else self.paths[sides[1]][pair[1]]
         a, b = [self.fits[s][i, 0] for s, i in zip(sides, pair)]
+        if type(self.static_kernel) is RBFKernel:
+            x, y = x - x[:, :1], y - x[:, :1]
         return x, y, a * b, (len(x), self.dimension, x.shape[1], y.shape[1], grid)
 
     def _solve(self, pair, sides, grid, state=None):

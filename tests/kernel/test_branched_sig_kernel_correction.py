@@ -696,3 +696,34 @@ def test_polynomial_cuda_matches_cpu(steps, d, level, order):
     for cpu, cuda in zip(*results):
         # The iterations stop at 1e-15 per cell, which adds up to about 5e-11 over 250,000 cells.
         torch.testing.assert_close(cuda, cpu, rtol=1e-9, atol=1e-10)
+
+
+METHODS = [POLYNOMIAL, dict(depth=3, dyadic_order=1, **FD)]
+
+
+@pytest.mark.parametrize("options", METHODS)
+@pytest.mark.parametrize("name", ["branched_sig_kernel", "branched_sig_kernel_gram"])
+def test_numpy_paths_in_torch_api(name, options):
+    """Corrections are kept, and reversed views are accepted."""
+    rng = np.random.default_rng(101)
+    (x, cx), (y, cy) = brownian(rng, (2,), 4), brownian(rng, (2,), 3)
+    x, y = x[:, ::-1], y[:, ::-1]
+    actual = getattr(pt, name)(x, y, correction1=cx, correction2=cy, **options)
+    x, y, cx, cy = tensors(x.copy(), y.copy(), cx, cy)
+    expected = getattr(pt, name)(x, y, correction1=cx, correction2=cy, **options)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("levels", [(2, 0), (0, 2), (2, 3)])
+@pytest.mark.parametrize("options", [dict(order=0, **POLYNOMIAL), METHODS[1]])
+def test_normalization_does_not_depend_on_gradients(device, levels, options):
+    """Order 0 exposes any self-kernel that is evaluated by another solver."""
+    rng = np.random.default_rng(102)
+    (x, cx), (y, cy) = (sample(rng, (2,), n, 2, level, .15) for n, level in zip((3, 4), levels))
+    x, y, cx, cy = tensors(x, y, cx, cy, device=device)
+    options = dict(correction1=cx, correction2=cy, normalize=True, **options)
+    for name in ("branched_sig_kernel", "branched_sig_kernel_gram"):
+        expected = getattr(ps, name)(x, y, **options)
+        actual = getattr(pt, name)(x.clone().requires_grad_(), y, **options)
+        torch.testing.assert_close(actual.detach(), expected, rtol=1e-12, atol=0)

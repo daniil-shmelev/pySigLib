@@ -255,6 +255,15 @@ def sig_kernel_gram(
 sig_kernel_gram.__doc__ = sig_kernel_gram_forward.__doc__
 
 
+def _diagonal_corrections(path, corrections, method):
+    """Give an uncorrected path a zero correction if the other one is corrected, so that both self-kernels use the same solver."""
+    given = [c for c in corrections if c is not None and c.numel()]
+    if method != "polynomial" or len(given) != 1:
+        return corrections
+    zero = path.new_zeros(given[0].shape[-1])
+    return [c if c is given[0] else zero for c in corrections]
+
+
 class BranchedSigKernel(torch.autograd.Function):
     @staticmethod
     def forward(ctx, path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction2, n_jobs, return_grid):
@@ -331,8 +340,9 @@ def branched_sig_kernel(
         raise ValueError("normalize=True cannot be used with return_grid=True")
     k = BranchedSigKernel.apply(path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction2, n_jobs, return_grid)
     if normalize:
-        k1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction1, n_jobs, False)
-        k2 = BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction2, correction2, n_jobs, False)
+        c1, c2 = _diagonal_corrections(path1, (correction1, correction2), method)
+        k1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c1, c1, n_jobs, False)
+        k2 = BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c2, c2, n_jobs, False)
         k = _safe_normalize(k, k1, k2, "branched_sig_kernel(normalize=True)")
     return k
 
@@ -412,16 +422,17 @@ def branched_sig_kernel_gram(
         return branched_sig_kernel_gram_forward(
             path1, path2, depth, dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
-            return_grid=return_grid, normalize=normalize)
+            end_time=end_time, correction1=correction1, correction2=correction2,
+            n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     gram = BranchedSigKernelGram.apply(
         path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug,
         lead_lag, end_time, correction1, correction2, n_jobs, max_batch, return_grid)
     if normalize:
-        d1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction1, n_jobs, False)
-        d2 = d1 if path1 is path2 and correction1 is correction2 else BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction2, correction2, n_jobs, False)
+        c1, c2 = _diagonal_corrections(path1, (correction1, correction2), method)
+        d1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c1, c1, n_jobs, False)
+        d2 = d1 if path1 is path2 and c1 is c2 else BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c2, c2, n_jobs, False)
         d1 = d1.reshape(tuple(path1.shape[:-2]) + (1,) * len(path2.shape[:-2]))
         d2 = d2.reshape((1,) * len(path1.shape[:-2]) + tuple(path2.shape[:-2]))
         gram = _safe_normalize(gram, d1, d2, "branched_sig_kernel_gram(normalize=True)")
