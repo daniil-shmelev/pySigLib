@@ -26,7 +26,7 @@ from ._branched_correction import (
     select,
 )
 from ._branched_polynomial import branched_increment_gram, scaled_pairs
-from .._core.data_handlers import MultiplePathInputHandler, make_output
+from ..basis.sig_length import aug_dim
 from ..load_siglib import _pysiglib
 from .._core.param_checks import (
     check_n_jobs,
@@ -39,6 +39,7 @@ from .sig_kernel import (
     _ensure_3d,
     _has_non_finite,
     _maybe_transform_pair,
+    _path_lengths,
     _parse_sig_kernel_method,
     _safe_normalize,
 )
@@ -165,35 +166,34 @@ def branched_sig_kernel(
     if _return_state and (method != "polynomial" or normalize):
         raise ValueError("_return_state requires the polynomial method without normalization")
 
+    path1, path2 = _pysiglib.check_kernel_paths(path1, path2)
     corrections = check_corrections(
         (correction1, correction2), (path1, path2), depth, method, static_kernel, lead_lag)
     channels = path1.shape[-1]
     path1, path2 = _maybe_transform_pair(
         path1, path2, path1 is path2, time_aug, lead_lag, end_time, n_jobs)
 
-    data = MultiplePathInputHandler([path1, path2], False, False, ["path1", "path2"])
-
-    if not min(data.length):
-        raise ValueError("path lengths must be positive")
-    out_shape = data.batch_shape
+    is_numpy = isinstance(path1, np.ndarray)
+    batch_shape = tuple(path1.shape[:-2])
+    l1, l2 = path1.shape[-2], path2.shape[-2]
+    out_shape = batch_shape
     if return_grid:
-        out_shape += (dyadic_grid_length(data.length[0], dyadic_order_1),
-                      dyadic_grid_length(data.length[1], dyadic_order_2))
+        out_shape += (dyadic_grid_length(l1, dyadic_order_1), dyadic_grid_length(l2, dyadic_order_2))
 
     same = path1 is path2 and correction1 is correction2
+    torch_path1 = _ensure_3d(torch.as_tensor(path1))
+    torch_path2 = _ensure_3d(torch.as_tensor(path2))
     state = None
     if _return_state and corrections is None:
-        state = torch.as_tensor(data.path[0]).new_empty((data.batch_size, *data.length))
-    if data.batch_size == 0:
-        result = make_output(data, out_shape)
+        state = torch_path1.new_empty((len(torch_path1), l1, l2))
+    if len(torch_path1) == 0:
+        result = np.empty(out_shape, dtype=path1.dtype) if is_numpy else path1.new_empty(out_shape)
         return (result, state) if _return_state else result
 
     def as_output(values):
         values = values.reshape(out_shape)
-        return values.numpy() if data.type_ == "numpy" else values
+        return values.numpy() if is_numpy else values
 
-    torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
-    torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
     if method == "polynomial":
         # The solver checks every value itself.
         pairs = scaled_pairs(torch_path1, torch_path2, same, corrections, channels, static_kernel, order, n_jobs)
@@ -215,10 +215,8 @@ def branched_sig_kernel(
     else:
         _, _, gram = branched_increment_gram(static_kernel, torch_path1, torch_path2)
         result = _pysiglib.branched_sig_kernel_from_gram(
-            gram, list(data.batch_shape), data.dimension,
-            data.length[0], data.length[1], depth,
-            dyadic_order_1, dyadic_order_2, return_grid,
-            data.type_ == "numpy", n_jobs)
+            gram, batch_shape, path1.shape[-1], depth,
+            dyadic_order_1, dyadic_order_2, return_grid, is_numpy, n_jobs)
 
     if _has_non_finite(result):
         warnings.warn(
@@ -302,6 +300,7 @@ def branched_sig_kernel_gram(
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
 
+    path1, path2 = _pysiglib.check_kernel_paths(path1, path2, is_gram=True)
     corrections = check_corrections(
         (correction1, correction2), (path1, path2), depth, method, static_kernel, lead_lag)
     symmetric = path1 is path2 and correction1 is correction2
@@ -309,19 +308,12 @@ def branched_sig_kernel_gram(
     batch_shape_2 = batch_shape_1 if symmetric else tuple(path2.shape[:-2])
     channels = path1.shape[-1]
 
-    path1 = _ensure_3d(path1)
-    path2 = path1 if symmetric else _ensure_3d(path2)
-
-    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"], False)
-
-    path1 = torch.as_tensor(data.path[0])
-    path2 = torch.as_tensor(data.path[1])
-
-    batch1 = path1.shape[0]
-    batch2 = path2.shape[0]
-
-    gl1 = dyadic_grid_length(data.length[0], do1)
-    gl2 = dyadic_grid_length(data.length[1], do2)
+    is_numpy = isinstance(path1, np.ndarray)
+    path1 = _ensure_3d(torch.as_tensor(path1))
+    path2 = path1 if symmetric else _ensure_3d(torch.as_tensor(path2))
+    batch1, batch2 = len(path1), len(path2)
+    l1, l2 = _path_lengths(path1, path2, lead_lag)
+    gl1, gl2 = dyadic_grid_length(l1, do1), dyadic_grid_length(l2, do2)
     symmetric = symmetric and do1 == do2
 
     if batch1 == 0 or batch2 == 0:
@@ -329,7 +321,7 @@ def branched_sig_kernel_gram(
         if return_grid:
             out_shape = out_shape + (gl1, gl2)
         res = torch.empty(out_shape, dtype=path1.dtype, device=path1.device)
-        return res.numpy() if data.type_ == "numpy" else res
+        return res.numpy() if is_numpy else res
 
     if method == "polynomial":
         path1, path2 = _maybe_transform_pair(path1, path2, symmetric, time_aug, lead_lag, end_time, n_jobs)
@@ -356,10 +348,11 @@ def branched_sig_kernel_gram(
     def finite_difference_chunks():
         if corrections is None:
             chunk_size = _auto_gram_chunk_size(
-                max_batch, batch1, batch2, gl1, gl2, *data.length, data.dtype, return_grid)
+                max_batch, batch1, batch2, gl1, gl2, l1, l2, path1.dtype, return_grid)
         else:
             chunk_size = corrected_chunk_size(
-                max_batch, batch1 * batch2, gl1 * gl2, corrections, data.dimension, path1.element_size())
+                max_batch, batch1 * batch2, gl1 * gl2, corrections,
+                aug_dim(channels, time_aug, lead_lag), path1.element_size())
         for start in range(0, len(idx_i), chunk_size):
             chunk = slice(start, start + chunk_size)
             ci, cj = idx_i[chunk], idx_j[chunk]
@@ -388,6 +381,6 @@ def branched_sig_kernel_gram(
         out_shape = out_shape + (res.shape[-2], res.shape[-1])
     res = res.reshape(out_shape) if out_shape else res.squeeze()
 
-    if data.type_ == "numpy":
+    if is_numpy:
         return res.numpy()
     return res

@@ -49,6 +49,13 @@ def lead_lag(X, is_batch = False):
         return np.concatenate([lead_lag(X_)[np.newaxis, :, :] for X_ in X], axis = 0)
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_lead_lag_rejects_empty_paths(device):
+    with pytest.raises(ValueError, match="empty path"):
+        pysiglib.transform_path(torch.empty((0, 2), device=device), lead_lag=True)
+    with pytest.raises(ValueError, match="empty path"):
+        pysiglib.transform_path_backprop(torch.empty((0, 4), device=device), lead_lag=True)
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_transform_path_time_aug(device):
     X = np.random.uniform(size=(100, 5))
     X1 = time_aug(X)

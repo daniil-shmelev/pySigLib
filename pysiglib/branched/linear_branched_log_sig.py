@@ -15,8 +15,7 @@
 
 from typing import Optional
 
-from .._core.data_handlers import displacement_to_path
-from .._core.param_checks import check_type, check_non_neg, check_n_jobs
+from .._core.param_checks import check_type, check_non_neg, check_n_jobs, displacement_to_path
 from .branched_log_sig import branched_log_sig, _resolve_branched_log_sig_method
 from .branched_log_sig_backprop import (
     _branched_log_sig_from_path_backprop, branched_sig_to_log_sig_backprop,

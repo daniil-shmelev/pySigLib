@@ -217,6 +217,12 @@ nb::object sig_coef_backprop_impl(
 } // namespace
 
 void bind_signature(nb::module_& m) {
+    m.def("check_correction", [](nb::object path, nb::object correction, int64_t degree, bool lead_lag) -> nb::object {
+        PathView data = extract_path(path, false, lead_lag, 1.0, "path");
+        CorrectionView corr = extract_correction(correction, data, check_non_neg(degree, "degree"));
+        return corr.has_data ? corr.arr.owner : nb::none();
+    }, nb::arg("path"), nb::arg("correction").none(), nb::arg("degree"), nb::arg("lead_lag"));
+
     m.def("sig_length", [](int64_t dimension, int64_t degree, bool time_aug, bool lead_lag, bool scalar_term) -> uint64_t {
         uint64_t d = check_non_neg(dimension, "dimension");
         uint64_t deg = check_non_neg(degree, "degree");
@@ -236,6 +242,9 @@ void bind_signature(nb::module_& m) {
         }
         check_n_jobs(n_jobs);
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
+        if (data.data_length == 0) {
+            throw nb::value_error("transform_path received an empty path");
+        }
         if (time_aug && data.data_length < 2) {
             throw nb::value_error((
                 "transform_path(time_aug=True) requires path length >= 2, got " +
@@ -267,6 +276,9 @@ void bind_signature(nb::module_& m) {
         }
         check_n_jobs(n_jobs);
         PathView data = extract_path(derivs, false, false, end_time, "path");
+        if (lead_lag && data.length == 0) {
+            throw nb::value_error("transform_path_backprop received an empty path");
+        }
         uint64_t length = lead_lag ? (data.length + 1) / 2 : data.length;
         uint64_t dimension = time_aug ? (data.dimension - 1) : data.dimension;
         if (lead_lag) dimension /= 2;

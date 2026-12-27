@@ -22,7 +22,6 @@ import torch
 from .._core.param_checks import check_type
 from ..load_siglib import _pysiglib
 from ..sig.sig import sig
-from .._core.data_handlers import PathInputHandler, CorrectionInputHandler
 from ..sig.transform_path import transform_path
 
 
@@ -340,11 +339,8 @@ def log_sig(
         print(ito_log_sig)
     """
     if method == 3:
-        if correction is not None:
-            correction_data = CorrectionInputHandler(
-                correction, PathInputHandler(path, time_aug, lead_lag, "path"), degree)
-            if correction_data.length != 0:
-                raise ValueError("correction is not supported with log_sig method=3")
+        if correction is not None and _pysiglib.check_correction(path, correction, degree, lead_lag) is not None:
+            raise ValueError("correction is not supported with log_sig method=3")
         if time_aug or lead_lag:
             path = transform_path(path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         return _pysiglib.log_sig_from_path(path, degree, n_jobs)

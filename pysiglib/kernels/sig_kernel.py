@@ -18,13 +18,13 @@ import warnings
 import numpy as np
 import torch
 
+from ..basis.sig_length import aug_dim
 from ..sig.transform_path import transform_path
 from .._core.param_checks import (
     check_type, parse_dyadic_order, dyadic_grid_length, check_n_jobs,
     should_check_cuda_warnings,
 )
 from ..load_siglib import _pysiglib
-from .._core.data_handlers import MultiplePathInputHandler, make_output
 from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
 
 
@@ -37,21 +37,24 @@ def _ensure_3d(t):
     return t
 
 
-def _validate_gram_tensor(gram, data):
+def _path_lengths(path1, path2, lead_lag):
+    l1, l2 = path1.shape[-2], path2.shape[-2]
+    return (2 * l1 - 1, 2 * l2 - 1) if lead_lag else (l1, l2)
+
+
+def _validate_gram_tensor(gram, path1, path2):
     """Validate a StaticKernel output tensor and ensure C-contiguous layout."""
     if not isinstance(gram, torch.Tensor):
         raise TypeError("static_kernel must return a torch.Tensor, got " + type(gram).__name__)
-    expected_dtype = torch.float32 if data.dtype == "float32" else torch.float64
-    if gram.dtype != expected_dtype:
+    if gram.dtype != path1.dtype:
         raise ValueError(
-            f"static_kernel returned dtype {gram.dtype}, expected {expected_dtype}"
+            f"static_kernel returned dtype {gram.dtype}, expected {path1.dtype}"
         )
-    expected_device = data.torch_device if data.torch_device is not None else torch.device("cpu")
-    if gram.device != expected_device:
+    if gram.device != path1.device:
         raise ValueError(
-            f"static_kernel returned tensor on device {gram.device}, expected {expected_device}"
+            f"static_kernel returned tensor on device {gram.device}, expected {path1.device}"
         )
-    expected_shape = (data.batch_size, max(data.length[0] - 1, 0), max(data.length[1] - 1, 0))
+    expected_shape = (len(path1), path1.shape[1] - 1, path2.shape[1] - 1)
     if tuple(gram.shape) != expected_shape:
         raise ValueError(
             f"static_kernel returned shape {tuple(gram.shape)}, expected {expected_shape}"
@@ -128,12 +131,13 @@ def _builtin_static_kernel_spec(static_kernel):
     return None
 
 
-def _use_fused_sig_kernel_paths(device, dimension, do1, do2, is_gram, dtype_str, k_type):
-    if device == "cpu":
+def _use_fused_sig_kernel_paths(path, do1, do2, is_gram, k_type, time_aug=False, lead_lag=False):
+    if isinstance(path, np.ndarray) or (isinstance(path, torch.Tensor) and path.device.type == "cpu"):
         return True
-    if device != "cuda" or do1 != do2 or do1 > 2:
+    if not isinstance(path, torch.Tensor) or not path.is_cuda or path.ndim < 2 or do1 != do2 or do1 > 2:
         return False
-    is_f32 = (dtype_str == "float32")
+    dimension = aug_dim(path.shape[-1], time_aug, lead_lag)
+    is_f32 = path.dtype == torch.float32
     if is_gram:
         if k_type == 1:
             return dimension <= (16 if is_f32 else 12)
@@ -147,7 +151,7 @@ def _auto_gram_chunk_size(max_batch, batch1, batch2, gl1, gl2, l1, l2, dtype, ne
     """Compute a pair chunk size for gram fallbacks, capping peak temporary memory."""
     if max_batch != -1:
         return max_batch * max_batch
-    elem_bytes = 4 if dtype == "float32" else 8
+    elem_bytes = dtype.itemsize
     gram_bytes = max(l1 - 1, 1) * max(l2 - 1, 1) * elem_bytes
     grid_bytes = (gl1 * gl2 * elem_bytes) if need_grid else 0
     per_pair = max(1, 2 * gram_bytes + grid_bytes)
@@ -196,13 +200,9 @@ def _should_save_kernel_grid(path1, path2, dyadic_order, static_kernel, lead_lag
     spec = _builtin_static_kernel_spec(static_kernel)
     try:
         do1, do2 = parse_dyadic_order(dyadic_order)
-        if spec is not None:
-            eff_dim = (2 if lead_lag else 1) * path1.shape[-1] + (1 if time_aug else 0)
-            dtype_str = str(path1.dtype)[6:]
-            if _use_fused_sig_kernel_paths(path1.device.type, eff_dim, do1, do2, False, dtype_str, spec[0]):
-                return False
-        l1 = (2 * path1.shape[-2] - 1) if lead_lag else path1.shape[-2]
-        l2 = (2 * path2.shape[-2] - 1) if lead_lag else path2.shape[-2]
+        if spec is not None and _use_fused_sig_kernel_paths(path1, do1, do2, False, spec[0], time_aug, lead_lag):
+            return False
+        l1, l2 = _path_lengths(path1, path2, lead_lag)
         bsz = path1.numel() // max(1, path1.shape[-2] * path1.shape[-1])
         return bsz * dyadic_grid_length(l1, do1) * dyadic_grid_length(l2, do2) * path1.element_size() <= _AUTO_GRAM_BUDGET_BYTES
     except Exception:
@@ -346,23 +346,7 @@ def sig_kernel(
     if _return_state and normalize:
         raise ValueError("_return_state cannot be used with normalize=True")
 
-    if time_aug or lead_lag:
-        path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-        path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-
-    data = MultiplePathInputHandler([path1, path2], False, False, ["path1", "path2"])
-
-    if data.batch_size == 0:
-        out_shape = data.batch_shape
-        if return_grid:
-            out_shape += (dyadic_grid_length(data.length[0], dyadic_order_1),
-                          dyadic_grid_length(data.length[1], dyadic_order_2))
-        result_data = make_output(data, out_shape)
-        if _return_state:
-            state = torch.as_tensor(data.path[0]).new_empty(
-                (0, data.length[0] - 1, data.length[1] - 1, 2, order + 1))
-            return result_data, state
-        return result_data
+    path1, path2 = _maybe_transform_pair(path1, path2, path1 is path2, time_aug, lead_lag, end_time, n_jobs)
 
     if static_kernel is not None and not isinstance(static_kernel, StaticKernel):
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
@@ -372,35 +356,33 @@ def sig_kernel(
         if method == "finite_difference" and not return_grid
         else None
     )
-    if builtin_spec is not None and not _use_fused_sig_kernel_paths(
-        data.device, data.dimension, dyadic_order_1, dyadic_order_2, False, data.dtype, builtin_spec[0]
-    ):
-        builtin_spec = None
-
     state = None
-    if builtin_spec is not None:
+    if builtin_spec is not None and _use_fused_sig_kernel_paths(
+        path1, dyadic_order_1, dyadic_order_2, False, builtin_spec[0]
+    ):
         k_type, k_param = builtin_spec
         result_data = _pysiglib.sig_kernel_paths(
-            data.path[0], data.path[1], False, False,
+            path1, path2, False, False,
             dyadic_order_1, dyadic_order_2, k_type, k_param, n_jobs)
     else:
-        torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
-        torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
-
-        ctx = Context()
-        sk = LinearKernel() if static_kernel is None else static_kernel
-        gram = _validate_gram_tensor(sk(ctx, torch_path1, torch_path2), data)
+        path1, path2 = _pysiglib.check_kernel_paths(path1, path2)
+        batch_shape = path1.shape[:-2]
+        dimension = path1.shape[-1]
+        is_numpy = isinstance(path1, np.ndarray)
+        torch_path1 = _ensure_3d(torch.as_tensor(path1))
+        torch_path2 = _ensure_3d(torch.as_tensor(path2))
+        if len(torch_path1) == 0:
+            gram = torch_path1.new_empty((0, path1.shape[-2] - 1, path2.shape[-2] - 1))
+        else:
+            sk = LinearKernel() if static_kernel is None else static_kernel
+            gram = _validate_gram_tensor(sk(Context(), torch_path1, torch_path2), torch_path1, torch_path2)
 
         if method == "polynomial":
             result_data, state = _pysiglib.sig_kernel_poly_from_gram(
-                gram, list(data.batch_shape), data.dimension,
-                data.length[0], data.length[1], order, return_grid, _return_state,
-                data.type_ == "numpy", n_jobs)
+                gram, batch_shape, dimension, order, return_grid, _return_state, is_numpy, n_jobs)
         else:
             result_data = _pysiglib.sig_kernel_from_gram(
-                gram, list(data.batch_shape), data.dimension,
-                data.length[0], data.length[1], dyadic_order_1, dyadic_order_2,
-                return_grid, data.type_ == "numpy", n_jobs)
+                gram, batch_shape, dimension, dyadic_order_1, dyadic_order_2, return_grid, is_numpy, n_jobs)
 
     has_bad = _warn_if_non_finite(result_data, stacklevel=2)
 
@@ -596,42 +578,35 @@ def sig_kernel_gram(
     path1 = _ensure_3d(path1)
     path2 = path1 if symmetric else _ensure_3d(path2)
 
-    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"], False)
-
-    batch1 = data.data[0].batch_size
-    batch2 = data.data[1].batch_size
     out_shape = batch_shape_1 + batch_shape_2
 
     if method == "finite_difference" and not return_grid:
         builtin_spec = _builtin_static_kernel_spec(static_kernel)
         if builtin_spec is not None and _use_fused_sig_kernel_paths(
-            data.device, data.dimension, do1, do2, True, data.dtype, builtin_spec[0]
+            path1, do1, do2, True, builtin_spec[0], time_aug, lead_lag
         ):
             k_type, k_param = builtin_spec
-            if batch1 > 0 and batch2 > 0:
-                p1_arr, p2_arr = _maybe_transform_pair(
-                    data.path[0], data.path[1], symmetric, time_aug, lead_lag, end_time, n_jobs)
-                res = _pysiglib.sig_kernel_paths(
-                    p1_arr, p2_arr, True, (symmetric and do1 == do2),
-                    do1, do2, k_type, k_param, n_jobs)
-                _warn_if_non_finite(res, stacklevel=2)
-                if normalize:
-                    d1 = sig_kernel(p1_arr, p1_arr, dyadic_order=dyadic_order, method=method,
-                                    static_kernel=static_kernel, n_jobs=n_jobs)
-                    d2 = d1 if symmetric else sig_kernel(
-                        p2_arr, p2_arr, dyadic_order=dyadic_order, method=method,
-                        static_kernel=static_kernel, n_jobs=n_jobs)
-                    res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
-            else:
-                res = make_output(data, (batch1, batch2))
+            path1, path2 = _maybe_transform_pair(path1, path2, symmetric, time_aug, lead_lag, end_time, n_jobs)
+            res = _pysiglib.sig_kernel_paths(
+                path1, path2, True, (symmetric and do1 == do2),
+                do1, do2, k_type, k_param, n_jobs)
+            _warn_if_non_finite(res, stacklevel=2)
+            if normalize and 0 not in out_shape:
+                d1 = sig_kernel(path1, path1, dyadic_order=dyadic_order, method=method,
+                                static_kernel=static_kernel, n_jobs=n_jobs)
+                d2 = d1 if symmetric else sig_kernel(
+                    path2, path2, dyadic_order=dyadic_order, method=method,
+                    static_kernel=static_kernel, n_jobs=n_jobs)
+                res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
             return res.reshape(out_shape) if out_shape else res.squeeze()
 
     # Use torch for fallback paths (large-dimension CUDA, return_grid=True, polynomial, custom static kernels)
-    path1 = torch.as_tensor(data.path[0])
-    path2 = torch.as_tensor(data.path[1])
-
-    gl1 = dyadic_grid_length(data.length[0], do1) if method == "finite_difference" else data.length[0]
-    gl2 = dyadic_grid_length(data.length[1], do2) if method == "finite_difference" else data.length[1]
+    path1, path2 = _pysiglib.check_kernel_paths(path1, path2, is_gram=True)
+    is_numpy = isinstance(path1, np.ndarray)
+    path1, path2 = torch.as_tensor(path1), torch.as_tensor(path2)
+    batch1, batch2 = len(path1), len(path2)
+    l1, l2 = _path_lengths(path1, path2, lead_lag)
+    gl1, gl2 = dyadic_grid_length(l1, do1), dyadic_grid_length(l2, do2)
 
     ####################################
     # Now run computation in batches
@@ -657,7 +632,7 @@ def sig_kernel_gram(
         res = torch.empty(batch1, batch2, dtype=path1.dtype, device=path1.device)
 
     chunk_size = _auto_gram_chunk_size(
-        max_batch, batch1, batch2, gl1, gl2, data.length[0], data.length[1], data.dtype, return_grid)
+        max_batch, batch1, batch2, gl1, gl2, l1, l2, path1.dtype, return_grid)
     for start in range(0, idx_i.shape[0], chunk_size):
         end = min(start + chunk_size, idx_i.shape[0])
         ci = idx_i[start:end]
@@ -689,6 +664,6 @@ def sig_kernel_gram(
         out_shape = out_shape + (res.shape[-2], res.shape[-1])
     res = res.reshape(out_shape) if out_shape else res.squeeze()
 
-    if data.type_ == "numpy":
+    if is_numpy:
         return res.numpy()
     return res

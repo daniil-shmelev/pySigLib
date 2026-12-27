@@ -24,8 +24,7 @@ except ModuleNotFoundError as exc:
     ) from exc
 
 from ..branched.branched_sig import branched_sig_length
-from .._core.data_handlers import _infer_correction_degree
-from .._core.param_checks import check_type, check_non_neg
+from .._core.param_checks import _infer_correction_degree, check_type, check_non_neg
 from ..basis.sig_length import sig_length as _sig_length
 from ._ffi import _augmented_dim
 

@@ -18,9 +18,8 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.data_handlers import validate_sig_array
 from ..load_siglib import _pysiglib
-from .._core.param_checks import check_dtype, check_non_neg, check_type, check_type_multiple
+from .._core.param_checks import check_dtype, check_non_neg, check_type, check_type_multiple, validate_sig_array
 from ..basis.sig_length import aug_dim
 from ..basis.trees import _as_planar_forest_tuple, forest_to_idx, tree_to_idx
 

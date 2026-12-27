@@ -21,15 +21,15 @@ import torch
 
 import pysiglib
 import pysiglib.torch_api as torch_api
-from pysiglib._core.data_handlers import PathInputHandler, ScalarInputHandler
 from pysiglib._core.error_codes import err_msg
 from pysiglib._core.param_checks import ensure_contiguous_storage, should_check_cuda_warnings
+from pysiglib.load_siglib import _pysiglib
 from pysiglib.log_sig.log_sig_backprop import _log_sig_from_path_backprop
 from conftest import DEVICES, CUDA_AVAILABLE, check_close, skip_no_cuda
 
 
 # =========================================================================
-# data_handlers & error_codes
+# Array validation and error codes
 # =========================================================================
 
 def test_non_sig_inputs_reject_plus_one_width():
@@ -72,10 +72,13 @@ def test_non_sig_inputs_reject_plus_one_width():
         pysiglib.branched_sig_coef_backprop(path, trees, bad_bcoefs, bad_bcoefs)
 
 
-def test_scalar_input_handler_rejects_unsupported_device():
+def test_kernel_derivs_reject_unsupported_device():
+    path = torch.zeros((2, 5, 2), dtype=torch.float64)
     meta_scalar = torch.empty((2,), dtype=torch.float64, device="meta")
     with pytest.raises(ValueError, match="Unsupported torch device"):
-        ScalarInputHandler(meta_scalar, is_batch=True, data_name="derivs")
+        pysiglib.sig_kernel_backprop(meta_scalar, path, path, dyadic_order=0)
+    with pytest.raises(ValueError, match="Unsupported torch device"):
+        pysiglib.branched_sig_kernel_backprop(meta_scalar, path, path, depth=2, dyadic_order=0)
 
 
 def test_error_codes_handles_cuda_index_string_and_unknown_code():
@@ -95,17 +98,14 @@ def test_error_codes_handles_cuda_index_string_and_unknown_code():
 
 
 @skip_no_cuda
-def test_handlers_preserve_torch_device_and_non_default_stream():
+def test_bindings_preserve_torch_device_and_non_default_stream():
     rng = np.random.default_rng(7)
     x_np = rng.normal(size=(4, 8, 2))
     y_np = rng.normal(size=(4, 8, 2))
     dev = torch.device("cuda", 0)
 
-    # Handler device preservation
     p = torch.tensor(x_np, dtype=torch.float64, device=dev)
-    ph = PathInputHandler(p, False, False, "path")
-    assert ph.device == "cuda"
-    assert ph.torch_device == dev
+    assert pysiglib.sig_kernel(p, p, dyadic_order=0).device == dev
     assert pysiglib.sig(p, 2).device == dev
 
     # Non-default CUDA stream synchronization across CUSIG callers
@@ -251,6 +251,45 @@ def test_backprop_rejects_cpu_cuda_mismatch():
         _log_sig_from_path_backprop(ls_cpu.cuda(), path_cpu, deg)
     with pytest.raises(ValueError):
         pysiglib.branched_sig_backprop(path_cpu, bsig_cpu.cuda(), bsig_cpu.cuda(), deg)
+    with pytest.raises(ValueError, match="same device"):
+        pysiglib.sig_kernel_backprop(torch.ones(2, dtype=path_cpu.dtype, device="cuda"),
+                                     path_cpu, path_cpu, dyadic_order=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_backprop_validates_paths_and_derivs(device):
+    x = torch.zeros((2, 3, 4, 2), device=device)
+    derivs = x.new_ones((2, 3))
+    with pytest.raises(ValueError, match="different dimensions"):
+        pysiglib.sig_kernel_backprop(derivs, x, x[..., :1], dyadic_order=0)
+    with pytest.raises(ValueError, match="same dtype"):
+        pysiglib.sig_kernel_backprop(derivs, x, x.double(), dyadic_order=0)
+    with pytest.raises(ValueError, match="batch shape"):
+        pysiglib.sig_kernel_backprop(derivs, x, x.transpose(0, 1), dyadic_order=0)
+    with pytest.raises(ValueError, match="batch shape"):
+        pysiglib.sig_kernel_backprop(derivs.T, x, x, dyadic_order=0)
+    with pytest.raises(ValueError, match="batch size"):
+        pysiglib.sig_kernel_gram_backprop(derivs, x, x, dyadic_order=0)
+
+
+@pytest.mark.parametrize("device", ["numpy", *DEVICES])
+@pytest.mark.parametrize("branched", [False, True])
+def test_grid_backprop_preserves_leading_dims(device, branched):
+    rng = np.random.default_rng(94)
+    x = rng.normal(scale=.1, size=(2, 3, 4, 2))
+    y = rng.normal(scale=.1, size=(2, 3, 5, 2))
+    derivs = rng.normal(size=(2, 3, 5, 7)).swapaxes(-1, -2)
+    if device != "numpy":
+        x, y, derivs = (torch.as_tensor(a, device=device) for a in (x, y, derivs))
+    backprop = pysiglib.branched_sig_kernel_backprop if branched else pysiglib.sig_kernel_backprop
+    opts = dict(dyadic_order=(1, 0), return_grid=True, right_deriv=True)
+    if branched:
+        opts["depth"] = 2
+    actual = backprop(derivs, x, y, **opts)
+    flat = backprop(derivs.reshape(6, 7, 5), x.reshape(6, 4, 2), y.reshape(6, 5, 2), **opts)
+    for result, ref, path in zip(actual, flat, (x, y)):
+        assert result.shape == path.shape
+        check_close(result, ref.reshape(path.shape))
 
 
 @pytest.mark.parametrize("device", ["numpy", *DEVICES])
@@ -690,7 +729,7 @@ def test_contiguous_views_are_zero_copy_and_no_warning(device):
         view_x = base_t[2:5]
         view_y = base_t[1:4]
         assert view_x.storage_offset() > 0
-        assert PathInputHandler(view_x, False, False, "path").path is view_x
+        assert _pysiglib.check_kernel_paths(view_x, view_y)[0] is view_x
 
         sig_view = pysiglib.sig(view_x, 3)
         sig_copy = pysiglib.sig(view_x.clone(), 3)
@@ -765,7 +804,7 @@ def test_numpy_views_unaligned_and_readonly_no_warning():
         # Offset NumPy view matches owned copy end-to-end
         view_x = base[2:5]
         view_y = base[1:4]
-        assert PathInputHandler(view_x, False, False, "path").path is view_x
+        assert _pysiglib.check_kernel_paths(view_x, view_y)[0] is view_x
         check_close(pysiglib.sig(view_x, 3), pysiglib.sig(view_x.copy(), 3))
         check_close(pysiglib.sig_kernel(view_x, view_y, dyadic_order=0), pysiglib.sig_kernel(view_x.copy(), view_y.copy(), dyadic_order=0))
         check_close(pysiglib.sig_score(view_x, view_y[0], dyadic_order=0), pysiglib.sig_score(view_x.copy(), view_y[0].copy(), dyadic_order=0))

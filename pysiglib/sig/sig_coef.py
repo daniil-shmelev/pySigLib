@@ -18,10 +18,9 @@ from typing import Union
 import numpy as np
 import torch
 
-from .._core.param_checks import check_word_or_word_list, check_type, check_non_neg
+from .._core.param_checks import check_word_or_word_list, check_type, check_non_neg, validate_sig_array
 from ..basis.sig_length import aug_dim
 from ..load_siglib import _pysiglib
-from .._core.data_handlers import validate_sig_array
 
 
 def _check_coef_method(method):

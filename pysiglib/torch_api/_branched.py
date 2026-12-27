@@ -43,8 +43,7 @@ from ..branched.branched_sig_join import branched_sig_join as branched_sig_join_
 from ..branched.branched_log_sig_join import (
     branched_log_sig_join as branched_log_sig_join_forward,
 )
-from .._core.data_handlers import displacement_to_path
-from .._core.param_checks import check_type
+from .._core.param_checks import check_type, displacement_to_path
 from ._common import _has_non_empty_correction, _reject_forward_ad, _require_first_order, _use_custom_op
 from ._ops import (
     branched_sig_op,

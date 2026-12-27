@@ -20,7 +20,6 @@ import torch
 
 from .._core.param_checks import check_type
 from ..load_siglib import _pysiglib
-from .._core.data_handlers import CorrectionInputHandler, PathInputHandler
 from .branched_sig import branched_sig
 from ..sig.transform_path import transform_path
 
@@ -294,17 +293,8 @@ def branched_log_sig(
     """
     method = _resolve_branched_log_sig_method(method, planar)
     if method == 3:
-        input_data = PathInputHandler(path, time_aug, lead_lag, "path")
-        if input_data.data_length == 0:
-            raise ValueError(
-                "branched_log_sig method 3 received an empty path")
-        if correction is not None:
-            correction_data = CorrectionInputHandler(
-                correction, input_data, degree,
-            )
-            if correction_data.length != 0:
-                raise ValueError(
-                    "correction is not supported with branched_log_sig method=3")
+        if correction is not None and _pysiglib.check_correction(path, correction, degree, lead_lag) is not None:
+            raise ValueError("correction is not supported with branched_log_sig method=3")
         if time_aug or lead_lag:
             path = transform_path(
                 path, time_aug=time_aug, lead_lag=lead_lag,

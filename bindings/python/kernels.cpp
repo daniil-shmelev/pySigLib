@@ -23,9 +23,43 @@ uint64_t dyadic_len(uint64_t path_len, uint64_t dyadic_order) {
     return ((path_len - 1) << dyadic_order) + 1;
 }
 
+std::pair<PathView, PathView> extract_kernel_paths(nb::handle path1, nb::handle path2, bool is_gram) {
+    PathView p1 = extract_path(path1, false, false, 0.0, "path1");
+    PathView p2 = path1.is(path2) ? p1 : extract_path(path2, false, false, 0.0, "path2");
+    check_compatible(p1.arr, p2.arr, p1.batch_shape, p2.batch_shape, "path1, path2", !is_gram);
+    if (p1.data_dimension != p2.data_dimension) {
+        throw nb::value_error("path1, path2 have different dimensions");
+    }
+    if (!p1.data_length || !p2.data_length) {
+        throw nb::value_error("path lengths must be positive");
+    }
+    return {std::move(p1), std::move(p2)};
+}
+
+std::pair<uint64_t, uint64_t> gram_lengths(const ArrayView& gram, uint64_t batch_size) {
+    if (gram.shape.size() != 3 || gram.shape[0] != batch_size) {
+        throw nb::value_error("gram must have shape (batch_size, length1 - 1, length2 - 1)");
+    }
+    return {gram.shape[1] + 1, gram.shape[2] + 1};
+}
+
+ArrayView extract_kernel_input(nb::handle obj, const char* name, const ArrayView& ref, uint64_t size) {
+    ArrayView input = extract_input(obj, name);
+    check_compatible(ref, input, {}, {}, name, false);
+    if (input.storage.size() != size) {
+        throw nb::value_error((std::string(name) + " has an invalid size").c_str());
+    }
+    return input;
+}
+
 } // namespace
 
 void bind_kernels(nb::module_& m) {
+    m.def("check_kernel_paths", [](nb::object path1, nb::object path2, bool is_gram) {
+        auto [p1, p2] = extract_kernel_paths(path1, path2, is_gram);
+        return nb::make_tuple(p1.arr.owner, p2.arr.owner);
+    }, nb::arg("path1"), nb::arg("path2"), nb::arg("is_gram") = false);
+
     // 1. sig_kernel_paths (fused CPU/CUDA forward directly from paths)
     m.def("sig_kernel_paths", [](nb::object path1, nb::object path2,
                                  bool is_gram, bool symmetric,
@@ -33,12 +67,7 @@ void bind_kernels(nb::module_& m) {
                                  int kernel_type, double kernel_param,
                                  int n_jobs) -> nb::object {
         check_n_jobs(n_jobs);
-        PathView p1 = extract_path(path1, false, false, 0.0, "path1");
-        PathView p2 = extract_path(path2, false, false, 0.0, "path2");
-        check_compatible(p1.arr, p2.arr, p1.batch_shape, p2.batch_shape, "path1, path2", !is_gram);
-        if (p1.data_dimension != p2.data_dimension) {
-            throw nb::value_error("path1, path2 have different dimensions");
-        }
+        auto [p1, p2] = extract_kernel_paths(path1, path2, is_gram);
 
         Shape out_shape = is_gram ? Shape{p1.batch_size, p2.batch_size} : p1.batch_shape;
         ArrayView result = alloc_output(p1.arr, out_shape);
@@ -69,9 +98,15 @@ void bind_kernels(nb::module_& m) {
                                           bool left_deriv, bool right_deriv,
                                           int n_jobs, const std::string& func_name) -> nb::tuple {
         check_n_jobs(n_jobs);
-        PathView p1 = extract_path(path1, false, false, 0.0, "path1");
-        PathView p2 = extract_path(path2, false, false, 0.0, "path2");
+        auto [p1, p2] = extract_kernel_paths(path1, path2, is_gram);
         ArrayView dv = extract_input(derivs, "derivs");
+        check_compatible(p1.arr, dv, {}, {}, "derivs, path1 and path2", false);
+        if (dv.storage.size() != (is_gram ? p1.batch_size * p2.batch_size : p1.batch_size)) {
+            throw nb::value_error("batch size for derivs does not match batch size of paths");
+        }
+        if (!is_gram && p1.batch_shape.size() > 1 && dv.shape != p1.batch_shape) {
+            throw nb::value_error("derivs shape does not match path batch shape");
+        }
 
         ArrayView ld, rd;
         if (left_deriv) ld = alloc_output(p1.arr, p1.arr.shape);
@@ -92,6 +127,10 @@ void bind_kernels(nb::module_& m) {
                 std::string full_name = "pysiglib." + func_name;
                 throw_native_error(full_name.c_str(), err, p1.arr.device);
             }
+        } else {
+            // In a rectangular Gram matrix only one of the two batches may be empty.
+            if (left_deriv && p1.batch_size) ld.owner.attr(ld.kind == ArrayKind::NumPy ? "fill" : "fill_")(0);
+            if (right_deriv && p2.batch_size) rd.owner.attr(rd.kind == ArrayKind::NumPy ? "fill" : "fill_")(0);
         }
         return nb::make_tuple(
             left_deriv ? ld.owner : nb::none(),
@@ -104,11 +143,11 @@ void bind_kernels(nb::module_& m) {
 
     // 3. sig_kernel_from_gram (finite difference PDE solver)
     m.def("sig_kernel_from_gram", [](nb::object gram_obj, Shape out_shape,
-                                     uint64_t dimension, uint64_t length1, uint64_t length2,
-                                     uint64_t do1, uint64_t do2, bool return_grid,
+                                     uint64_t dimension, uint64_t do1, uint64_t do2, bool return_grid,
                                      bool out_is_numpy, int n_jobs) -> nb::object {
         ArrayView gram = extract_input(gram_obj, "gram");
         uint64_t batch_size = shape_product(out_shape);
+        auto [length1, length2] = gram_lengths(gram, batch_size);
         if (return_grid) {
             out_shape.push_back(dyadic_len(length1, do1));
             out_shape.push_back(dyadic_len(length2, do2));
@@ -130,16 +169,16 @@ void bind_kernels(nb::module_& m) {
         }
         return result.owner;
     }, nb::arg("gram"), nb::arg("batch_shape"), nb::arg("dimension"),
-       nb::arg("length1"), nb::arg("length2"), nb::arg("do1"), nb::arg("do2"),
+       nb::arg("do1"), nb::arg("do2"),
        nb::arg("return_grid"), nb::arg("out_is_numpy"), nb::arg("n_jobs") = 1);
 
     // 4. sig_kernel_poly_from_gram (polynomial solver)
     m.def("sig_kernel_poly_from_gram", [](nb::object gram_obj, Shape out_shape,
-                                          uint64_t dimension, uint64_t length1, uint64_t length2,
-                                          uint64_t order, bool return_grid, bool return_state,
+                                          uint64_t dimension, uint64_t order, bool return_grid, bool return_state,
                                           bool out_is_numpy, int n_jobs) -> nb::tuple {
         ArrayView gram = extract_input(gram_obj, "gram");
         uint64_t batch_size = shape_product(out_shape);
+        auto [length1, length2] = gram_lengths(gram, batch_size);
         if (return_grid) {
             out_shape.push_back(length1);
             out_shape.push_back(length2);
@@ -149,7 +188,7 @@ void bind_kernels(nb::module_& m) {
 
         ArrayView state;
         if (return_state) {
-            Shape st_shape{batch_size, length1 > 0 ? length1 - 1 : 0, length2 > 0 ? length2 - 1 : 0, 2, order + 1};
+            Shape st_shape{batch_size, length1 - 1, length2 - 1, 2, order + 1};
             state = alloc_output(gram, st_shape, ArrayKind::Torch);
         }
 
@@ -167,7 +206,7 @@ void bind_kernels(nb::module_& m) {
         }
         return nb::make_tuple(result.owner, return_state ? state.owner : nb::none());
     }, nb::arg("gram"), nb::arg("batch_shape"), nb::arg("dimension"),
-       nb::arg("length1"), nb::arg("length2"), nb::arg("order"),
+       nb::arg("order"),
        nb::arg("return_grid"), nb::arg("return_state"), nb::arg("out_is_numpy"),
        nb::arg("n_jobs") = 1);
 
@@ -175,18 +214,22 @@ void bind_kernels(nb::module_& m) {
     m.def("sig_kernel_backprop_gram", [](nb::object gram_obj, nb::object derivs_obj,
                                          nb::object k_grid_obj, nb::object state_obj,
                                          Shape out_shape,
-                                         uint64_t dimension, uint64_t length1, uint64_t length2,
-                                         uint64_t do1, uint64_t do2,
+                                         uint64_t dimension, uint64_t do1, uint64_t do2,
                                          bool is_poly, uint64_t order,
                                          bool return_grid, int n_jobs) -> nb::object {
         ArrayView gram = extract_input(gram_obj, "gram");
-        ArrayView derivs = extract_input(derivs_obj, "derivs");
-        ArrayView k_grid;
-        if (!k_grid_obj.is_none()) k_grid = extract_input(k_grid_obj, "k_grid");
-        ArrayView state;
-        if (!state_obj.is_none()) state = extract_input(state_obj, "state");
-
         uint64_t batch_size = shape_product(out_shape);
+        auto [length1, length2] = gram_lengths(gram, batch_size);
+        uint64_t grid_size = is_poly ? batch_size * length1 * length2
+                                     : batch_size * dyadic_len(length1, do1) * dyadic_len(length2, do2);
+        ArrayView derivs = extract_kernel_input(derivs_obj, "derivs", gram, return_grid ? grid_size : batch_size);
+        ArrayView k_grid;
+        if (!k_grid_obj.is_none()) k_grid = extract_kernel_input(k_grid_obj, "k_grid", gram, grid_size);
+        ArrayView state;
+        if (!state_obj.is_none()) {
+            state = extract_kernel_input(state_obj, "state", gram, gram.storage.size() * 2 * (order + 1));
+        }
+
         out_shape.push_back(length1 - 1);
         out_shape.push_back(length2 - 1);
         ArrayView result = alloc_output(gram, out_shape, ArrayKind::Torch);
@@ -215,17 +258,17 @@ void bind_kernels(nb::module_& m) {
         }
         return result.owner;
     }, nb::arg("gram"), nb::arg("derivs"), nb::arg("k_grid").none(), nb::arg("state").none(),
-       nb::arg("batch_shape"), nb::arg("dimension"), nb::arg("length1"), nb::arg("length2"),
+       nb::arg("batch_shape"), nb::arg("dimension"),
        nb::arg("do1"), nb::arg("do2"), nb::arg("is_poly"), nb::arg("order"),
        nb::arg("return_grid"), nb::arg("n_jobs") = 1);
 
     // 6. branched_sig_kernel_from_gram (FD forward)
     m.def("branched_sig_kernel_from_gram", [](nb::object gram_obj, Shape out_shape,
-                                              uint64_t dimension, uint64_t length1, uint64_t length2,
-                                              uint64_t depth, uint64_t do1, uint64_t do2,
+                                              uint64_t dimension, uint64_t depth, uint64_t do1, uint64_t do2,
                                               bool return_grid, bool out_is_numpy, int n_jobs) -> nb::object {
         ArrayView gram = extract_input(gram_obj, "gram");
         uint64_t batch_size = shape_product(out_shape);
+        auto [length1, length2] = gram_lengths(gram, batch_size);
         if (return_grid) {
             out_shape.push_back(dyadic_len(length1, do1));
             out_shape.push_back(dyadic_len(length2, do2));
@@ -246,7 +289,7 @@ void bind_kernels(nb::module_& m) {
         }
         return result.owner;
     }, nb::arg("gram"), nb::arg("batch_shape"), nb::arg("dimension"),
-       nb::arg("length1"), nb::arg("length2"), nb::arg("depth"),
+       nb::arg("depth"),
        nb::arg("do1"), nb::arg("do2"), nb::arg("return_grid"),
        nb::arg("out_is_numpy"), nb::arg("n_jobs") = 1);
 
@@ -254,15 +297,16 @@ void bind_kernels(nb::module_& m) {
     m.def("branched_sig_kernel_backprop_gram", [](nb::object gram_obj, nb::object derivs_obj,
                                                   nb::object k_stack_obj,
                                                   Shape out_shape,
-                                                  uint64_t dimension, uint64_t length1, uint64_t length2,
-                                                  uint64_t depth, uint64_t do1, uint64_t do2,
+                                                  uint64_t dimension, uint64_t depth, uint64_t do1, uint64_t do2,
                                                   bool return_grid, int n_jobs) -> nb::object {
         ArrayView gram = extract_input(gram_obj, "gram");
-        ArrayView derivs = extract_input(derivs_obj, "derivs");
-        ArrayView k_stack;
-        if (!k_stack_obj.is_none()) k_stack = extract_input(k_stack_obj, "k_stack");
-
         uint64_t batch_size = shape_product(out_shape);
+        auto [length1, length2] = gram_lengths(gram, batch_size);
+        uint64_t grid_size = batch_size * dyadic_len(length1, do1) * dyadic_len(length2, do2);
+        ArrayView derivs = extract_kernel_input(derivs_obj, "derivs", gram, return_grid ? grid_size : batch_size);
+        ArrayView k_stack;
+        if (!k_stack_obj.is_none()) k_stack = extract_kernel_input(k_stack_obj, "k_stack", gram, (depth + 1) * grid_size);
+
         out_shape.push_back(length1 - 1);
         out_shape.push_back(length2 - 1);
         ArrayView result = alloc_output(gram, out_shape, ArrayKind::Torch);
@@ -283,7 +327,7 @@ void bind_kernels(nb::module_& m) {
         }
         return result.owner;
     }, nb::arg("gram"), nb::arg("derivs"), nb::arg("k_stack").none(),
-       nb::arg("batch_shape"), nb::arg("dimension"), nb::arg("length1"), nb::arg("length2"),
+       nb::arg("batch_shape"), nb::arg("dimension"),
        nb::arg("depth"), nb::arg("do1"), nb::arg("do2"),
        nb::arg("return_grid"), nb::arg("n_jobs") = 1);
 

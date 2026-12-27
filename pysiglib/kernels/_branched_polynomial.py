@@ -21,8 +21,6 @@ per-segment corrections of level ``k``, which scale by ``a**k``, and solves ever
 The equations are in ``siglib/shared/branched_polynomial.h`` and ``branched_polynomial_corrected.h``.
 """
 
-from types import SimpleNamespace
-
 import numpy as np
 import torch
 
@@ -66,9 +64,7 @@ def branched_increment_gram(static_kernel, path1, path2):
     elif not isinstance(static_kernel, StaticKernel):
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
     ctx = Context()
-    expected = SimpleNamespace(dtype=str(path1.dtype)[6:], torch_device=path1.device,
-                               batch_size=len(path1), length=(path1.shape[1], path2.shape[1]))
-    return static_kernel, ctx, _validate_gram_tensor(static_kernel(ctx, path1, path2), expected)
+    return static_kernel, ctx, _validate_gram_tensor(static_kernel(ctx, path1, path2), path1, path2)
 
 
 def scaled_pairs(path1, path2, same, corrections, channels, static_kernel, order, n_jobs=1, max_batch=-1, fits=None):
@@ -208,7 +204,7 @@ class ClosedFormPairs(_ScaledPairs):
         # Fused pairs gather two paths instead of the increments.
         shape = lengths if fit or self._fused_spec(sides) is None else (sum(lengths) + 1, self.dimension + 1)
         return _auto_gram_chunk_size(-1, *(len(self.paths[s]) for s in sides), *lengths, *shape,
-                                     str(self.solver_dtype)[6:], grid)
+                                     self.solver_dtype, grid)
 
     def _fit(self, side):
         """Fit one scale per path in feature space, before forming any cross pairs."""
