@@ -83,7 +83,7 @@ def _resolve_branched_log_sig_method(method: Optional[int], planar: bool) -> int
     return method
 
 
-@torch._dynamo.assume_constant_result
+@torch.compiler.assume_constant_result
 def branched_log_sig_length(
         dimension: int,
         degree: int,

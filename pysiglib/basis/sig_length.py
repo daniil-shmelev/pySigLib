@@ -24,7 +24,7 @@ def aug_dim(dimension: int, time_aug: bool, lead_lag: bool) -> int:
     return (2 * dimension if lead_lag else dimension) + (1 if time_aug else 0)
 
 
-@torch._dynamo.assume_constant_result
+@torch.compiler.assume_constant_result
 def sig_length(
         dimension : int,
         degree : int,
@@ -99,7 +99,7 @@ def sig_length(
 
     return _pysiglib.sig_length(dimension, degree, time_aug, lead_lag, scalar_term)
 
-@torch._dynamo.assume_constant_result
+@torch.compiler.assume_constant_result
 def log_sig_length(
         dimension : int,
         degree : int,

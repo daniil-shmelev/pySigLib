@@ -67,7 +67,7 @@ def prepare_branched_sig(
         dimension, degree, use_disk, time_aug, lead_lag, planar, device)
 
 
-@torch._dynamo.assume_constant_result
+@torch.compiler.assume_constant_result
 def branched_sig_length(dimension: int, degree: int, *, planar: bool = False, scalar_term: bool = False) -> int:
     """
     Returns the length of a truncated branched signature.
