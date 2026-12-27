@@ -31,8 +31,6 @@ jobs:
             python-version: "3.11"
           - os: windows-latest
             python-version: "3.14"
-          - os: macos-15
-            python-version: "3.14"
 
     steps:
       - name: Checkout code
