@@ -98,6 +98,7 @@ provider = "_pin_provider"
 provider-path = "."
 
 [tool.scikit-build.cmake.define]
+PYSIGLIB_PYTHON_BINDINGS = "ON"
 PYSIGLIB_JAX_FFI = {env = "PYSIGLIB_JAX_FFI", default = "ON"}
 PYSIGLIB_AVX     = {env = "SIGLIB_VEC", default = "ON"}
 

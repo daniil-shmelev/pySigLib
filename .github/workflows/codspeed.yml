@@ -41,6 +41,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DPYSIGLIB_BENCHMARKS=ON \
             -DPYSIGLIB_JAX_FFI=OFF \
+            -DPYSIGLIB_PYTHON_BINDINGS=OFF \
             -DCODSPEED_MODE=simulation
           cmake --build build --target bench_cpsig -j$(nproc)
 
@@ -56,6 +57,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DPYSIGLIB_BENCHMARKS=ON \
             -DPYSIGLIB_JAX_FFI=OFF \
+            -DPYSIGLIB_PYTHON_BINDINGS=OFF \
             -DCODSPEED_MODE=memory
           cmake --build build-memory --target bench_cpsig -j$(nproc)
 

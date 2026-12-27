@@ -27,7 +27,12 @@ include(CheckLanguage)
 # Options
 # ---------------------------------------------------------------------------
 option(PYSIGLIB_AVX  "Enable runtime CPU SIMD dispatch (SSE2/AVX2/NEON)"      ON)
-option(PYSIGLIB_PYTHON_BINDINGS "Build nanobind Python bindings" ON)
+if(DEFINED SKBUILD)
+    set(_default_python_bindings ON)
+else()
+    set(_default_python_bindings OFF)
+endif()
+option(PYSIGLIB_PYTHON_BINDINGS "Build nanobind Python bindings" ${_default_python_bindings})
 option(PYSIGLIB_JAX_FFI "Build JAX FFI support when headers are available" ON)
 option(PYSIGLIB_BENCHMARKS "Build CodSpeed / Google Benchmark harness" OFF)
 option(PYSIGLIB_TESTS "Build C++ unit tests (Google Test)" OFF)
