@@ -24,7 +24,7 @@ from .._core.param_checks import (
     should_check_cuda_warnings,
 )
 from ..load_siglib import _pysiglib
-from .._core.data_handlers import MultiplePathInputHandler, ScalarOutputHandler, GridOutputHandler
+from .._core.data_handlers import MultiplePathInputHandler, make_output
 from .static_kernels import StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, Context
 
 
@@ -173,14 +173,6 @@ def _has_negative(arr):
     if not should_check_cuda_warnings(arr):
         return False
     return (arr < 0).any().item()
-
-
-def _alloc_array(shape, dtype_str, type_, device="cpu", zero=False):
-    if type_ == "numpy":
-        dt = np.float32 if dtype_str == "float32" else np.float64
-        return np.zeros(shape, dtype=dt) if zero else np.empty(shape, dtype=dt)
-    dt = torch.float32 if dtype_str == "float32" else torch.float64
-    return torch.zeros(shape, dtype=dt, device=device) if zero else torch.empty(shape, dtype=dt, device=device)
 
 
 def _maybe_transform_pair(p1, p2, symmetric, time_aug, lead_lag, end_time, n_jobs):
@@ -358,16 +350,14 @@ def sig_kernel(
         path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
 
-    data = MultiplePathInputHandler([path1, path2], False, False, 0., ["path1", "path2"])
-
+    data = MultiplePathInputHandler([path1, path2], False, False, ["path1", "path2"])
 
     if data.batch_size == 0:
-        if not return_grid:
-            result_data = ScalarOutputHandler(data).data
-        else:
-            dyadic_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
-            dyadic_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
-            result_data = GridOutputHandler(dyadic_len_1, dyadic_len_2, data).data
+        out_shape = data.batch_shape
+        if return_grid:
+            out_shape += (dyadic_grid_length(data.length[0], dyadic_order_1),
+                          dyadic_grid_length(data.length[1], dyadic_order_2))
+        result_data = make_output(data, out_shape)
         if _return_state:
             state = torch.as_tensor(data.path[0]).new_empty(
                 (0, data.length[0] - 1, data.length[1] - 1, 2, order + 1))
@@ -606,7 +596,7 @@ def sig_kernel_gram(
     path1 = _ensure_3d(path1)
     path2 = path1 if symmetric else _ensure_3d(path2)
 
-    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"], False)
+    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"], False)
 
     batch1 = data.data[0].batch_size
     batch2 = data.data[1].batch_size
@@ -633,8 +623,7 @@ def sig_kernel_gram(
                         static_kernel=static_kernel, n_jobs=n_jobs)
                     res = _safe_normalize(res, d1[:, None], d2[None, :], "sig_kernel_gram(normalize=True)")
             else:
-                out_dev = data.path[0].device if data.type_ == "torch" else "cpu"
-                res = _alloc_array((batch1, batch2), data.dtype, data.type_, device=out_dev)
+                res = make_output(data, (batch1, batch2))
             return res.reshape(out_shape) if out_shape else res.squeeze()
 
     # Use torch for fallback paths (large-dimension CUDA, return_grid=True, polynomial, custom static kernels)

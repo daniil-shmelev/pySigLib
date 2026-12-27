@@ -67,7 +67,7 @@ def check_corrections(corrections, paths, depth, method, static_kernel, lead_lag
         if 0 not in getattr(correction, "shape", ()):
             check_correction_method(method, static_kernel)
         try:
-            path_data = PathInputHandler(path, False, lead_lag, 0., "path")
+            path_data = PathInputHandler(path, False, lead_lag, "path")
             # Every level is allowed at infinite depth.
             limit = (np.shape(correction) or (0,))[-1] + 1 if method == "polynomial" else depth
             handler = CorrectionInputHandler(correction, path_data, limit)

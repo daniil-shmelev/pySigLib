@@ -342,7 +342,7 @@ def log_sig(
     if method == 3:
         if correction is not None:
             correction_data = CorrectionInputHandler(
-                correction, PathInputHandler(path, time_aug, lead_lag, end_time, "path"), degree)
+                correction, PathInputHandler(path, time_aug, lead_lag, "path"), degree)
             if correction_data.length != 0:
                 raise ValueError("correction is not supported with log_sig method=3")
         if time_aug or lead_lag:

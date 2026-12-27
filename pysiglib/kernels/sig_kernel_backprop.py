@@ -24,13 +24,13 @@ from ..sig.transform_path_backprop import transform_path_backprop
 from .sig_kernel import (
     sig_kernel, _ensure_3d, _validate_gram_tensor, _parse_sig_kernel_method,
     _builtin_static_kernel_spec, _use_fused_sig_kernel_paths,
-    _auto_gram_chunk_size, _alloc_array, _maybe_transform_pair,
+    _auto_gram_chunk_size, _maybe_transform_pair,
 )
 from .._core.param_checks import check_type, check_n_jobs, dyadic_grid_length
 from ..load_siglib import _pysiglib
 from .._core.data_handlers import (
     MultiplePathInputHandler, ScalarInputHandler,
-    PathInputHandler, PathOutputHandler, check_handlers_compatible,
+    PathInputHandler, check_handlers_compatible, make_output,
 )
 from .static_kernels import StaticKernel, LinearKernel, Context
 
@@ -243,7 +243,7 @@ def sig_kernel_backprop(
             rd = rd.reshape(*leading_shape, *rd.shape[-2:])
         return ld, rd
 
-    raw_data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"])
+    raw_data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"])
 
     if _state is not None and method != "polynomial":
         raise ValueError("_state is only supported for method='polynomial'")
@@ -263,7 +263,7 @@ def sig_kernel_backprop(
         raise ValueError("kernel must be a child class of pysiglib.StaticKernel")
 
     if return_grid:
-        derivs_data = PathInputHandler(derivs, False, False, 0., "derivs")
+        derivs_data = PathInputHandler(derivs, False, False, "derivs")
     else:
         derivs_data = ScalarInputHandler(derivs, bool(raw_data.batch_shape), "derivs")
 
@@ -281,7 +281,7 @@ def sig_kernel_backprop(
 
     k_grid_data = None
     if k_grid is not None and method != "polynomial":
-        k_grid_data = PathInputHandler(k_grid, False, False, 0., "k_grid")
+        k_grid_data = PathInputHandler(k_grid, False, False, "k_grid")
         check_handlers_compatible(raw_data, k_grid_data, "k_grid, path1 and path2")
         dl1 = dyadic_grid_length(raw_data.length[0], dyadic_order_1)
         dl2 = dyadic_grid_length(raw_data.length[1], dyadic_order_2)
@@ -292,14 +292,14 @@ def sig_kernel_backprop(
             )
 
     if raw_data.batch_size == 0:
-        ld = PathOutputHandler(raw_data.data[0].data_length, raw_data.data[0].data_dimension, raw_data.data[0]).data
-        rd = PathOutputHandler(raw_data.data[1].data_length, raw_data.data[1].data_dimension, raw_data.data[1]).data
-        return (ld if left_deriv else None), (rd if right_deriv else None)
+        ld = make_output(raw_data, path1.shape) if left_deriv else None
+        rd = make_output(raw_data, path2.shape) if right_deriv else None
+        return ld, rd
 
     if time_aug or lead_lag:
         path1 = transform_path(path1, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         path2 = transform_path(path2, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
-        data = MultiplePathInputHandler([path1, path2], False, False, end_time, ["path1", "path2"])
+        data = MultiplePathInputHandler([path1, path2], False, False, ["path1", "path2"])
     else:
         data = raw_data
 
@@ -519,7 +519,7 @@ def sig_kernel_gram_backprop(
         if k_grid is not None:
             k_grid = k_grid.reshape(flat_B1, flat_B2, *k_grid.shape[n1 + n2:])
 
-    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"], False)
+    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"], False)
     batch1 = data.data[0].batch_size
     batch2 = data.data[1].batch_size
 
@@ -533,10 +533,9 @@ def sig_kernel_gram_backprop(
             if derivs_data.batch_size != batch1 * batch2:
                 raise ValueError("derivs shape does not match batch sizes of path1 and path2")
 
-            out_dev = data.path[0].device if data.type_ == "torch" else "cpu"
             if batch1 == 0 or batch2 == 0:
-                ld = _alloc_array((*batch_shape_1, data.data[0].data_length, data.data[0].data_dimension), data.dtype, data.type_, device=out_dev, zero=True) if left_deriv else None
-                rd = _alloc_array((*batch_shape_2, data.data[1].data_length, data.data[1].data_dimension), data.dtype, data.type_, device=out_dev, zero=True) if right_deriv else None
+                ld = make_output(data, (*batch_shape_1, *path1.shape[-2:]), zero=True) if left_deriv else None
+                rd = make_output(data, (*batch_shape_2, *path2.shape[-2:]), zero=True) if right_deriv else None
                 return ld, rd
 
             p1_arr, p2_arr = _maybe_transform_pair(
@@ -551,7 +550,7 @@ def sig_kernel_gram_backprop(
                 rd = rd.reshape(*batch_shape_2, *rd.shape[-2:])
             return ld, rd
 
-    derivs_check = PathInputHandler(derivs, False, False, 0., "derivs") if return_grid else ScalarInputHandler(derivs, True, "derivs")
+    derivs_check = PathInputHandler(derivs, False, False, "derivs") if return_grid else ScalarInputHandler(derivs, True, "derivs")
     check_handlers_compatible(data, derivs_check, "derivs, path1 and path2", check_batch=False)
     gl1 = dyadic_grid_length(data.length[0], do1) if method == "finite_difference" else data.length[0]
     gl2 = dyadic_grid_length(data.length[1], do2) if method == "finite_difference" else data.length[1]
@@ -561,7 +560,7 @@ def sig_kernel_gram_backprop(
         raise ValueError(f"derivs must have shape {expected_derivs_shape}, got {actual_derivs_shape}")
 
     if k_grid is not None and method != "polynomial":
-        k_grid_check = PathInputHandler(k_grid, False, False, 0., "k_grid")
+        k_grid_check = PathInputHandler(k_grid, False, False, "k_grid")
         check_handlers_compatible(data, k_grid_check, "k_grid, path1 and path2", check_batch=False)
         expected_k_grid_shape = (batch1, batch2, gl1, gl2)
         if tuple(k_grid_check.path.shape) != expected_k_grid_shape:

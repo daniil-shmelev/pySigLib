@@ -169,10 +169,10 @@ def branched_sig_kernel_backprop(
             rd = rd.reshape(*leading_shape, *rd.shape[-2:])
         return ld, rd
 
-    original = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"])
+    original = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"])
 
     if return_grid:
-        derivs_data = PathInputHandler(derivs, False, False, 0., "derivs")
+        derivs_data = PathInputHandler(derivs, False, False, "derivs")
     else:
         derivs_data = ScalarInputHandler(derivs, bool(original.batch_shape), "derivs")
     check_handlers_compatible(original, derivs_data, "derivs, path1 and path2", check_batch=False)
@@ -187,7 +187,7 @@ def branched_sig_kernel_backprop(
 
     k_stack_data = None
     if k_stack is not None:
-        k_stack_data = PathInputHandler(k_stack, False, False, 0., "k_stack")
+        k_stack_data = PathInputHandler(k_stack, False, False, "k_stack")
         check_handlers_compatible(original, k_stack_data, "k_stack, path1 and path2", check_batch=False)
         expected = original.batch_shape + (depth + 1, grid_len_1, grid_len_2)
         if tuple(k_stack_data.path.shape) != expected:
@@ -199,7 +199,7 @@ def branched_sig_kernel_backprop(
 
     same = path1 is path2
     path1, path2 = _maybe_transform_pair(path1, path2, same, time_aug, lead_lag, end_time, n_jobs)
-    data = MultiplePathInputHandler([path1, path2], False, False, end_time, ["path1", "path2"])
+    data = MultiplePathInputHandler([path1, path2], False, False, ["path1", "path2"])
     torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
     torch_path2 = _ensure_3d(torch.as_tensor(data.path[1]))
 
@@ -307,21 +307,21 @@ def branched_sig_kernel_gram_backprop(
         if k_stack is not None:
             k_stack = k_stack.reshape(flat_B1, flat_B2, *k_stack.shape[n1 + n2:])
 
-    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"], False)
+    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"], False)
 
     batch1 = data.data[0].batch_size
     batch2 = data.data[1].batch_size
     gl1 = dyadic_grid_length(data.length[0], do1)
     gl2 = dyadic_grid_length(data.length[1], do2)
 
-    derivs_data = PathInputHandler(derivs, False, False, 0., "derivs") if return_grid else ScalarInputHandler(derivs, True, "derivs")
+    derivs_data = PathInputHandler(derivs, False, False, "derivs") if return_grid else ScalarInputHandler(derivs, True, "derivs")
     check_handlers_compatible(data, derivs_data, "derivs, path1 and path2", check_batch=False)
     derivs = torch.as_tensor(derivs_data.path if return_grid else derivs_data.data)
     expected = (batch1, batch2, gl1, gl2) if return_grid else (batch1, batch2)
     if tuple(derivs.shape) != expected:
         raise ValueError(f"derivs must have shape {expected}, got {tuple(derivs.shape)}")
     if k_stack is not None:
-        k_stack_data = PathInputHandler(k_stack, False, False, 0., "k_stack")
+        k_stack_data = PathInputHandler(k_stack, False, False, "k_stack")
         check_handlers_compatible(data, k_stack_data, "k_stack, path1 and path2", check_batch=False)
         k_stack = torch.as_tensor(k_stack_data.path)
         expected = (batch1, batch2, depth + 1, gl1, gl2)

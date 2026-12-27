@@ -294,8 +294,7 @@ def branched_log_sig(
     """
     method = _resolve_branched_log_sig_method(method, planar)
     if method == 3:
-        input_data = PathInputHandler(
-            path, time_aug, lead_lag, end_time, "path")
+        input_data = PathInputHandler(path, time_aug, lead_lag, "path")
         if input_data.data_length == 0:
             raise ValueError(
                 "branched_log_sig method 3 received an empty path")

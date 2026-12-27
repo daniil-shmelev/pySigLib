@@ -26,7 +26,7 @@ from ._branched_correction import (
     select,
 )
 from ._branched_polynomial import branched_increment_gram, scaled_pairs
-from .._core.data_handlers import GridOutputHandler, MultiplePathInputHandler, ScalarOutputHandler
+from .._core.data_handlers import MultiplePathInputHandler, make_output
 from ..load_siglib import _pysiglib
 from .._core.param_checks import (
     check_n_jobs,
@@ -171,26 +171,25 @@ def branched_sig_kernel(
     path1, path2 = _maybe_transform_pair(
         path1, path2, path1 is path2, time_aug, lead_lag, end_time, n_jobs)
 
-    data = MultiplePathInputHandler([path1, path2], False, False, 0., ["path1", "path2"])
+    data = MultiplePathInputHandler([path1, path2], False, False, ["path1", "path2"])
 
     if not min(data.length):
         raise ValueError("path lengths must be positive")
-    if not return_grid:
-        result = ScalarOutputHandler(data)
-    else:
-        dyadic_len_1 = dyadic_grid_length(data.length[0], dyadic_order_1)
-        dyadic_len_2 = dyadic_grid_length(data.length[1], dyadic_order_2)
-        result = GridOutputHandler(dyadic_len_1, dyadic_len_2, data)
+    out_shape = data.batch_shape
+    if return_grid:
+        out_shape += (dyadic_grid_length(data.length[0], dyadic_order_1),
+                      dyadic_grid_length(data.length[1], dyadic_order_2))
 
     same = path1 is path2 and correction1 is correction2
     state = None
     if _return_state and corrections is None:
         state = torch.as_tensor(data.path[0]).new_empty((data.batch_size, *data.length))
     if data.batch_size == 0:
-        return (result.data, state) if _return_state else result.data
+        result = make_output(data, out_shape)
+        return (result, state) if _return_state else result
 
     def as_output(values):
-        values = values.reshape(result.data.shape)
+        values = values.reshape(out_shape)
         return values.numpy() if data.type_ == "numpy" else values
 
     torch_path1 = _ensure_3d(torch.as_tensor(data.path[0]))
@@ -212,16 +211,16 @@ def branched_sig_kernel(
                 p1, p2, (c1, c2), channels, static_kernel, depth, dyadic_order_1, dyadic_order_2, grid))
 
     if corrections is not None:
-        result.data = corrected(torch_path1, torch_path2, *corrections, return_grid)
+        result = corrected(torch_path1, torch_path2, *corrections, return_grid)
     else:
         _, _, gram = branched_increment_gram(static_kernel, torch_path1, torch_path2)
-        result.data = _pysiglib.branched_sig_kernel_from_gram(
+        result = _pysiglib.branched_sig_kernel_from_gram(
             gram, list(data.batch_shape), data.dimension,
             data.length[0], data.length[1], depth,
             dyadic_order_1, dyadic_order_2, return_grid,
             data.type_ == "numpy", n_jobs)
 
-    if _has_non_finite(result.data):
+    if _has_non_finite(result):
         warnings.warn(
             "branched_sig_kernel produced NaN or Inf values. This is typically "
             "caused by large static-kernel increments. Consider scaling paths "
@@ -239,9 +238,9 @@ def branched_sig_kernel(
         c1, c2 = corrections or (None, None)
         k1 = diagonal(path1, torch_path1, c1)
         k2 = k1 if same else diagonal(path2, torch_path2, c2)
-        result.data = _safe_normalize(result.data, k1, k2, "branched_sig_kernel(normalize=True)")
+        result = _safe_normalize(result, k1, k2, "branched_sig_kernel(normalize=True)")
 
-    return result.data
+    return result
 
 
 def branched_sig_kernel_gram(
@@ -313,7 +312,7 @@ def branched_sig_kernel_gram(
     path1 = _ensure_3d(path1)
     path2 = path1 if symmetric else _ensure_3d(path2)
 
-    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, end_time, ["path1", "path2"], False)
+    data = MultiplePathInputHandler([path1, path2], time_aug, lead_lag, ["path1", "path2"], False)
 
     path1 = torch.as_tensor(data.path[0])
     path2 = torch.as_tensor(data.path[1])
