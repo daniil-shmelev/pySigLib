@@ -368,11 +368,11 @@ void signature_cuda_(
 	int method,
 	uint64_t ps_split
 ) {
+	if (dimension == 0) throw std::invalid_argument("signature_cuda received path of dimension 0");
+	validate_signature_correction(correction, correction_len, dimension, degree, lead_lag);
 	if (signature_method::use_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
 		time_aug, lead_lag, correction_len, true, false)) {
 		if (correction_len) {
-			if (!dimension) throw std::invalid_argument("signature_cuda received path of dimension 0");
-			validate_signature_correction_args_cuda_(correction, correction_len, dimension, degree, lead_lag);
 			signature_prefix_suffix_correction_cuda<false, T>(path, out, nullptr, batch_size, dimension, length, degree,
 				time_aug, end_time, scalar_term, cusig_active_stream(), ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
 			return;
@@ -381,8 +381,6 @@ void signature_cuda_(
 			time_aug, lead_lag, end_time, scalar_term, cusig_active_stream(), ps_split);
 		return;
 	}
-	if (dimension == 0) throw std::invalid_argument("signature_cuda received path of dimension 0");
-	validate_signature_correction_args_cuda_(correction, correction_len, dimension, degree, lead_lag);
 	if (batch_size == 0) return;
 
 	if (correction_len != 0 && (time_aug || lead_lag)) {

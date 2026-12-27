@@ -14,6 +14,7 @@
  * ========================================================================= */
 
 #include "common.h"
+#include "path_validation.h"
 
 #include <algorithm>
 
@@ -188,6 +189,12 @@ void check_n_jobs(int n_jobs) {
     }
 }
 
+void check_device_str(const std::string& device) {
+    if (device != "cpu" && device != "cuda" && device != "both") {
+        throw nb::value_error("device must be 'cpu', 'cuda', or 'both'");
+    }
+}
+
 uint64_t aug_dim(uint64_t dimension, bool time_aug, bool lead_lag) {
     return (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
 }
@@ -301,13 +308,24 @@ ArrayView extract_input(nb::handle obj, const char* param_name) {
     return array_view(obj, param_name, false);
 }
 
+static void check_shape(const ArrayView& arr, const char* param_name, const Shape& shape) {
+    if (arr.shape != shape) {
+        throw nb::value_error((std::string(param_name) + " must have shape " + shape_string(shape) +
+            ", got " + shape_string(arr.shape)).c_str());
+    }
+}
+
+ArrayView extract_input(nb::handle obj, const char* param_name, const Shape& shape, const ArrayView* ref) {
+    ArrayView input = extract_input(obj, param_name);
+    if (ref) check_compatible(*ref, input, param_name);
+    check_shape(input, param_name, shape);
+    return input;
+}
+
 ArrayView extract_output(nb::handle obj, const char* param_name, const ArrayView& tmpl, const Shape& shape) {
     ArrayView out = array_view(obj, param_name, true);
-    check_compatible(tmpl, out, {}, {}, param_name, false);
-    if (out.shape != shape) {
-        throw nb::value_error((std::string(param_name) + " must have shape " + shape_string(shape) +
-            ", got " + shape_string(out.shape)).c_str());
-    }
+    check_compatible(tmpl, out, param_name);
+    check_shape(out, param_name, shape);
     return out;
 }
 
@@ -346,49 +364,43 @@ PathView extract_path(nb::handle obj, bool time_aug, bool lead_lag, double end_t
     return pv;
 }
 
-static uint64_t get_trailing_dim(nb::handle obj, const char* param_name) {
-    array_kind(obj, param_name);
-    nb::tuple shape = nb::borrow<nb::tuple>(obj.attr("shape"));
-    if (shape.size() == 0) {
+static SigView sig_view(nb::handle obj, const char* param_name) {
+    SigView sv;
+    sv.arr = extract_input(obj, param_name);
+    if (sv.arr.shape.empty()) {
         throw nb::value_error((std::string(param_name) + " must have at least rank 1, got rank 0.").c_str());
     }
-    return nb::cast<uint64_t>(shape[shape.size() - 1]);
-}
-
-SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_name, bool allow_scalar_strip) {
-    uint64_t last_len = get_trailing_dim(obj, param_name);
-    nb::object target = nb::borrow(obj);
-    if (allow_scalar_strip && last_len == expected_len + 1) {
-        target = obj[nb::make_tuple(nb::ellipsis(), nb::slice(nb::int_(1), nb::none(), nb::none()))];
-        last_len = expected_len;
-    }
-    if (last_len != expected_len) {
-        throw nb::value_error((std::string(param_name) + " is of incorrect length. Expected " +
-            std::to_string(expected_len) + ", got " + std::to_string(last_len)).c_str());
-    }
-
-    SigView sv;
-    sv.arr = extract_input(target, param_name);
     sv.batch_shape.assign(sv.arr.shape.begin(), sv.arr.shape.end() - 1);
     sv.batch_size = shape_product(sv.batch_shape);
-    sv.width = expected_len;
     return sv;
 }
 
-static uint64_t infer_correction_degree(uint64_t dimension, uint64_t degree, uint64_t length) {
-    if (length == 0) return 1;
-    if (degree < 2) {
-        throw nb::value_error("correction must be empty when degree < 2");
+SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_name, bool allow_scalar_strip) {
+    nb::object target = nb::borrow(obj);
+    if (allow_scalar_strip) {
+        // Strip before making a contiguous copy.
+        array_kind(obj, param_name);
+        nb::tuple shape = nb::borrow<nb::tuple>(obj.attr("shape"));
+        if (shape.size() && nb::cast<uint64_t>(shape[shape.size() - 1]) == expected_len + 1) {
+            target = obj[nb::make_tuple(nb::ellipsis(), nb::slice(nb::int_(1), nb::none(), nb::none()))];
+        }
     }
-    uint64_t offset = 0;
-    uint64_t level_size = dimension;
-    for (uint64_t level = 2; level <= degree; ++level) {
-        level_size *= dimension;
-        offset += level_size;
-        if (offset == length) return level;
-        if (offset > length) break;
+    SigView sv = sig_view(target, param_name);
+    if (sv.arr.shape.back() != expected_len) {
+        throw nb::value_error((std::string(param_name) + " is of incorrect length. Expected " +
+            std::to_string(expected_len) + ", got " + std::to_string(sv.arr.shape.back())).c_str());
     }
-    throw nb::value_error("correction length must be a prefix of tensor levels 2..degree");
+    return sv;
+}
+
+std::pair<SigView, bool> extract_sig_with_optional_scalar(nb::handle obj, uint64_t full_len, const char* param_name) {
+    SigView sv = sig_view(obj, param_name);
+    const uint64_t actual = sv.arr.shape.back();
+    if (actual != full_len && actual != full_len - 1) {
+        throw nb::value_error((std::string(param_name) + " has incompatible length " + std::to_string(actual) +
+            " (expected " + std::to_string(full_len) + " or " + std::to_string(full_len - 1) + ").").c_str());
+    }
+    return {std::move(sv), actual == full_len};
 }
 
 CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data, uint64_t degree) {
@@ -396,21 +408,9 @@ CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data
     if (corr_obj.is_none()) return cv;
 
     cv.arr = extract_input(corr_obj, "correction");
-    if (cv.arr.kind != path_data.arr.kind) {
-        throw nb::value_error("correction must have the same array type as path");
-    }
-    if (cv.arr.dtype != path_data.arr.dtype) {
-        throw nb::value_error("correction and path must have the same dtype");
-    }
-    if (cv.arr.device != path_data.arr.device ||
-        (cv.arr.kind == ArrayKind::Torch && !cv.arr.torch_device.equal(path_data.arr.torch_device))) {
-        throw nb::value_error("correction and path must be on the same device");
-    }
+    check_compatible(cv.arr, path_data.arr, "correction and path");
     if (cv.arr.storage.size() == 0) {
         return cv;
-    }
-    if (path_data.lead_lag) {
-        throw nb::value_error("correction cannot be used with lead_lag=True");
     }
     if (cv.arr.shape.empty()) {
         throw nb::value_error(
@@ -440,35 +440,22 @@ CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data
         cv.segment_stride = cv.length;
     }
 
-    infer_correction_degree(path_data.data_dimension, degree, cv.length);
+    validate_signature_correction(cv.arr.storage.data(), cv.length, path_data.data_dimension, degree, path_data.lead_lag);
     cv.has_data = true;
     return cv;
 }
 
-bool infer_scalar_term(nb::handle sig_obj, uint64_t dimension, uint64_t degree, bool time_aug, bool lead_lag) {
-    uint64_t ad = aug_dim(dimension, time_aug, lead_lag);
-    uint64_t full_len = checked_sig_length(ad, degree, true);
-    uint64_t actual = get_trailing_dim(sig_obj, "sig");
-    if (actual == full_len) return true;
-    if (actual == full_len - 1) return false;
-    throw nb::value_error((
-        "sig has incompatible length " + std::to_string(actual) +
-        " for dimension=" + std::to_string(dimension) +
-        ", degree=" + std::to_string(degree) +
-        " (expected " + std::to_string(full_len) + " or " + std::to_string(full_len - 1) + ").").c_str());
-}
-
-bool infer_branched_scalar_term(nb::handle bsig_obj, uint64_t dimension, uint64_t degree, bool planar) {
-    uint64_t full_len = checked_branched_sig_length(dimension, degree, planar, true);
-    uint64_t actual = get_trailing_dim(bsig_obj, "bsig");
-    if (actual == full_len) return true;
-    if (actual == full_len - 1) return false;
-    throw nb::value_error((
-        "bsig has incompatible length " + std::to_string(actual) +
-        " for dimension=" + std::to_string(dimension) +
-        ", degree=" + std::to_string(degree) +
-        ", planar=" + (planar ? "True" : "False") +
-        " (expected " + std::to_string(full_len) + " or " + std::to_string(full_len - 1) + ").").c_str());
+void check_compatible(const ArrayView& lhs, const ArrayView& rhs, const char* names_desc) {
+    if (lhs.kind != rhs.kind) {
+        throw nb::value_error((std::string(names_desc) + " must have the same array type (all numpy arrays or all torch tensors)").c_str());
+    }
+    if (lhs.dtype != rhs.dtype) {
+        throw nb::value_error((std::string(names_desc) + " must have the same dtype").c_str());
+    }
+    if (lhs.device != rhs.device ||
+        (lhs.kind == ArrayKind::Torch && !lhs.torch_device.equal(rhs.torch_device))) {
+        throw nb::value_error((std::string(names_desc) + " must be on the same device").c_str());
+    }
 }
 
 void check_compatible(
@@ -479,18 +466,9 @@ void check_compatible(
     const char* names_desc,
     bool check_batch
 ) {
-    if (lhs.kind != rhs.kind) {
-        throw nb::value_error((std::string(names_desc) + " must have the same array type (all numpy arrays or all torch tensors)").c_str());
-    }
-    if (lhs.dtype != rhs.dtype) {
-        throw nb::value_error((std::string(names_desc) + " must have the same dtype").c_str());
-    }
+    check_compatible(lhs, rhs, names_desc);
     if (check_batch && lhs_batch != rhs_batch) {
         throw nb::value_error((std::string(names_desc) + " have different batch shapes").c_str());
-    }
-    if (lhs.device != rhs.device ||
-        (lhs.kind == ArrayKind::Torch && !lhs.torch_device.equal(rhs.torch_device))) {
-        throw nb::value_error((std::string(names_desc) + " must be on the same device").c_str());
     }
 }
 
@@ -528,46 +506,32 @@ ArrayView alloc_output(const ArrayView& tmpl, const Shape& shape, ArrayKind kind
 // Method parsers
 // =========================================================================
 
-std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree) {
-    if (!nb::isinstance<nb::str>(method_obj)) {
-        throw nb::value_error("method must be 'horner', 'ps', or 'auto'");
+int parse_method(nb::handle method_obj, bool allow_auto) {
+    std::string method;
+    if (nb::try_cast(method_obj, method, false)) {
+        if (method == "horner") return 0;
+        if (method == "ps") return 1;
+        if (allow_auto && method == "auto") return 2;
     }
-    std::string method = nb::cast<std::string>(method_obj);
-    int code = -1;
-    if (method == "horner") code = 0;
-    else if (method == "ps") code = 1;
-    else if (method == "auto") code = 2;
-    else throw nb::value_error("method must be 'horner', 'ps', or 'auto'");
+    throw nb::value_error(allow_auto ? "method must be 'horner', 'ps', or 'auto'" : "method must be 'horner' or 'ps'");
+}
 
+std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree) {
+    int code = parse_method(method_obj, true);
     if (ps_split_obj.is_none()) {
         return {code, 0};
     }
     if (code != 1) {
         throw nb::value_error("ps_split requires method='ps'");
     }
-    if (nb::isinstance<nb::bool_>(ps_split_obj)) {
-        throw nb::type_error("ps_split must be an integer");
-    }
     int64_t val = 0;
-    try {
-        val = nb::cast<int64_t>(ps_split_obj);
-    } catch (const nb::cast_error&) {
+    if (nb::isinstance<nb::bool_>(ps_split_obj) || !nb::try_cast(ps_split_obj, val)) {
         throw nb::type_error("ps_split must be an integer");
     }
     if (val < 1 || static_cast<uint64_t>(val) > degree) {
         throw nb::value_error("ps_split must be between 1 and degree");
     }
     return {1, static_cast<uint64_t>(val)};
-}
-
-int parse_coef_method(nb::handle method_obj) {
-    if (!nb::isinstance<nb::str>(method_obj)) {
-        throw nb::value_error("method must be 'horner' or 'ps'");
-    }
-    std::string method = nb::cast<std::string>(method_obj);
-    if (method == "ps") return 1;
-    if (method == "horner") return 0;
-    throw nb::value_error("method must be 'horner' or 'ps'");
 }
 
 // =========================================================================

@@ -14,24 +14,11 @@
  * ========================================================================= */
 
 #include "common.h"
+#include "log_sig_method.h"
+
+#include <tuple>
 
 namespace pysiglib_nb {
-
-namespace {
-
-void check_log_sig_method(int method) {
-    if (method < 0 || method > 3) {
-        throw nb::value_error(("method must be one of 0, 1, 2 or 3. Got " + std::to_string(method) + " instead.").c_str());
-    }
-}
-
-void check_device_str(const std::string& device) {
-    if (device != "cpu" && device != "cuda" && device != "both") {
-        throw nb::value_error("device must be 'cpu', 'cuda', or 'both'");
-    }
-}
-
-} // namespace
 
 void bind_log_sig(nb::module_& m) {
     m.def("set_cache_dir", [](const std::string& dir) {
@@ -50,9 +37,9 @@ void bind_log_sig(nb::module_& m) {
     m.def("prepare_log_sig", [](int64_t dimension, int64_t degree, int method,
                                 bool time_aug, bool lead_lag, bool use_disk,
                                 const std::string& device) {
-        check_log_sig_method(method);
+        const auto parsed_method = parse_log_sig_method(method);
         check_device_str(device);
-        if (method == 0) return;
+        if (parsed_method == LogSigMethod::Expanded) return;
 
         uint64_t dim = static_cast<uint64_t>(dimension);
         uint64_t deg = static_cast<uint64_t>(degree);
@@ -94,17 +81,14 @@ void bind_log_sig(nb::module_& m) {
                                bool time_aug, bool lead_lag, int method, int n_jobs) -> nb::object {
         uint64_t dim = check_non_neg(dimension, "dimension");
         uint64_t deg = check_non_neg(degree, "degree");
-        check_log_sig_method(method);
-        if (method == 3) {
+        if (parse_log_sig_method(method) == LogSigMethod::DirectBCH) {
             throw nb::value_error("method=3 is not supported in sig_to_log_sig. Use log_sig(path, degree, method=3) instead.");
         }
         check_n_jobs(n_jobs);
 
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        bool scalar_term = infer_scalar_term(sig_obj, dim, deg, time_aug, lead_lag);
-        uint64_t slen = checked_sig_length(ad, deg, scalar_term);
-        SigView data = extract_sig(sig_obj, slen, "sig");
-        uint64_t out_len = method ? checked_log_sig_length(ad, deg) : slen;
+        auto [data, scalar_term] = extract_sig_with_optional_scalar(sig_obj, checked_sig_length(ad, deg, true), "sig");
+        uint64_t out_len = method ? checked_log_sig_length(ad, deg) : data.arr.shape.back();
 
         Shape out_shape = data.batch_shape;
         out_shape.push_back(out_len);
@@ -135,23 +119,20 @@ void bind_log_sig(nb::module_& m) {
                                         bool time_aug, bool lead_lag, int method, int n_jobs) -> nb::object {
         uint64_t dim = check_non_neg(dimension, "dimension");
         uint64_t deg = check_non_neg(degree, "degree");
-        check_log_sig_method(method);
-        if (method == 3) {
+        if (parse_log_sig_method(method) == LogSigMethod::DirectBCH) {
             throw nb::value_error("method=3 is not supported in sig_to_log_sig_backprop. Use log_sig_backprop instead.");
         }
         check_n_jobs(n_jobs);
 
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        bool scalar_term = infer_scalar_term(sig_obj, dim, deg, time_aug, lead_lag);
-        uint64_t slen = checked_sig_length(ad, deg, scalar_term);
-        uint64_t ls_len = method ? checked_log_sig_length(ad, deg) : slen;
+        auto [data, scalar_term] = extract_sig_with_optional_scalar(sig_obj, checked_sig_length(ad, deg, true), "sig");
+        uint64_t ls_len = method ? checked_log_sig_length(ad, deg) : data.arr.shape.back();
 
-        SigView data = extract_sig(sig_obj, slen, "sig");
         SigView derivs = extract_sig(log_sig_derivs, ls_len, "log_sig_derivs", method == 0);
         check_compatible(data.arr, derivs.arr, data.batch_shape, derivs.batch_shape, "sig and log_sig_derivs");
 
         Shape out_shape = data.batch_shape;
-        out_shape.push_back(slen);
+        out_shape.push_back(data.arr.shape.back());
         ArrayView result = alloc_output(data.arr, out_shape);
         if (data.batch_size == 0) {
             return result.owner;
@@ -307,22 +288,19 @@ void bind_log_sig(nb::module_& m) {
                               int n_jobs) -> nb::object {
         uint64_t dim = check_non_neg(dimension, "dimension");
         uint64_t deg = check_non_neg(degree, "degree");
-        if (method != 0 && method != 1 && method != 2) {
-            throw nb::value_error("method must be 0, 1, or 2");
-        }
+        const auto parsed_method = parse_log_sig_conversion_method(method);
         check_n_jobs(n_jobs);
 
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        uint64_t input_len = 0;
-        if (method == 0) {
-            scalar_term = infer_scalar_term(log_sig_obj, dim, deg, time_aug, lead_lag);
-            input_len = checked_sig_length(ad, deg, scalar_term);
+        const uint64_t full_len = checked_sig_length(ad, deg, true);
+        SigView data;
+        if (parsed_method == LogSigMethod::Expanded) {
+            std::tie(data, scalar_term) = extract_sig_with_optional_scalar(log_sig_obj, full_len, "log_sig");
         } else {
-            input_len = checked_log_sig_length(ad, deg);
+            data = extract_sig(log_sig_obj, checked_log_sig_length(ad, deg), "log_sig");
         }
-        uint64_t out_len = checked_sig_length(ad, deg, scalar_term);
+        uint64_t out_len = scalar_term ? full_len : full_len - 1;
 
-        SigView data = extract_sig(log_sig_obj, input_len, "log_sig");
         Shape out_shape = data.batch_shape;
         out_shape.push_back(out_len);
         ArrayView result = alloc_output(data.arr, out_shape);
@@ -353,27 +331,24 @@ void bind_log_sig(nb::module_& m) {
                                        bool scalar_term, int n_jobs) -> nb::object {
         uint64_t dim = check_non_neg(dimension, "dimension");
         uint64_t deg = check_non_neg(degree, "degree");
-        if (method != 0 && method != 1 && method != 2) {
-            throw nb::value_error("method must be 0, 1, or 2");
-        }
+        const auto parsed_method = parse_log_sig_conversion_method(method);
         check_n_jobs(n_jobs);
 
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        uint64_t input_len = 0;
-        if (method == 0) {
-            scalar_term = infer_scalar_term(log_sig_obj, dim, deg, time_aug, lead_lag);
-            input_len = checked_sig_length(ad, deg, scalar_term);
+        const uint64_t full_len = checked_sig_length(ad, deg, true);
+        SigView data;
+        if (parsed_method == LogSigMethod::Expanded) {
+            std::tie(data, scalar_term) = extract_sig_with_optional_scalar(log_sig_obj, full_len, "log_sig");
         } else {
-            input_len = checked_log_sig_length(ad, deg);
+            data = extract_sig(log_sig_obj, checked_log_sig_length(ad, deg), "log_sig");
         }
-        uint64_t slen = checked_sig_length(ad, deg, scalar_term);
+        uint64_t slen = scalar_term ? full_len : full_len - 1;
 
-        SigView data = extract_sig(log_sig_obj, input_len, "log_sig");
         SigView derivs = extract_sig(sig_derivs, slen, "sig_derivs", true);
         check_compatible(data.arr, derivs.arr, data.batch_shape, derivs.batch_shape, "log_sig and sig_derivs");
 
         Shape out_shape = data.batch_shape;
-        out_shape.push_back(input_len);
+        out_shape.push_back(data.arr.shape.back());
         ArrayView result = alloc_output(data.arr, out_shape);
         if (data.batch_size == 0) {
             return result.owner;

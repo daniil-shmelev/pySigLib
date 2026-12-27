@@ -56,6 +56,14 @@ def test_lead_lag_rejects_empty_paths(device):
         pysiglib.transform_path_backprop(torch.empty((0, 4), device=device), lead_lag=True)
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_time_aug_single_point(device):
+    path = torch.ones((1, 2), dtype=torch.float64, device=device)
+    with pytest.raises(ValueError, match="requires path length"):
+        pysiglib.transform_path(path, time_aug=True)
+    sig = pysiglib.sig(path, 2, time_aug=True, correction=path.new_ones(4), method="horner", scalar_term=False)
+    assert torch.count_nonzero(sig) == 0
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_transform_path_time_aug(device):
     X = np.random.uniform(size=(100, 5))
     X1 = time_aug(X)

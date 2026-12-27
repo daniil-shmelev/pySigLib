@@ -45,7 +45,7 @@ std::pair<uint64_t, uint64_t> gram_lengths(const ArrayView& gram, uint64_t batch
 
 ArrayView extract_kernel_input(nb::handle obj, const char* name, const ArrayView& ref, uint64_t size) {
     ArrayView input = extract_input(obj, name);
-    check_compatible(ref, input, {}, {}, name, false);
+    check_compatible(ref, input, name);
     if (input.storage.size() != size) {
         throw nb::value_error((std::string(name) + " has an invalid size").c_str());
     }
@@ -100,7 +100,7 @@ void bind_kernels(nb::module_& m) {
         check_n_jobs(n_jobs);
         auto [p1, p2] = extract_kernel_paths(path1, path2, is_gram);
         ArrayView dv = extract_input(derivs, "derivs");
-        check_compatible(p1.arr, dv, {}, {}, "derivs, path1 and path2", false);
+        check_compatible(p1.arr, dv, "derivs, path1 and path2");
         if (dv.storage.size() != (is_gram ? p1.batch_size * p2.batch_size : p1.batch_size)) {
             throw nb::value_error("batch size for derivs does not match batch size of paths");
         }
@@ -340,7 +340,7 @@ void bind_kernels(nb::module_& m) {
 
     m.def("branched_sig_kernel_polynomial_scale", [throw_bpoly_err](nb::object gram_obj, nb::object fit_obj,
                                                                     uint64_t batch, uint64_t segments, int n_jobs) {
-        ArrayView gram = extract_input(gram_obj, "gram");
+        ArrayView gram = extract_input(gram_obj, "gram", {batch, segments, segments});
         ArrayView fit = extract_output(fit_obj, "fit", gram, {batch, 2});
         int err = dispatch_dtype(gram.dtype, [&]<typename T>() {
             return run_batched<T>(gram, n_jobs,
@@ -353,7 +353,7 @@ void bind_kernels(nb::module_& m) {
 
     m.def("branched_sig_kernel_polynomial_scale_linear_cuda", [throw_bpoly_err](nb::object inc_obj, nb::object fit_obj,
                                                                                 uint64_t batch, uint64_t segments, uint64_t dimension) {
-        ArrayView inc = extract_input(inc_obj, "increments");
+        ArrayView inc = extract_input(inc_obj, "increments", {batch, segments, dimension});
         if (inc.device != DeviceKind::CUDA) throw nb::value_error("increments must be on CUDA");
         ArrayView fit = extract_output(fit_obj, "fit", inc, {batch, 2});
         int err = dispatch_dtype(inc.dtype, [&]<typename T>() {
@@ -366,7 +366,7 @@ void bind_kernels(nb::module_& m) {
     m.def("branched_sig_kernel_polynomial", [throw_bpoly_err](nb::object gram_obj, nb::object out_obj, nb::object state_obj,
                                                               uint64_t batch, uint64_t dimension, uint64_t length1,
                                                               uint64_t length2, bool return_grid, int n_jobs) {
-        ArrayView gram = extract_input(gram_obj, "gram");
+        ArrayView gram = extract_input(gram_obj, "gram", {batch, length1 - 1, length2 - 1});
         const Shape grid{batch, length1, length2};
         ArrayView out = extract_output(out_obj, "out", gram, return_grid ? grid : Shape{batch});
         ArrayView state;
@@ -388,11 +388,12 @@ void bind_kernels(nb::module_& m) {
                                                                        uint64_t batch, uint64_t dimension,
                                                                        uint64_t length1, uint64_t length2,
                                                                        bool return_grid, int n_jobs) {
-        ArrayView gram = extract_input(gram_obj, "gram");
-        ArrayView grad = extract_output(grad_obj, "grad", gram, {batch, length1 - 1, length2 - 1});
-        ArrayView derivs = extract_input(derivs_obj, "derivs");
+        const Shape grid{batch, length1, length2};
+        ArrayView gram = extract_input(gram_obj, "gram", {batch, length1 - 1, length2 - 1});
+        ArrayView grad = extract_output(grad_obj, "grad", gram, gram.shape);
+        ArrayView derivs = extract_input(derivs_obj, "derivs", return_grid ? grid : Shape{batch}, &gram);
         ArrayView state;
-        if (!state_obj.is_none()) state = extract_input(state_obj, "state");
+        if (!state_obj.is_none()) state = extract_input(state_obj, "state", grid, &gram);
         int err = dispatch_dtype(gram.dtype, [&]<typename T>() {
             const T* st_ptr = state_obj.is_none() ? nullptr : state.cptr<T>();
             return run_batched<T>(gram, n_jobs,
@@ -410,12 +411,12 @@ void bind_kernels(nb::module_& m) {
                                                                     nb::object state_obj, uint64_t batch, uint64_t dimension,
                                                                     uint64_t length1, uint64_t length2, bool return_grid,
                                                                     int kernel_type, double param, nb::object gain_obj, int n_jobs) {
-        ArrayView x = extract_input(x_obj, "x");
-        ArrayView y = extract_input(y_obj, "y");
+        ArrayView x = extract_input(x_obj, "x", {batch, length1, dimension});
         if (x.device != DeviceKind::CPU) throw nb::value_error("x must be on CPU");
+        ArrayView y = extract_input(y_obj, "y", {batch, length2, dimension}, &x);
         const Shape grid{batch, length1, length2};
         ArrayView out = extract_output(out_obj, "out", x, return_grid ? grid : Shape{batch});
-        ArrayView gain = extract_input(gain_obj, "gain");
+        ArrayView gain = extract_input(gain_obj, "gain", {batch}, &x);
         ArrayView state;
         if (!state_obj.is_none()) state = extract_output(state_obj, "state", x, grid);
         int err = dispatch_dtype(x.dtype, [&]<typename T>() {
@@ -437,16 +438,17 @@ void bind_kernels(nb::module_& m) {
                                                                              uint64_t length1, uint64_t length2, bool return_grid,
                                                                              int kernel_type, double param,
                                                                              nb::object gain_obj, nb::object pull_obj, int n_jobs) {
-        ArrayView x = extract_input(x_obj, "x");
-        ArrayView y = extract_input(y_obj, "y");
-        ArrayView derivs = extract_input(derivs_obj, "derivs");
-        ArrayView gain = extract_input(gain_obj, "gain");
+        ArrayView x = extract_input(x_obj, "x", {batch, length1, dimension});
         if (x.device != DeviceKind::CPU) throw nb::value_error("x must be on CPU");
+        ArrayView y = extract_input(y_obj, "y", {batch, length2, dimension}, &x);
+        const Shape grid{batch, length1, length2};
+        ArrayView derivs = extract_input(derivs_obj, "derivs", return_grid ? grid : Shape{batch}, &x);
+        ArrayView gain = extract_input(gain_obj, "gain", {batch}, &x);
         ArrayView pull = extract_output(pull_obj, "pull", x, {batch});
         ArrayView state, dx, dy;
-        if (!state_obj.is_none()) state = extract_input(state_obj, "state");
-        if (!dx_obj.is_none()) dx = extract_output(dx_obj, "dx", x, {batch, length1, dimension});
-        if (!dy_obj.is_none()) dy = extract_output(dy_obj, "dy", x, {batch, length2, dimension});
+        if (!state_obj.is_none()) state = extract_input(state_obj, "state", grid, &x);
+        if (!dx_obj.is_none()) dx = extract_output(dx_obj, "dx", x, x.shape);
+        if (!dy_obj.is_none()) dy = extract_output(dy_obj, "dy", x, y.shape);
         int err = dispatch_dtype(x.dtype, [&]<typename T>() {
             const T* st_ptr = state_obj.is_none() ? nullptr : state.cptr<T>();
             T* dx_ptr = dx_obj.is_none() ? nullptr : dx.mptr<T>();
@@ -467,7 +469,8 @@ void bind_kernels(nb::module_& m) {
                                                                               uint64_t batch, uint64_t segments,
                                                                               uint64_t dimension, uint64_t levels,
                                                                               uint64_t order, int n_jobs) {
-        ArrayView gen = extract_input(gen_obj, "gen");
+        const uint64_t width = checked_sig_length(dimension, levels, false);
+        ArrayView gen = extract_input(gen_obj, "gen", {batch, segments, width});
         ArrayView fit = extract_output(fit_obj, "fit", gen, {batch, 2});
         int err = dispatch_dtype(gen.dtype, [&]<typename T>() {
             return run_batched<T>(gen, n_jobs,
@@ -483,8 +486,9 @@ void bind_kernels(nb::module_& m) {
                                                                         uint64_t batch, uint64_t dimension, uint64_t levels,
                                                                         uint64_t segments1, uint64_t segments2, uint64_t order,
                                                                         bool return_grid, int n_jobs) {
-        ArrayView gen1 = extract_input(gen1_obj, "gen1");
-        ArrayView gen2 = extract_input(gen2_obj, "gen2");
+        const uint64_t width = checked_sig_length(dimension, levels, false);
+        ArrayView gen1 = extract_input(gen1_obj, "gen1", {batch, segments1, width});
+        ArrayView gen2 = extract_input(gen2_obj, "gen2", {batch, segments2, width}, &gen1);
         const Shape grid{batch, segments1 + 1, segments2 + 1};
         ArrayView out = extract_output(out_obj, "out", gen1, return_grid ? grid : Shape{batch});
         int err = dispatch_dtype(gen1.dtype, [&]<typename T>() {
@@ -507,9 +511,11 @@ void bind_kernels(nb::module_& m) {
                                                                                  uint64_t batch, uint64_t dimension, uint64_t levels,
                                                                                  uint64_t segments1, uint64_t segments2, uint64_t order,
                                                                                  bool return_grid, int n_jobs) {
-        ArrayView gen1 = extract_input(gen1_obj, "gen1");
-        ArrayView gen2 = extract_input(gen2_obj, "gen2");
-        ArrayView derivs = extract_input(derivs_obj, "derivs");
+        const uint64_t width = checked_sig_length(dimension, levels, false);
+        ArrayView gen1 = extract_input(gen1_obj, "gen1", {batch, segments1, width});
+        ArrayView gen2 = extract_input(gen2_obj, "gen2", {batch, segments2, width}, &gen1);
+        const Shape grid{batch, segments1 + 1, segments2 + 1};
+        ArrayView derivs = extract_input(derivs_obj, "derivs", return_grid ? grid : Shape{batch}, &gen1);
         ArrayView grad1, grad2, pull1, pull2;
         if (!grad1_obj.is_none()) grad1 = extract_output(grad1_obj, "grad1", gen1, {batch, segments1, dimension});
         if (!grad2_obj.is_none()) grad2 = extract_output(grad2_obj, "grad2", gen1, {batch, segments2, dimension});

@@ -19,6 +19,7 @@
 #include "common/cu_utils.h"
 #include "common/cu_path_transforms.h"
 #include "cache_lifecycle/cu_branched_sig_cache.h"
+#include "path_validation.h"
 #include "branched/cu_branched_sig_coef.cuh"
 
 #include <algorithm>
@@ -168,9 +169,6 @@ void branched_sig_coef_cuda_core_(
 	uint64_t correction_batch_stride,
 	uint64_t correction_segment_stride
 ) {
-	validate_correction_len_(data_dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
 	const auto& cache = get_branched_sig_coef_cache_cuda_(
 		tree_data, tree_data_len, data_dimension, dimension, max_nodes, planar);
 	if (batch_size == 0)
@@ -205,11 +203,7 @@ void branched_sig_coef_cuda_(
 		throw std::invalid_argument("branched_sig_coef_cuda received path of dimension 0");
 	if (lead_lag && length == 0)
 		throw std::invalid_argument("lead_lag requires a path with at least one point");
-	validate_correction_len_(dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
+	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 
 	const uint64_t transformed_dimension
 		= (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
@@ -280,9 +274,6 @@ void branched_sig_coef_backprop_cuda_core_(
 	uint64_t correction_batch_stride,
 	uint64_t correction_segment_stride
 ) {
-	validate_correction_len_(data_dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
 	const auto& cache = get_branched_sig_coef_cache_cuda_(
 		tree_data, tree_data_len, data_dimension, dimension, max_nodes, planar);
 	if (batch_size == 0)
@@ -445,11 +436,7 @@ void branched_sig_coef_backprop_cuda_(
 		throw std::invalid_argument("branched_sig_coef_backprop_cuda received path of dimension 0");
 	if (lead_lag && length == 0)
 		throw std::invalid_argument("lead_lag requires a path with at least one point");
-	validate_correction_len_(dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
+	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 
 	const uint64_t transformed_dimension
 		= (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);

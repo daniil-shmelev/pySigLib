@@ -89,7 +89,6 @@ struct SigView {
     ArrayView arr;
     Shape batch_shape;
     uint64_t batch_size = 1;
-    uint64_t width = 0;
 };
 
 struct CorrectionView {
@@ -204,6 +203,7 @@ void init_cuda(const std::string& lib_path);
 uint64_t check_non_neg(int64_t val, const char* name);
 uint64_t check_pos(int64_t val, const char* name);
 void check_n_jobs(int n_jobs);
+void check_device_str(const std::string& device);
 uint64_t aug_dim(uint64_t dimension, bool time_aug, bool lead_lag);
 uint64_t checked_sig_length(uint64_t dimension, uint64_t degree, bool scalar_term);
 uint64_t checked_log_sig_length(uint64_t dimension, uint64_t degree);
@@ -211,14 +211,14 @@ uint64_t checked_branched_sig_length(uint64_t dimension, uint64_t degree, bool p
 uint64_t checked_branched_log_sig_length(uint64_t dimension, uint64_t degree, bool planar);
 
 ArrayView extract_input(nb::handle obj, const char* param_name);
+ArrayView extract_input(nb::handle obj, const char* param_name, const Shape& shape, const ArrayView* ref = nullptr);
 ArrayView extract_output(nb::handle obj, const char* param_name, const ArrayView& tmpl, const Shape& shape);
 PathView extract_path(nb::handle obj, bool time_aug, bool lead_lag, double end_time, const char* param_name);
 SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_name, bool allow_scalar_strip = false);
+std::pair<SigView, bool> extract_sig_with_optional_scalar(nb::handle obj, uint64_t full_len, const char* param_name);
 CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data, uint64_t degree);
 
-bool infer_scalar_term(nb::handle sig_obj, uint64_t dimension, uint64_t degree, bool time_aug, bool lead_lag);
-bool infer_branched_scalar_term(nb::handle bsig_obj, uint64_t dimension, uint64_t degree, bool planar);
-
+void check_compatible(const ArrayView& lhs, const ArrayView& rhs, const char* names_desc);
 void check_compatible(
     const ArrayView& lhs,
     const ArrayView& rhs,
@@ -235,7 +235,7 @@ inline ArrayView alloc_output(const ArrayView& tmpl, const Shape& shape) {
 }
 
 std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree);
-int parse_coef_method(nb::handle method_obj);
+int parse_method(nb::handle method_obj, bool allow_auto);
 
 std::string format_native_error(int err_code, DeviceKind device);
 void throw_native_error(const char* fn_name, int err_code, DeviceKind device);

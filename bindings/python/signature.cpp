@@ -14,6 +14,7 @@
  * ========================================================================= */
 
 #include "common.h"
+#include "path_validation.h"
 
 #include <limits>
 
@@ -110,9 +111,6 @@ nb::object sig_coef_impl(
     check_n_jobs(n_jobs);
 
     const uint64_t num_words = static_cast<uint64_t>(degrees.size());
-    if (num_words == 0) {
-        throw nb::value_error("words must be a non-empty list of multi-indices.");
-    }
     const uint64_t result_len = prefixes ? prefix_len : num_words;
 
     Shape out_shape = data.batch_shape;
@@ -158,9 +156,6 @@ nb::object sig_coef_backprop_impl(
     check_n_jobs(n_jobs);
 
     const uint64_t num_words = static_cast<uint64_t>(degrees.size());
-    if (num_words == 0) {
-        throw nb::value_error("words must be a non-empty list of multi-indices.");
-    }
 
     ArrayView coefs_probe = extract_input(coefs_obj, "coef");
     ArrayView derivs_probe = extract_input(derivs_obj, "deriv");
@@ -179,7 +174,7 @@ nb::object sig_coef_backprop_impl(
     }
 
     Shape coef_batch(coefs_probe.shape.begin(), coefs_probe.shape.end() - 1);
-    check_compatible(coefs_probe, derivs_probe, {}, {}, "coef, deriv", false);
+    check_compatible(coefs_probe, derivs_probe, "coef, deriv");
     check_compatible(data.arr, coefs_probe, data.batch_shape, coef_batch, "path, coefs and derivs");
 
     Shape out_shape = data.batch_shape;
@@ -242,14 +237,7 @@ void bind_signature(nb::module_& m) {
         }
         check_n_jobs(n_jobs);
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
-        if (data.data_length == 0) {
-            throw nb::value_error("transform_path received an empty path");
-        }
-        if (time_aug && data.data_length < 2) {
-            throw nb::value_error((
-                "transform_path(time_aug=True) requires path length >= 2, got " +
-                std::to_string(data.data_length) + ". ").c_str());
-        }
+        validate_path_transform(data.data_dimension, data.data_length, time_aug, lead_lag);
         Shape out_shape = data.batch_shape;
         out_shape.push_back(data.length);
         out_shape.push_back(data.dimension);
@@ -276,12 +264,10 @@ void bind_signature(nb::module_& m) {
         }
         check_n_jobs(n_jobs);
         PathView data = extract_path(derivs, false, false, end_time, "path");
-        if (lead_lag && data.length == 0) {
-            throw nb::value_error("transform_path_backprop received an empty path");
-        }
         uint64_t length = lead_lag ? (data.length + 1) / 2 : data.length;
         uint64_t dimension = time_aug ? (data.dimension - 1) : data.dimension;
         if (lead_lag) dimension /= 2;
+        validate_path_transform_backprop(dimension, length, lead_lag);
 
         Shape out_shape = data.batch_shape;
         out_shape.push_back(length);
@@ -362,11 +348,9 @@ void bind_signature(nb::module_& m) {
 
         PathView path_data = extract_path(path, time_aug, lead_lag, end_time, "path");
         CorrectionView corr = extract_correction(correction, path_data, deg);
-        bool scalar_term = infer_scalar_term(sig_obj, path_data.data_dimension, deg, time_aug, lead_lag);
-        uint64_t slen = checked_sig_length(path_data.dimension, deg, scalar_term);
-
-        SigView sv = extract_sig(sig_obj, slen, "sig", true);
-        SigView dv = extract_sig(sig_derivs_obj, slen, "sig_derivs", true);
+        auto [sv, scalar_term] = extract_sig_with_optional_scalar(
+            sig_obj, checked_sig_length(path_data.dimension, deg, true), "sig");
+        SigView dv = extract_sig(sig_derivs_obj, sv.arr.shape.back(), "sig_derivs", true);
         check_compatible(sv.arr, dv.arr, sv.batch_shape, dv.batch_shape, "sig, sig_derivs");
         check_compatible(path_data.arr, sv.arr, path_data.batch_shape, sv.batch_shape, "path, sig and sig_derivs");
 
@@ -411,10 +395,8 @@ void bind_signature(nb::module_& m) {
         check_n_jobs(n_jobs);
 
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        bool scalar_term = infer_scalar_term(sig1, dim, deg, time_aug, lead_lag);
-        uint64_t slen = checked_sig_length(ad, deg, scalar_term);
-
-        SigView s1 = extract_sig(sig1, slen, "sig1");
+        auto [s1, scalar_term] = extract_sig_with_optional_scalar(sig1, checked_sig_length(ad, deg, true), "sig1");
+        uint64_t slen = s1.arr.shape.back();
         SigView s2 = extract_sig(sig2, slen, "sig2");
         check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, "sig1, sig2");
 
@@ -445,10 +427,8 @@ void bind_signature(nb::module_& m) {
         check_n_jobs(n_jobs);
 
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        bool scalar_term = infer_scalar_term(sig1, dim, deg, time_aug, lead_lag);
-        uint64_t slen = checked_sig_length(ad, deg, scalar_term);
-
-        SigView s1 = extract_sig(sig1, slen, "sig1", true);
+        auto [s1, scalar_term] = extract_sig_with_optional_scalar(sig1, checked_sig_length(ad, deg, true), "sig1");
+        uint64_t slen = s1.arr.shape.back();
         SigView s2 = extract_sig(sig2, slen, "sig2", true);
         SigView dv = extract_sig(deriv, slen, "sig_combined_deriv", true);
         check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, "sig1, sig2, sig_combined_deriv");
@@ -509,10 +489,8 @@ void bind_signature(nb::module_& m) {
         uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
 
-        bool scalar_term = infer_scalar_term(sig_obj, dim, deg, false, false);
-        uint64_t slen = checked_sig_length(dim, deg, scalar_term);
-
-        SigView sv = extract_sig(sig_obj, slen, "sig");
+        auto [sv, scalar_term] = extract_sig_with_optional_scalar(sig_obj, checked_sig_length(dim, deg, true), "sig");
+        uint64_t slen = sv.arr.shape.back();
         SigView disp = extract_sig(displacement, dim, "displacement");
         check_compatible(sv.arr, disp.arr, sv.batch_shape, disp.batch_shape, "sig and displacement");
 
@@ -542,17 +520,14 @@ void bind_signature(nb::module_& m) {
         uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
 
-        bool scalar_term = infer_scalar_term(sig_obj, dim, deg, false, false);
-        uint64_t slen = checked_sig_length(dim, deg, scalar_term);
-
-        SigView dout = extract_sig(d_out, slen, "d_out", true);
-        SigView sv = extract_sig(sig_obj, slen, "sig");
+        auto [sv, scalar_term] = extract_sig_with_optional_scalar(sig_obj, checked_sig_length(dim, deg, true), "sig");
+        SigView dout = extract_sig(d_out, sv.arr.shape.back(), "d_out", true);
         SigView disp = extract_sig(displacement, dim, "displacement");
         check_compatible(dout.arr, sv.arr, dout.batch_shape, sv.batch_shape, "d_out and sig");
         check_compatible(sv.arr, disp.arr, sv.batch_shape, disp.batch_shape, "sig and displacement");
 
         Shape sig_shape = dout.batch_shape;
-        sig_shape.push_back(slen);
+        sig_shape.push_back(sv.arr.shape.back());
         Shape disp_shape = dout.batch_shape;
         disp_shape.push_back(dim);
 
@@ -577,7 +552,7 @@ void bind_signature(nb::module_& m) {
 
     m.def("sig_coef", [](nb::object path, nb::object words, bool time_aug, bool lead_lag,
                          double end_time, bool prefixes, nb::object method, int n_jobs) -> nb::object {
-        int method_code = parse_coef_method(method);
+        int method_code = parse_method(method, false);
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         std::vector<uint64_t> multi_idx, degrees;
         uint64_t prefix_len = 0;
@@ -589,7 +564,7 @@ void bind_signature(nb::module_& m) {
     m.def("sig_coef_flat", [](nb::object path, std::vector<uint64_t> multi_idx, std::vector<uint64_t> degrees,
                               bool time_aug, bool lead_lag, double end_time, bool prefixes,
                               nb::object method, int n_jobs) -> nb::object {
-        int method_code = parse_coef_method(method);
+        int method_code = parse_method(method, false);
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         uint64_t prefix_len = validate_flat_words(multi_idx, degrees, data.dimension);
         return sig_coef_impl(std::move(data), multi_idx, degrees, prefix_len, prefixes, method_code, n_jobs);
@@ -600,7 +575,7 @@ void bind_signature(nb::module_& m) {
     m.def("sig_coef_backprop", [](nb::object path, nb::object words, nb::object coefs, nb::object derivs,
                                   bool time_aug, bool lead_lag, double end_time,
                                   nb::object method, int n_jobs) -> nb::object {
-        int method_code = parse_coef_method(method);
+        int method_code = parse_method(method, false);
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         std::vector<uint64_t> multi_idx, degrees;
         uint64_t prefix_len = 0;
@@ -614,7 +589,7 @@ void bind_signature(nb::module_& m) {
                                        nb::object coefs, nb::object derivs,
                                        bool time_aug, bool lead_lag, double end_time,
                                        nb::object method, int n_jobs) -> nb::object {
-        int method_code = parse_coef_method(method);
+        int method_code = parse_method(method, false);
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         uint64_t prefix_len = validate_flat_words(multi_idx, degrees, data.dimension);
         return sig_coef_backprop_impl(std::move(data), multi_idx, degrees, prefix_len, coefs, derivs, method_code, n_jobs);

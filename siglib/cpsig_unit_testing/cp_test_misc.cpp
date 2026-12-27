@@ -406,6 +406,14 @@ TEST(transformPathForwardTest, BatchTimeAugTest) {
     check_result(f, input, true_, batch_size, dimension, length, true, false, 1., -1);
 }
 
+TEST(transformPath, InvalidSizes) {
+    double input[2]{}, output[4]{};
+    EXPECT_EQ(2, transform_path_d(input, output, 1, 0, 1, false, false, 1., 1));
+    EXPECT_EQ(2, transform_path_d(input, output, 1, 2, 1, true, false, 1., 1));
+    EXPECT_EQ(2, transform_path_d(input, output, 1, 2, 0, false, true, 1., 1));
+    EXPECT_EQ(2, transform_path_backprop_d(input, output, 1, 2, 0, false, true, 1., 1));
+}
+
 TEST(transformPath, OverlappingCopy) {
     std::vector<double> after = {1., 2., 3., 4., 5., 6., 7., 8., 9., 10.};
     ASSERT_EQ(0, transform_path_d(after.data(), after.data() + 2, 1, 2, 4, false, false, 1., 1));

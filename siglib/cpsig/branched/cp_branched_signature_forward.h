@@ -22,6 +22,7 @@
 #define CPSIG_CP_BRANCHED_SIGNATURE_FORWARD_H_
 #endif
 #include "branched/cp_branched_signature_common.h"
+#include "path_validation.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace cpsig {
@@ -223,11 +224,7 @@ void branched_signature_(
 	uint64_t correction_batch_stride = 0,
 	uint64_t correction_segment_stride = 0
 ) {
-	validate_correction_len_(dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
+	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 	const bool has_correction = correction_len != 0;
 	uint64_t aug_dim = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
 	const auto cache_ptr = get_branched_sig_cache(aug_dim, max_nodes, planar);

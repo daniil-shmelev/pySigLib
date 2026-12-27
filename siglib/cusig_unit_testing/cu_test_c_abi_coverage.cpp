@@ -222,6 +222,10 @@ void check_cuda_kernels_and_branched() {
         DeviceBuffer<float> d_ta(len1 * (dim + 1)), d_ta_bp(p1.size());
         ASSERT_EQ(0, transform_path_cuda_f(d_p1.data(), d_ta.data(), 1, dim, len1, true, false, 1.f));
         ASSERT_EQ(0, transform_path_backprop_cuda_f(d_ta.data(), d_ta_bp.data(), 1, dim, len1, true, false, 1.f));
+        EXPECT_EQ(2, transform_path_cuda_f(d_p1.data(), d_ta.data(), 1, 0, len1, false, false, 1.f));
+        EXPECT_EQ(2, transform_path_cuda_f(d_p1.data(), d_ta.data(), 1, dim, 1, true, false, 1.f));
+        EXPECT_EQ(2, transform_path_cuda_f(d_p1.data(), d_ta.data(), 1, dim, 0, false, true, 1.f));
+        EXPECT_EQ(2, transform_path_backprop_cuda_f(d_ta.data(), d_ta_bp.data(), 1, dim, 0, false, true, 1.f));
 
         ASSERT_EQ(0, branched_sig_kernel_cuda_f(d_g.data(), d_bk_fd.data(), 1, dim, len1, len2, depth, 0, 0, false));
         ASSERT_EQ(0, branched_sig_kernel_backprop_cuda_f(d_g.data(), d_bk_grad_fd.data(), d_one.data(), nullptr, 1, dim, len1, len2, depth, 0, 0, false));
