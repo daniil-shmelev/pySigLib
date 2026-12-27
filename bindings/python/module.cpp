@@ -13,7 +13,7 @@
  * limitations under the License.
  * ========================================================================= */
 
-#include "py_common.h"
+#include "common.h"
 
 NB_MODULE(_pysiglib, m) {
     m.doc() = "Native nanobind bindings for pySigLib";

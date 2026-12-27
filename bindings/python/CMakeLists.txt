@@ -16,12 +16,12 @@
 nanobind_add_module(_pysiglib
     STABLE_ABI
     NB_STATIC
-    py_module.cpp
-    py_common.cpp
-    py_signature.cpp
-    py_log_sig.cpp
-    py_branched.cpp
-    py_kernels.cpp
+    module.cpp
+    common.cpp
+    signature.cpp
+    log_sig.cpp
+    branched.cpp
+    kernels.cpp
 )
 
 set_target_properties(_pysiglib PROPERTIES
@@ -39,9 +39,9 @@ elseif(UNIX)
 endif()
 
 target_include_directories(_pysiglib PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../cpsig"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../cusig"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
+    "${PROJECT_SOURCE_DIR}/siglib/cpsig"
+    "${PROJECT_SOURCE_DIR}/siglib/cusig"
+    "${PROJECT_SOURCE_DIR}/siglib/shared"
 )
 
 target_link_libraries(_pysiglib PRIVATE cpsig ${CMAKE_DL_LIBS})

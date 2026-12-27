@@ -193,11 +193,11 @@ else()
 endif()
 
 if(PYSIGLIB_PYTHON_BINDINGS)
-    add_subdirectory(siglib/py_bindings)
+    add_subdirectory(bindings/python)
 endif()
 
 if(JAXLIB_FOUND)
-    add_subdirectory(siglib/jax_ffi)
+    add_subdirectory(bindings/jax)
 endif()
 
 if(PYSIGLIB_CUDA)
