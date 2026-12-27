@@ -40,6 +40,7 @@ endif()
 
 target_include_directories(_pysiglib PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../cpsig"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../cusig"
     "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
 )
 

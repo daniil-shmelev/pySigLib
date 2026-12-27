@@ -102,7 +102,7 @@ def parse_dyadic_order(dyadic_order):
     return do1, do2
 
 def dyadic_grid_length(path_length, dyadic_order):
-    return ((path_length - 1) << dyadic_order) + 1
+    return ((path_length - 1) * (1 << dyadic_order)) + 1
 
 def check_log_sig_method(method):
     if method < 0 or method > 3:

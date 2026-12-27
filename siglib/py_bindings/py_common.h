@@ -30,6 +30,7 @@
 #include <nanobind/stl/vector.h>
 
 #include "cpsig.h"
+#include "cusig.h"
 
 namespace nb = nanobind;
 
@@ -48,46 +49,61 @@ decltype(auto) dispatch_dtype(DType dt, Fn&& fn) {
 }
 
 struct SmallShape {
-    static constexpr int MAX_DIMS = 16;
-    std::array<int64_t, MAX_DIMS> dims{};
+    static constexpr int INLINE_DIMS = 16;
+    std::array<int64_t, INLINE_DIMS> inline_dims{};
+    std::vector<int64_t> heap_dims;
     int ndim = 0;
 
     void push(int64_t d) {
-        if (ndim >= MAX_DIMS) {
-            throw nb::value_error("Array exceeds maximum supported rank (16).");
+        if (heap_dims.empty()) {
+            if (ndim < INLINE_DIMS) {
+                inline_dims[static_cast<size_t>(ndim++)] = d;
+                return;
+            }
+            heap_dims.reserve(static_cast<size_t>(INLINE_DIMS) * 2);
+            heap_dims.assign(inline_dims.begin(), inline_dims.end());
         }
-        dims[static_cast<size_t>(ndim++)] = d;
+        heap_dims.push_back(d);
+        ++ndim;
     }
 
-    int64_t operator[](int i) const { return dims[static_cast<size_t>(i)]; }
-    int64_t back(int from_end = 1) const { return dims[static_cast<size_t>(ndim - from_end)]; }
+    const int64_t* data() const noexcept {
+        return heap_dims.empty() ? inline_dims.data() : heap_dims.data();
+    }
+
+    int64_t operator[](int i) const noexcept { return data()[static_cast<size_t>(i)]; }
+    int64_t back(int from_end = 1) const noexcept { return data()[static_cast<size_t>(ndim - from_end)]; }
 
     SmallShape leading(int drop_trailing) const {
         SmallShape out;
         int keep = ndim - drop_trailing;
+        const int64_t* ptr = data();
         for (int i = 0; i < keep; ++i) {
-            out.push(dims[static_cast<size_t>(i)]);
+            out.push(ptr[static_cast<size_t>(i)]);
         }
         return out;
     }
 
-    uint64_t product() const {
+    uint64_t product() const noexcept {
         uint64_t p = 1;
+        const int64_t* ptr = data();
         for (int i = 0; i < ndim; ++i) {
-            p *= static_cast<uint64_t>(dims[static_cast<size_t>(i)]);
+            p *= static_cast<uint64_t>(ptr[static_cast<size_t>(i)]);
         }
         return p;
     }
 
-    bool operator==(const SmallShape& other) const {
+    bool operator==(const SmallShape& other) const noexcept {
         if (ndim != other.ndim) return false;
+        const int64_t* a = data();
+        const int64_t* b = other.data();
         for (int i = 0; i < ndim; ++i) {
-            if (dims[static_cast<size_t>(i)] != other.dims[static_cast<size_t>(i)]) return false;
+            if (a[static_cast<size_t>(i)] != b[static_cast<size_t>(i)]) return false;
         }
         return true;
     }
 
-    bool operator!=(const SmallShape& other) const { return !(*this == other); }
+    bool operator!=(const SmallShape& other) const noexcept { return !(*this == other); }
 
     std::string to_string() const;
     nb::tuple to_tuple() const;
@@ -115,7 +131,7 @@ struct ArrayView {
         : owner(std::move(other.owner)),
           torch_device(std::move(other.torch_device)),
           data(other.data),
-          shape(other.shape),
+          shape(std::move(other.shape)),
           numel(other.numel),
           dtype(other.dtype),
           kind(other.kind),
@@ -132,7 +148,7 @@ struct ArrayView {
             owner = std::move(other.owner);
             torch_device = std::move(other.torch_device);
             data = other.data;
-            shape = other.shape;
+            shape = std::move(other.shape);
             numel = other.numel;
             dtype = other.dtype;
             kind = other.kind;
@@ -262,167 +278,71 @@ struct CudaApi {
     bool loaded = false;
     void* handle = nullptr;
 
-    const char* (*last_error_message)() noexcept = nullptr;
-    void (*shutdown)() noexcept = nullptr;
-    void (*set_stream)(void*) noexcept = nullptr;
-    void* (*get_stream)() noexcept = nullptr;
-    int (*set_cache_dir)(const char*) noexcept = nullptr;
-    int (*clear_cache)(bool) noexcept = nullptr;
-    int (*prepare_log_sig)(uint64_t, uint64_t, int, bool) noexcept = nullptr;
-    int (*prepare_branched_sig)(uint64_t, uint64_t, bool, bool) noexcept = nullptr;
-    int (*prepare_branched_log_sig)(uint64_t, uint64_t, int, bool, bool) noexcept = nullptr;
-    int (*prepare_branched_sig_coef)(const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool) noexcept = nullptr;
+    decltype(&::cusig_last_error_message) last_error_message = nullptr;
+    decltype(&::cusig_shutdown) shutdown = nullptr;
+    decltype(&::cusig_set_stream) set_stream = nullptr;
+    decltype(&::cusig_get_stream) get_stream = nullptr;
+    decltype(&::set_cache_dir_cuda) set_cache_dir = nullptr;
+    decltype(&::clear_cache_cuda) clear_cache = nullptr;
+    decltype(&::prepare_log_sig_cuda) prepare_log_sig = nullptr;
+    decltype(&::prepare_branched_sig_cuda) prepare_branched_sig = nullptr;
+    decltype(&::prepare_branched_log_sig_cuda) prepare_branched_log_sig = nullptr;
+    decltype(&::prepare_branched_sig_coef_cuda) prepare_branched_sig_coef = nullptr;
 
-    #define PYSIGLIB_DECL_CUDA_PAIR(NAME, ARGS_F, ARGS_D) \
-        CudaFnPair<int (*) ARGS_F noexcept, int (*) ARGS_D noexcept> NAME;
+    #define PYSIGLIB_DECL_CUDA_PAIR(FIELD, CNAME) \
+        CudaFnPair<decltype(&::CNAME##_cuda_f), decltype(&::CNAME##_cuda_d)> FIELD;
 
-    PYSIGLIB_DECL_CUDA_PAIR(transform_path,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, bool, bool, float),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, bool, bool, double))
-    PYSIGLIB_DECL_CUDA_PAIR(transform_path_backprop,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, bool, bool, float),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, bool, bool, double))
-    PYSIGLIB_DECL_CUDA_PAIR(signature,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, const float*, uint64_t, uint64_t, uint64_t, int, uint64_t),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, const double*, uint64_t, uint64_t, uint64_t, int, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_backprop,
-        (const float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, const float*, uint64_t, uint64_t, uint64_t, int, uint64_t),
-        (const double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, const double*, uint64_t, uint64_t, uint64_t, int, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_combine,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_combine_backprop,
-        (const float*, float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(linear_sig,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_join,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t, bool, bool),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t, bool, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_join_backprop,
-        (const float*, float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, bool, bool),
-        (const double*, double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, bool, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_coef,
-        (const float*, float*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, int),
-        (const double*, double*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, int))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_coef_backprop,
-        (const float*, float*, const float*, const float*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, float, int),
-        (const double*, double*, const double*, const double*, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t, uint64_t, bool, bool, double, int))
+    PYSIGLIB_DECL_CUDA_PAIR(transform_path, transform_path)
+    PYSIGLIB_DECL_CUDA_PAIR(transform_path_backprop, transform_path_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(signature, signature)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_backprop, sig_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_combine, sig_combine)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_combine_backprop, sig_combine_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(linear_sig, linear_sig)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_join, sig_join)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_join_backprop, sig_join_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_coef, sig_coef)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_coef_backprop, sig_coef_backprop)
 
-    PYSIGLIB_DECL_CUDA_PAIR(sig_to_log_sig,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, int, bool),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, int, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_to_log_sig_backprop,
-        (const float*, float*, const float*, uint64_t, uint64_t, uint64_t, int, bool),
-        (const double*, double*, const double*, uint64_t, uint64_t, uint64_t, int, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_combine,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_combine_backprop,
-        (const float*, float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_from_path,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_from_path_backprop,
-        (const float*, float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(logsig_to_sig,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, int, bool),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, int, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(logsig_to_sig_backprop,
-        (const float*, float*, const float*, uint64_t, uint64_t, uint64_t, int, bool),
-        (const double*, double*, const double*, uint64_t, uint64_t, uint64_t, int, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_join,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_join_backprop,
-        (const float*, float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t))
+    PYSIGLIB_DECL_CUDA_PAIR(sig_to_log_sig, sig_to_log_sig)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_to_log_sig_backprop, sig_to_log_sig_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(log_sig_combine, log_sig_combine)
+    PYSIGLIB_DECL_CUDA_PAIR(log_sig_combine_backprop, log_sig_combine_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(log_sig_from_path, log_sig_from_path)
+    PYSIGLIB_DECL_CUDA_PAIR(log_sig_from_path_backprop, log_sig_from_path_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(logsig_to_sig, logsig_to_sig)
+    PYSIGLIB_DECL_CUDA_PAIR(logsig_to_sig_backprop, logsig_to_sig_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(log_sig_join, log_sig_join)
+    PYSIGLIB_DECL_CUDA_PAIR(log_sig_join_backprop, log_sig_join_backprop)
 
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, bool, const float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, bool, const double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_backprop,
-        (const float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, bool, const float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, bool, const double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_combine,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t, bool, bool),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t, bool, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_combine_backprop,
-        (const float*, const float*, const float*, float*, float*, uint64_t, uint64_t, uint64_t, bool, bool),
-        (const double*, const double*, const double*, double*, double*, uint64_t, uint64_t, uint64_t, bool, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_to_log_sig,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, int, bool, bool),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, int, bool, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_to_log_sig_backprop,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t, int, bool, bool),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t, int, bool, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_from_path,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_from_path_backprop,
-        (const float*, float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_join,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_join_backprop,
-        (const float*, float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_coef,
-        (const float*, float*, const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, const float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, const double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_coef_backprop,
-        (const float*, float*, const float*, const float*, const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, float, bool, const float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, const double*, const double*, const uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool, bool, double, bool, const double*, uint64_t, uint64_t, uint64_t))
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig, branched_sig)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_backprop, branched_sig_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_combine, branched_sig_combine)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_combine_backprop, branched_sig_combine_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_to_log_sig, branched_sig_to_log_sig)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_to_log_sig_backprop, branched_sig_to_log_sig_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_from_path, branched_log_sig_from_path)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_from_path_backprop, branched_log_sig_from_path_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_join, branched_log_sig_join)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_join_backprop, branched_log_sig_join_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_coef, branched_sig_coef)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_coef_backprop, branched_sig_coef_backprop)
 
-    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_backprop,
-        (const float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_paths,
-        (const float*, const float*, float*, uint64_t, uint64_t, bool, bool, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int, float),
-        (const double*, const double*, double*, uint64_t, uint64_t, bool, bool, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int, double))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_paths_backprop,
-        (const float*, const float*, const float*, float*, float*, uint64_t, uint64_t, bool, bool, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int, float),
-        (const double*, const double*, const double*, double*, double*, uint64_t, uint64_t, bool, bool, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int, double))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_poly,
-        (const float*, float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_poly_backprop,
-        (const float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_backprop,
-        (const float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_scale,
-        (const float*, float*, uint64_t, uint64_t),
-        (const double*, double*, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_scale_linear,
-        (const float*, float*, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly,
-        (const float*, float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_backprop,
-        (const float*, float*, const float*, const float*, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, double*, const double*, const double*, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_corrected_scale,
-        (const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t),
-        (const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_corrected,
-        (const float*, const float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
-    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_corrected_backprop,
-        (const float*, const float*, const float*, float*, float*, float*, float*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool),
-        (const double*, const double*, const double*, double*, double*, double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool))
+    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel, sig_kernel)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_backprop, sig_kernel_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_paths, sig_kernel_paths)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_paths_backprop, sig_kernel_paths_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_poly, sig_kernel_poly)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_kernel_poly_backprop, sig_kernel_poly_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel, branched_sig_kernel)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_backprop, branched_sig_kernel_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_scale, branched_sig_kernel_polynomial_scale)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_scale_linear, branched_sig_kernel_polynomial_scale_linear)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly, branched_sig_kernel_polynomial)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_backprop, branched_sig_kernel_polynomial_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_corrected_scale, branched_sig_kernel_polynomial_corrected_scale)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_corrected, branched_sig_kernel_polynomial_corrected)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_poly_corrected_backprop, branched_sig_kernel_polynomial_corrected_backprop)
 
     #undef PYSIGLIB_DECL_CUDA_PAIR
 };

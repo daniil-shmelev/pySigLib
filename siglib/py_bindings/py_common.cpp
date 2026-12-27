@@ -35,10 +35,11 @@ namespace pysiglib_nb {
 
 std::string SmallShape::to_string() const {
     std::ostringstream oss;
+    const int64_t* ptr = data();
     oss << "(";
     for (int i = 0; i < ndim; ++i) {
         if (i > 0) oss << ", ";
-        oss << dims[static_cast<size_t>(i)];
+        oss << ptr[static_cast<size_t>(i)];
     }
     if (ndim == 1) oss << ",";
     oss << ")";
@@ -48,8 +49,9 @@ std::string SmallShape::to_string() const {
 nb::tuple SmallShape::to_tuple() const {
     PyObject* tup = PyTuple_New(static_cast<Py_ssize_t>(ndim));
     if (!tup) throw nb::python_error();
+    const int64_t* ptr = data();
     for (int i = 0; i < ndim; ++i) {
-        PyObject* item = PyLong_FromLongLong(static_cast<long long>(dims[static_cast<size_t>(i)]));
+        PyObject* item = PyLong_FromLongLong(static_cast<long long>(ptr[static_cast<size_t>(i)]));
         if (!item) {
             Py_DECREF(tup);
             throw nb::python_error();

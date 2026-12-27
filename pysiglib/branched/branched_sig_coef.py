@@ -279,7 +279,7 @@ def branched_sig_coef(
     if lead_lag and path.shape[-2] == 0:
         raise ValueError("lead_lag requires a path with at least one point")
     ad = aug_dim(path.shape[-1], time_aug, lead_lag)
-    basis_elements, degree, tree_data = _branched_coef_data(trees, ad, planar)
+    _, _, tree_data = _branched_coef_data(trees, ad, planar)
     return _pysiglib.branched_sig_coef(
-        path, tree_data, len(basis_elements), degree,
+        path, tree_data,
         time_aug, lead_lag, end_time, planar, correction, n_jobs)

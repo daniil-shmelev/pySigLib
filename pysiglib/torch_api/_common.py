@@ -15,6 +15,12 @@
 
 import numpy as np
 import torch
+import torch.autograd.forward_ad as _forward_ad
+
+_FUNCTORCH = getattr(torch._C, "_functorch", None)
+_MAYBE_CURRENT_LEVEL = getattr(_FUNCTORCH, "maybe_current_level", None)
+_GET_INTERPRETER_STACK = getattr(_FUNCTORCH, "get_interpreter_stack", None)
+_JVP_KEY = getattr(getattr(_FUNCTORCH, "TransformType", None), "Jvp", None)
 
 
 def _has_non_empty_correction(correction):
@@ -23,6 +29,39 @@ def _has_non_empty_correction(correction):
     if isinstance(correction, torch.Tensor):
         return correction.numel() != 0
     return np.asarray(correction).size != 0
+
+
+def _has_jvp_interpreter() -> bool:
+    if _MAYBE_CURRENT_LEVEL is None or _MAYBE_CURRENT_LEVEL() is None:
+        return False
+    if _GET_INTERPRETER_STACK is None or _JVP_KEY is None:
+        return False
+    return any(interp.key() == _JVP_KEY for interp in _GET_INTERPRETER_STACK())
+
+
+def _reject_forward_ad(op_name: str) -> None:
+    if _forward_ad._current_level >= 0 or _has_jvp_interpreter():
+        raise NotImplementedError(
+            f"{op_name} does not support forward-mode automatic differentiation"
+        )
+
+
+def _use_custom_op(*tensors) -> bool:
+    """Return True when a call must go through a registered ``torch.library.custom_op``.
+
+    Plain eager ``torch.Tensor`` calls bypass the Python custom-op dispatcher for
+    lower autograd overhead while ``torch.compile``, ``torch.export``, functorch
+    transforms, and tensor subclasses (e.g. ``FakeTensor``) trace through the
+    registered custom operator.
+    """
+    if torch.compiler.is_compiling():
+        return True
+    if _MAYBE_CURRENT_LEVEL is not None and _MAYBE_CURRENT_LEVEL() is not None:
+        return True
+    for t in tensors:
+        if t is not None and type(t) is not torch.Tensor:
+            return True
+    return False
 
 
 def _require_first_order(op_name: str) -> None:

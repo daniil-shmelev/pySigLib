@@ -249,8 +249,9 @@ def sig(
         print(ito_sig)
 
     """
-    if isinstance(path, torch.Tensor) and not torch.compiler.is_compiling() and torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
-        raise NotImplementedError("Signature computation does not support forward-mode automatic differentiation")
+    if isinstance(path, torch.Tensor) and torch.autograd.forward_ad._current_level >= 0:
+        if torch.compiler.is_compiling() or torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
+            raise NotImplementedError("Signature computation does not support forward-mode automatic differentiation")
     return _pysiglib.sig(
         path, degree, time_aug, lead_lag, end_time, scalar_term,
         correction, method, ps_split, n_jobs)

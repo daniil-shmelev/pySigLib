@@ -30,6 +30,64 @@ void throw_not_implemented(const char* msg) {
     throw nb::python_error();
 }
 
+std::pair<uint64_t, uint64_t> validate_and_parse_tree_data(
+    const std::vector<uint64_t>& tree_data,
+    uint64_t aug_dimension,
+    bool planar
+) {
+    const uint64_t td_len = static_cast<uint64_t>(tree_data.size());
+    if (td_len == 0) {
+        throw nb::value_error("branched_sig_coef tree_data must not be empty");
+    }
+    const uint64_t num_trees = tree_data[0];
+    if (num_trees == 0) {
+        throw nb::value_error("branched_sig_coef requires at least one tree");
+    }
+    if (num_trees > td_len - 1) {
+        throw nb::value_error("branched_sig_coef tree_data is truncated");
+    }
+
+    uint64_t pos = 1;
+    uint64_t max_nodes = 0;
+    for (uint64_t i = 0; i < num_trees; ++i) {
+        if (pos >= td_len) {
+            throw nb::value_error("branched_sig_coef tree_data is truncated");
+        }
+        const uint64_t num_roots = tree_data[pos++];
+        if (!planar && num_roots > 1) {
+            throw nb::value_error("non-planar branched_sig_coef element must contain at most one tree");
+        }
+        if (num_roots > (td_len - pos) / 2) {
+            throw nb::value_error("branched_sig_coef root count is invalid");
+        }
+        uint64_t nodes = 0;
+        uint64_t pending = num_roots;
+        while (pending > 0) {
+            --pending;
+            if (td_len - pos < 2) {
+                throw nb::value_error("branched_sig_coef tree_data is truncated");
+            }
+            const uint64_t label = tree_data[pos++];
+            const uint64_t num_children = tree_data[pos++];
+            if (label >= aug_dimension) {
+                throw nb::value_error("branched_sig_coef tree label is outside the path dimension");
+            }
+            ++nodes;
+            if (num_children > (td_len - pos) / 2 || pending > (td_len - pos) / 2 - num_children) {
+                throw nb::value_error("branched_sig_coef child count is invalid");
+            }
+            pending += num_children;
+        }
+        if (nodes > max_nodes) {
+            max_nodes = nodes;
+        }
+    }
+    if (pos != td_len) {
+        throw nb::value_error("branched_sig_coef tree_data has trailing values");
+    }
+    return {num_trees, max_nodes};
+}
+
 } // namespace
 
 void bind_branched(nb::module_& m) {
@@ -665,17 +723,15 @@ void bind_branched(nb::module_& m) {
        nb::arg("degree"), nb::arg("prepend") = false, nb::arg("n_jobs") = 1);
 
     m.def("branched_sig_coef", [](nb::object path, std::vector<uint64_t> tree_data,
-                                  int64_t num_trees, int64_t degree,
                                   bool time_aug, bool lead_lag, double end_time,
                                   bool planar, nb::object correction, int n_jobs) -> nb::object {
-        uint64_t deg = check_non_neg(degree, "degree");
-        uint64_t ntrees = check_non_neg(num_trees, "num_trees");
         check_n_jobs(n_jobs);
 
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         if (data.lead_lag && data.data_length == 0) {
             throw nb::value_error("lead_lag requires a path with at least one point");
         }
+        auto [ntrees, deg] = validate_and_parse_tree_data(tree_data, data.dimension, planar);
         CorrectionView corr = extract_correction(correction, data, deg);
 
         SmallShape out_shape = data.batch_shape;
@@ -719,23 +775,21 @@ void bind_branched(nb::module_& m) {
             throw_native_error("pysiglib.branched_sig_coef", err, result.device);
         }
         return result.owner;
-    }, nb::arg("path"), nb::arg("tree_data"), nb::arg("num_trees"), nb::arg("degree"),
+    }, nb::arg("path"), nb::arg("tree_data"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false, nb::arg("end_time") = 1.0,
        nb::arg("planar") = false, nb::arg("correction") = nb::none(), nb::arg("n_jobs") = 1);
 
     m.def("branched_sig_coef_backprop", [](nb::object path, std::vector<uint64_t> tree_data,
-                                           int64_t num_trees, int64_t degree,
                                            nb::object coefs, nb::object derivs,
                                            bool time_aug, bool lead_lag, double end_time,
                                            bool planar, nb::object correction, int n_jobs) -> nb::object {
-        uint64_t deg = check_non_neg(degree, "degree");
-        uint64_t ntrees = check_non_neg(num_trees, "num_trees");
         check_n_jobs(n_jobs);
 
         PathView path_data = extract_path(path, time_aug, lead_lag, end_time, "path");
         if (path_data.lead_lag && path_data.data_length == 0) {
             throw nb::value_error("lead_lag requires a path with at least one point");
         }
+        auto [ntrees, deg] = validate_and_parse_tree_data(tree_data, path_data.dimension, planar);
         SigView cv = extract_sig(coefs, ntrees, "coefs");
         SigView dv = extract_sig(derivs, ntrees, "derivs");
         check_compatible(cv.arr, dv.arr, cv.batch_shape, dv.batch_shape, "coefs, derivs");
@@ -790,7 +844,7 @@ void bind_branched(nb::module_& m) {
             throw_native_error("pysiglib.branched_sig_coef_backprop", err, result.device);
         }
         return result.owner;
-    }, nb::arg("path"), nb::arg("tree_data"), nb::arg("num_trees"), nb::arg("degree"),
+    }, nb::arg("path"), nb::arg("tree_data"),
        nb::arg("coefs"), nb::arg("derivs"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false, nb::arg("end_time") = 1.0,
        nb::arg("planar") = false, nb::arg("correction") = nb::none(), nb::arg("n_jobs") = 1);

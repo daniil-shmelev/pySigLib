@@ -428,16 +428,8 @@ def test_compile_composed_nn_module(device):
 
 
 # =========================================================================
-# torch.library.opcheck across all 20 registered custom ops
+# torch.library.opcheck across all 20 registered custom ops (including dynamic)
 # =========================================================================
-
-_OPCHECK_UTILS = (
-    "test_schema",
-    "test_autograd_registration",
-    "test_faketensor",
-    "test_aot_dispatch_static",
-)
-
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_opcheck_all_ops(device):
@@ -467,122 +459,346 @@ def test_opcheck_all_ops(device):
     torch.library.opcheck(
         torch.ops.pysiglib.sig,
         (p1, None, deg, False, False, 1.0, True, "horner", 0, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_combine,
         (s1, s2, dim, deg, False, False, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_coef,
         (p1, [0, 1, 0, 1], [1, 1, 2], False, False, 1.0, True, "horner", 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_coef,
         (p1, [0, 1, 0, 1], [1, 1, 2], False, False, 1.0, False, "ps", 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.transform_path,
         (p1, True, False, 1.0, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_join,
         (s1, disp, dim, deg, False, 1),
-        test_utils=_OPCHECK_UTILS,
     )
 
     # Log-signature ops
     torch.library.opcheck(
         torch.ops.pysiglib.sig_to_log_sig,
         (s1, dim, deg, False, False, 2, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.log_sig_from_path,
         (p1, deg, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.log_sig_combine,
         (ls1, ls2, dim, deg, False, False, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.logsig_to_sig,
         (ls1, dim, deg, False, False, 2, True, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.log_sig_join,
         (ls1, disp, dim, deg, 1),
-        test_utils=_OPCHECK_UTILS,
     )
 
     # Branched signature ops
-    basis_elements, tree_deg, tree_data = _branched_coef_data(trees, dim, False)
+    _, _, tree_data = _branched_coef_data(trees, dim, False)
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig,
         (p1, None, deg, False, False, 1.0, False, True, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_coef,
-        (p1, None, tree_data, len(basis_elements), tree_deg, False, False, 1.0, False, 1),
-        test_utils=_OPCHECK_UTILS,
+        (p1, None, tree_data, False, False, 1.0, False, 1),
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_combine,
         (bs1, bs2, dim, deg, False, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_to_log_sig,
         (bs1_planar, dim, deg, False, False, True, 2, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_log_sig_from_path,
         (p1, deg, 1),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_log_sig_join,
         (bls1, disp, dim, deg, False, 1),
-        test_utils=_OPCHECK_UTILS,
     )
 
     # Kernel ops
     torch.library.opcheck(
         torch.ops.pysiglib.sig_kernel,
         (p1, p2, 1, 1, "finite_difference", 0, "linear", [], False, False, 1.0, 1, False, True),
-        test_utils=_OPCHECK_UTILS,
+    )
+    torch.library.opcheck(
+        torch.ops.pysiglib.sig_kernel,
+        (p1, p2, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, False, False),
     )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_kernel_gram,
         (p1, p2, False, 1, 1, "finite_difference", 0, "linear", [], False, False, 1.0, 1, -1, False),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel,
         (p1, p2, None, None, 2, 0, 0, "finite_difference", 0, "linear", [], False, False, 1.0, 1, False),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel,
         (p1, p2, None, None, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, False),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel_gram,
         (p1, p2, None, None, False, 2, 0, 0, "finite_difference", 0, "linear", [], False, False, 1.0, 1, -1, False),
-        test_utils=_OPCHECK_UTILS,
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel_gram,
         (p1, p2, None, None, False, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, -1, False),
-        test_utils=_OPCHECK_UTILS,
     )
+
+
+# =========================================================================
+# Dynamic shapes, forward-AD rejection, auxiliary grads, rank > 16, bounds
+# =========================================================================
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_compile_dynamic_shapes(device):
+    compiled_sig = torch.compile(
+        lambda x: pt.sig(x, degree=2, time_aug=True, scalar_term=True),
+        fullgraph=True,
+        backend="aot_eager",
+    )
+    for shape in [(2, 5, 2), (4, 7, 2), (3, 6, 3)]:
+        x = make_brownian_paths(60 + shape[2], shape, torch.float64, device=device).requires_grad_(True)
+        xe = x.detach().clone().requires_grad_(True)
+        yc = compiled_sig(x)
+        ye = pt.sig(xe, degree=2, time_aug=True, scalar_term=True)
+        torch.testing.assert_close(yc, ye, atol=1e-9, rtol=1e-9)
+        w = torch.randn_like(ye)
+        (yc * w).sum().backward()
+        (ye * w).sum().backward()
+        torch.testing.assert_close(x.grad, xe.grad, atol=1e-9, rtol=1e-9)
+
+    # Also test explicit dynamic=True across varying batch and length
+    pysiglib.prepare_log_sig(2, 2, method=3, device=device)
+    pysiglib.prepare_branched_sig(2, 2, device=device)
+    pysiglib.prepare_branched_log_sig(2, 2, method=3, planar=True, device=device)
+    for fn in [
+        lambda x: pt.sig(x, degree=2),
+        lambda x: pt.log_sig(x, degree=2, method=3),
+        lambda x: pt.branched_sig(x, degree=2),
+        lambda x: pt.branched_log_sig(x, degree=2, planar=True, method=3),
+        lambda x: pt.transform_path(x, time_aug=True),
+        lambda x: pt.sig_kernel(x, x, dyadic_order=1),
+        lambda x: pt.branched_sig_kernel(x, x, method="polynomial"),
+    ]:
+        cfn = torch.compile(fn, fullgraph=True, dynamic=True, backend="aot_eager")
+        for shape in [(2, 5, 2), (4, 8, 2)]:
+            x = make_brownian_paths(70 + shape[0], shape, torch.float64, device=device).requires_grad_(True)
+            xe = x.detach().clone().requires_grad_(True)
+            yc, ye = cfn(x), fn(xe)
+            torch.testing.assert_close(yc, ye, atol=1e-9, rtol=1e-9)
+            w = torch.randn_like(ye)
+            (yc * w).sum().backward()
+            (ye * w).sum().backward()
+            torch.testing.assert_close(x.grad, xe.grad, atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_forward_ad_rejected_all_ops(device):
+    dim, deg = 2, 2
+    trees = [(0,), ((0,), 1)]
+    pysiglib.prepare_log_sig(dim, deg, method=2, device=device)
+    pysiglib.prepare_log_sig(dim, deg, method=3, device=device)
+    pysiglib.prepare_branched_sig(dim, deg, planar=False, device=device)
+    pysiglib.prepare_branched_sig(dim, deg, planar=True, device=device)
+    pysiglib.prepare_branched_sig_coef(dim, trees, device=device)
+    pysiglib.prepare_branched_log_sig(dim, deg, method=2, planar=True, device=device)
+    pysiglib.prepare_branched_log_sig(dim, deg, method=3, planar=True, device=device)
+
+    x = make_brownian_paths(80, (2, 5, dim), torch.float64, device=device)
+    y = make_brownian_paths(81, (2, 5, dim), torch.float64, device=device)
+    s = pt.sig(x, deg, scalar_term=True)
+    ls = pt.log_sig(x, deg, method=2)
+    bs = pt.branched_sig(x, deg, scalar_term=True)
+    bs_p = pt.branched_sig(x, deg, planar=True, scalar_term=True)
+    bls = pt.branched_log_sig(x, deg, planar=True, method=2)
+    disp = torch.randn(2, dim, dtype=torch.float64, device=device)
+
+    cases = [
+        (lambda a: pt.sig(a, deg), x),
+        (lambda a: pt.sig_combine(a, s, dim, deg), s),
+        (lambda a: pt.sig_coef(a, (0,)), x),
+        (lambda a: pt.transform_path(a, time_aug=True), x),
+        (lambda a: pt.linear_sig(a, dim, deg), disp),
+        (lambda a: pt.sig_join(a, disp, dim, deg), s),
+        (lambda a: pt.sig_to_log_sig(a, dim, deg, method=2), s),
+        (lambda a: pt.log_sig(a, deg, method=3), x),
+        (lambda a: pt.log_sig_combine(a, ls, dim, deg), ls),
+        (lambda a: pt.logsig_to_sig(a, dim, deg, method=2), ls),
+        (lambda a: pt.log_sig_join(a, disp, dim, deg), ls),
+        (lambda a: pt.branched_sig(a, deg), x),
+        (lambda a: pt.branched_sig_coef(a, trees), x),
+        (lambda a: pt.branched_sig_combine(a, bs, dim, deg), bs),
+        (lambda a: pt.branched_sig_to_log_sig(a, dim, deg, planar=True, method=2), bs_p),
+        (lambda a: pt.branched_log_sig(a, deg, planar=True, method=3), x),
+        (lambda a: pt.branched_log_sig_join(a, disp, dim, deg), bls),
+        (lambda a: pt.sig_kernel(a, y, dyadic_order=0), x),
+        (lambda a: pt.sig_kernel_gram(a, y, dyadic_order=0), x),
+        (lambda a: pt.branched_sig_kernel(a, y, depth=2, dyadic_order=0), x),
+        (lambda a: pt.branched_sig_kernel_gram(a, y, depth=2, dyadic_order=0), x),
+    ]
+
+    for fn, inp in cases:
+        v = torch.ones_like(inp)
+        with pytest.raises(NotImplementedError, match="forward-mode"):
+            torch.func.jvp(fn, (inp,), (v,))
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(inp, v)
+            with pytest.raises(NotImplementedError, match="forward-mode"):
+                fn(dual)
+
+    # Also verify compiled execution rejects forward-mode AD (never returns silent zeros)
+    for fn in [
+        lambda a: pt.sig(a, deg),
+        lambda a: pt.sig_coef(a, (0,)),
+        lambda a: pt.transform_path(a, time_aug=True),
+        lambda a: pt.sig_kernel(a, y, dyadic_order=0),
+    ]:
+        v = torch.ones_like(x)
+        compiled_jvp = torch.compile(lambda a, b: torch.func.jvp(fn, (a,), (b,)), backend="aot_eager")
+        with pytest.raises(Exception, match="forward-mode"):
+            compiled_jvp(x, v)
+        compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+        _ = compiled_fn(x)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(x, v)
+            with pytest.raises(Exception, match="forward-mode"):
+                compiled_fn(dual)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_aux_state_grad_not_materialized(device, monkeypatch):
+    from pysiglib.torch_api._ops import _kernels as ops_kernels
+
+    seen = {}
+
+    def _spy(op, key):
+        orig = op._backward_fn
+
+        def wrapped(ctx, *grads):
+            seen[key] = grads[1:]
+            return orig(ctx, *grads)
+
+        monkeypatch.setattr(op, "_backward_fn", wrapped)
+
+    _spy(ops_kernels.sig_kernel_op, "sig_kernel")
+    _spy(ops_kernels.branched_sig_kernel_op, "branched_sig_kernel")
+    _spy(ops_kernels.branched_sig_kernel_gram_op, "branched_sig_kernel_gram")
+
+    x = make_brownian_paths(90, (2, 5, 2), torch.float64, device=device).requires_grad_(True)
+    y = make_brownian_paths(91, (2, 5, 2), torch.float64, device=device).requires_grad_(True)
+
+    # sig_kernel_op (polynomial): auxiliary solver_state must not require grad or materialize a grad tensor
+    k, state = ops_kernels.sig_kernel_op(x, y, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, False, False)
+    assert not state.requires_grad
+    k.sum().backward()
+    assert seen["sig_kernel"] == (None,)
+    assert x.grad is not None and y.grad is not None
+
+    # branched_sig_kernel_op (polynomial): state, fit1, fit2 must not materialize grads
+    x.grad = y.grad = None
+    bk, bstate, f1, f2 = ops_kernels.branched_sig_kernel_op(
+        x, y, None, None, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, False,
+    )
+    assert not bstate.requires_grad and not f1.requires_grad and not f2.requires_grad
+    bk.sum().backward()
+    assert seen["branched_sig_kernel"] == (None, None, None)
+    assert x.grad is not None and y.grad is not None
+
+    # branched_sig_kernel_gram_op (polynomial): fit1, fit2 must not materialize grads
+    x.grad = y.grad = None
+    bg, gf1, gf2 = ops_kernels.branched_sig_kernel_gram_op(
+        x, y, None, None, False, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, -1, False,
+    )
+    assert not gf1.requires_grad and not gf2.requires_grad
+    bg.sum().backward()
+    assert seen["branched_sig_kernel_gram"] == (None, None)
+    assert x.grad is not None and y.grad is not None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_high_rank_batch_shapes(device):
+    import numpy as np
+
+    shape = (1,) * 15 + (3, 2)  # rank 17 (> inline SmallShape capacity 16)
+    if device == "cpu":
+        arr = np.ones(shape, dtype=np.float64)
+        out_np = pysiglib.sig(arr, 2)
+        assert out_np.shape == (1,) * 15 + (pysiglib.sig_length(2, 2),)
+
+    t = torch.ones(shape, dtype=torch.float64, device=device, requires_grad=True)
+    out_t = pt.sig(t, 2)
+    assert out_t.shape == (1,) * 15 + (pysiglib.sig_length(2, 2),)
+    out_t.sum().backward()
+    assert t.grad is not None and t.grad.shape == shape
+
+
+def test_coef_direct_op_validation():
+    path = torch.randn(2, 5, 2, dtype=torch.float64)
+    # sig_coef: mismatched flat_words / word_degrees lengths or out-of-range letter
+    with pytest.raises(ValueError):
+        torch.ops.pysiglib.sig_coef(path, [0, 1], [3], False, False, 1.0, False, "ps", 1)
+    with pytest.raises(ValueError):
+        torch.ops.pysiglib.sig_coef(path, [0, 1, 0], [1], False, False, 1.0, False, "ps", 1)
+    with pytest.raises(ValueError):
+        torch.ops.pysiglib.sig_coef(path, [5], [1], False, False, 1.0, False, "ps", 1)
+    with pytest.raises(ValueError):
+        torch.ops.pysiglib.sig_coef(path, [], [], False, False, 1.0, False, "ps", 1)
+
+    dummy = torch.zeros(2, 1, dtype=torch.float64)
+    with pytest.raises(ValueError):
+        torch.ops.pysiglib.sig_coef_backward(path, [0, 1], [3], dummy, dummy, False, False, 1.0, "ps", 1)
+    with pytest.raises(ValueError):
+        torch.ops.pysiglib.sig_coef_backward(path, [5], [1], dummy, dummy, False, False, 1.0, "ps", 1)
+
+    # branched_sig_coef: empty, zero count, truncated, trailing, out-of-range label
+    for bad_td in [
+        [],
+        [0],
+        [2, 1, 0, 0],          # truncated (declares 2 trees, only 1 present)
+        [1, 1, 0, 0, 99],      # trailing data
+        [1, 1, 5, 0],          # label >= dim
+        [1, 2, 0, 0, 1, 0],    # 2 roots in non-planar mode
+    ]:
+        with pytest.raises(ValueError):
+            torch.ops.pysiglib.branched_sig_coef(path, None, bad_td, False, False, 1.0, False, 1)
+        with pytest.raises(ValueError):
+            torch.ops.pysiglib.branched_sig_coef_backward(path, dummy, dummy, None, bad_td, False, False, 1.0, False, 1)
+
+
+def test_sig_coef_single_contiguous_copy(monkeypatch):
+    base = torch.randn(2, 5, 4, dtype=torch.float64)
+    nc = base[:, :, ::2]  # non-contiguous view, shape (2, 5, 2)
+    assert not nc.is_contiguous()
+
+    calls = 0
+    orig_contiguous = torch.Tensor.contiguous
+
+    def counting_contiguous(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_contiguous(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", counting_contiguous)
+    coefs = pysiglib.sig_coef(nc, [(0,), (0, 1)], prefixes=True)
+    assert calls == 1
+
+    calls = 0
+    derivs = torch.ones_like(coefs)
+    pysiglib.sig_coef_backprop(nc, [(0,), (0, 1)], coefs, derivs)
+    assert calls == 1

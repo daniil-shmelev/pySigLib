@@ -15,6 +15,8 @@
 
 #include "py_common.h"
 
+#include <limits>
+
 namespace pysiglib_nb {
 
 namespace {
@@ -85,20 +87,51 @@ void unpack_words(
     }
 }
 
+uint64_t validate_flat_words(
+    const std::vector<uint64_t>& multi_idx,
+    const std::vector<uint64_t>& degrees,
+    uint64_t max_val
+) {
+    if (degrees.empty()) {
+        throw nb::value_error("words must be a non-empty list of multi-indices.");
+    }
+    uint64_t total_letters = 0;
+    uint64_t prefix_len = 0;
+    const uint64_t midx_len = static_cast<uint64_t>(multi_idx.size());
+    for (uint64_t d : degrees) {
+        if (d > midx_len - total_letters) {
+            throw nb::value_error("word_degrees sum exceeds flat_words length.");
+        }
+        total_letters += d;
+        const uint64_t add = (d == 0) ? 1 : d;
+        if (prefix_len > std::numeric_limits<uint64_t>::max() - add) {
+            throw nb::value_error("Integer overflow computing prefix length.");
+        }
+        prefix_len += add;
+    }
+    if (total_letters != midx_len) {
+        throw nb::value_error("flat_words length does not match sum of word_degrees.");
+    }
+    for (uint64_t v : multi_idx) {
+        if (v >= max_val) {
+            throw nb::value_error((
+                "word must only contain letters in the range [0, " +
+                std::to_string(max_val) + ")").c_str());
+        }
+    }
+    return prefix_len;
+}
+
 nb::object sig_coef_impl(
-    nb::handle path_obj,
+    PathView data,
     const std::vector<uint64_t>& multi_idx,
     const std::vector<uint64_t>& degrees,
     uint64_t prefix_len,
-    bool time_aug,
-    bool lead_lag,
-    double end_time,
     bool prefixes,
     int method_code,
     int n_jobs
 ) {
     check_n_jobs(n_jobs);
-    PathView data = extract_path(path_obj, time_aug, lead_lag, end_time, "path");
 
     const uint64_t num_words = static_cast<uint64_t>(degrees.size());
     if (num_words == 0) {
@@ -155,20 +188,16 @@ nb::object sig_coef_impl(
 }
 
 nb::object sig_coef_backprop_impl(
-    nb::handle path_obj,
+    PathView data,
     const std::vector<uint64_t>& multi_idx,
     const std::vector<uint64_t>& degrees,
     uint64_t prefix_len,
     nb::handle coefs_obj,
     nb::handle derivs_obj,
-    bool time_aug,
-    bool lead_lag,
-    double end_time,
     int method_code,
     int n_jobs
 ) {
     check_n_jobs(n_jobs);
-    PathView data = extract_path(path_obj, time_aug, lead_lag, end_time, "path");
 
     const uint64_t num_words = static_cast<uint64_t>(degrees.size());
     if (num_words == 0) {
@@ -761,11 +790,11 @@ void bind_signature(nb::module_& m) {
     m.def("sig_coef", [](nb::object path, nb::object words, bool time_aug, bool lead_lag,
                          double end_time, bool prefixes, nb::object method, int n_jobs) -> nb::object {
         int method_code = parse_coef_method(method);
-        PathView probe = extract_path(path, time_aug, lead_lag, end_time, "path");
+        PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         std::vector<uint64_t> multi_idx, degrees;
         uint64_t prefix_len = 0;
-        unpack_words(words, probe.dimension, multi_idx, degrees, prefix_len);
-        return sig_coef_impl(path, multi_idx, degrees, prefix_len, time_aug, lead_lag, end_time, prefixes, method_code, n_jobs);
+        unpack_words(words, data.dimension, multi_idx, degrees, prefix_len);
+        return sig_coef_impl(std::move(data), multi_idx, degrees, prefix_len, prefixes, method_code, n_jobs);
     }, nb::arg("path"), nb::arg("words"), nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("end_time") = 1.0, nb::arg("prefixes") = false, nb::arg("method").none() = "ps", nb::arg("n_jobs") = 1);
 
@@ -773,9 +802,9 @@ void bind_signature(nb::module_& m) {
                               bool time_aug, bool lead_lag, double end_time, bool prefixes,
                               nb::object method, int n_jobs) -> nb::object {
         int method_code = parse_coef_method(method);
-        uint64_t prefix_len = 0;
-        for (uint64_t d : degrees) prefix_len += (d == 0 ? 1 : d);
-        return sig_coef_impl(path, multi_idx, degrees, prefix_len, time_aug, lead_lag, end_time, prefixes, method_code, n_jobs);
+        PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
+        uint64_t prefix_len = validate_flat_words(multi_idx, degrees, data.dimension);
+        return sig_coef_impl(std::move(data), multi_idx, degrees, prefix_len, prefixes, method_code, n_jobs);
     }, nb::arg("path"), nb::arg("multi_idx"), nb::arg("degrees"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("end_time") = 1.0, nb::arg("prefixes") = false, nb::arg("method").none() = "ps", nb::arg("n_jobs") = 1);
@@ -784,11 +813,11 @@ void bind_signature(nb::module_& m) {
                                   bool time_aug, bool lead_lag, double end_time,
                                   nb::object method, int n_jobs) -> nb::object {
         int method_code = parse_coef_method(method);
-        PathView probe = extract_path(path, time_aug, lead_lag, end_time, "path");
+        PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         std::vector<uint64_t> multi_idx, degrees;
         uint64_t prefix_len = 0;
-        unpack_words(words, probe.dimension, multi_idx, degrees, prefix_len);
-        return sig_coef_backprop_impl(path, multi_idx, degrees, prefix_len, coefs, derivs, time_aug, lead_lag, end_time, method_code, n_jobs);
+        unpack_words(words, data.dimension, multi_idx, degrees, prefix_len);
+        return sig_coef_backprop_impl(std::move(data), multi_idx, degrees, prefix_len, coefs, derivs, method_code, n_jobs);
     }, nb::arg("path"), nb::arg("words"), nb::arg("coefs"), nb::arg("derivs"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("end_time") = 1.0, nb::arg("method").none() = "ps", nb::arg("n_jobs") = 1);
@@ -798,9 +827,9 @@ void bind_signature(nb::module_& m) {
                                        bool time_aug, bool lead_lag, double end_time,
                                        nb::object method, int n_jobs) -> nb::object {
         int method_code = parse_coef_method(method);
-        uint64_t prefix_len = 0;
-        for (uint64_t d : degrees) prefix_len += (d == 0 ? 1 : d);
-        return sig_coef_backprop_impl(path, multi_idx, degrees, prefix_len, coefs, derivs, time_aug, lead_lag, end_time, method_code, n_jobs);
+        PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
+        uint64_t prefix_len = validate_flat_words(multi_idx, degrees, data.dimension);
+        return sig_coef_backprop_impl(std::move(data), multi_idx, degrees, prefix_len, coefs, derivs, method_code, n_jobs);
     }, nb::arg("path"), nb::arg("multi_idx"), nb::arg("degrees"),
        nb::arg("coefs"), nb::arg("derivs"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false,

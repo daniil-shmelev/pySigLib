@@ -35,7 +35,7 @@ from ..kernels.branched_sig_kernel_backprop import (
     branched_sig_kernel_backprop,
     branched_sig_kernel_gram_backprop,
 )
-from ._common import _require_first_order
+from ._common import _reject_forward_ad, _require_first_order, _use_custom_op
 from ._ops import (
     _encode_static_kernel,
     sig_kernel_op,
@@ -272,11 +272,17 @@ class _CustomBranchedSigKernelGram(torch.autograd.Function):
 
 def _call_sig_kernel(path1, path2, dyadic_order, method, order, static_kernel,
                      time_aug, lead_lag, end_time, n_jobs, return_grid):
+    _reject_forward_ad("sig_kernel")
     encoded = _encode_static_kernel(static_kernel)
-    if encoded is None:
-        return _CustomSigKernel.apply(
-            path1, path2, dyadic_order, method, order, static_kernel,
-            time_aug, lead_lag, end_time, n_jobs, return_grid)
+    if encoded is None or not _use_custom_op(path1, path2):
+        if torch.is_grad_enabled() and (path1.requires_grad or path2.requires_grad):
+            return _CustomSigKernel.apply(
+                path1, path2, dyadic_order, method, order, static_kernel,
+                time_aug, lead_lag, end_time, n_jobs, return_grid)
+        return sig_kernel_forward(
+            path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, n_jobs=n_jobs, return_grid=return_grid)
     do1, do2 = _parse_sig_kernel_method(method, dyadic_order, order, return_grid)
     order_int = 0 if order is None else order
     save_grid = (
@@ -353,11 +359,19 @@ def sig_kernel_gram(
             return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
+    _reject_forward_ad("sig_kernel_gram")
     encoded = _encode_static_kernel(static_kernel)
-    if encoded is None:
-        gram = _CustomSigKernelGram.apply(
-            path1, path2, dyadic_order, method, order, static_kernel,
-            time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid)
+    if encoded is None or not _use_custom_op(path1, path2):
+        if torch.is_grad_enabled() and (path1.requires_grad or path2.requires_grad):
+            gram = _CustomSigKernelGram.apply(
+                path1, path2, dyadic_order, method, order, static_kernel,
+                time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid)
+        else:
+            gram = sig_kernel_gram_forward(
+                path1, path2, dyadic_order=dyadic_order, method=method, order=order,
+                static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+                end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
+                return_grid=return_grid)
     else:
         do1, do2 = _parse_sig_kernel_method(method, dyadic_order, order, return_grid)
         order_int = 0 if order is None else order
@@ -395,15 +409,22 @@ def _diagonal_corrections(path, corrections, method):
 def _call_branched_sig_kernel(path1, path2, depth, dyadic_order, method, order,
                               static_kernel, time_aug, lead_lag, end_time,
                               correction1, correction2, n_jobs, return_grid):
+    _reject_forward_ad("branched_sig_kernel")
     encoded = _encode_static_kernel(static_kernel)
     non_tensor_corr = (
         (correction1 is not None and not isinstance(correction1, torch.Tensor))
         or (correction2 is not None and not isinstance(correction2, torch.Tensor))
     )
-    if encoded is None or non_tensor_corr:
-        return _CustomBranchedSigKernel.apply(
-            path1, path2, depth, dyadic_order, method, order, static_kernel,
-            time_aug, lead_lag, end_time, correction1, correction2, n_jobs, return_grid)
+    if encoded is None or non_tensor_corr or not _use_custom_op(path1, path2, correction1, correction2):
+        if torch.is_grad_enabled() and (path1.requires_grad or path2.requires_grad):
+            return _CustomBranchedSigKernel.apply(
+                path1, path2, depth, dyadic_order, method, order, static_kernel,
+                time_aug, lead_lag, end_time, correction1, correction2, n_jobs, return_grid)
+        return branched_sig_kernel_forward(
+            path1, path2, depth, dyadic_order, method=method, order=order,
+            static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+            end_time=end_time, correction1=correction1, correction2=correction2,
+            n_jobs=n_jobs, return_grid=return_grid)
     do1, do2, resolved_order = _parse_branched_kernel_method(method, depth, dyadic_order, order, return_grid)
     depth_int = -1 if depth is None else depth
     order_int = 0 if resolved_order is None else resolved_order
@@ -486,15 +507,23 @@ def branched_sig_kernel_gram(
             n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
+    _reject_forward_ad("branched_sig_kernel_gram")
     encoded = _encode_static_kernel(static_kernel)
     non_tensor_corr = (
         (correction1 is not None and not isinstance(correction1, torch.Tensor))
         or (correction2 is not None and not isinstance(correction2, torch.Tensor))
     )
-    if encoded is None or non_tensor_corr:
-        gram = _CustomBranchedSigKernelGram.apply(
-            path1, path2, depth, dyadic_order, method, order, static_kernel,
-            time_aug, lead_lag, end_time, correction1, correction2, n_jobs, max_batch, return_grid)
+    if encoded is None or non_tensor_corr or not _use_custom_op(path1, path2, correction1, correction2):
+        if torch.is_grad_enabled() and (path1.requires_grad or path2.requires_grad):
+            gram = _CustomBranchedSigKernelGram.apply(
+                path1, path2, depth, dyadic_order, method, order, static_kernel,
+                time_aug, lead_lag, end_time, correction1, correction2, n_jobs, max_batch, return_grid)
+        else:
+            gram = branched_sig_kernel_gram_forward(
+                path1, path2, depth, dyadic_order, method=method, order=order,
+                static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
+                end_time=end_time, correction1=correction1, correction2=correction2,
+                n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid)
     else:
         do1, do2, resolved_order = _parse_branched_kernel_method(method, depth, dyadic_order, order, return_grid)
         depth_int = -1 if depth is None else depth
