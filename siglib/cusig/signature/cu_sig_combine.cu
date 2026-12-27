@@ -108,6 +108,14 @@ __global__ void sig_combine_kernel(
 // =========================================================================
 
 template<typename T>
+__global__ void sig_combine_fill_ones_kernel(T* out, uint64_t count) {
+	for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+		idx < count; idx += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+		out[idx] = static_cast<T>(1);
+	}
+}
+
+template<typename T>
 void sig_combine_cuda_core_(
 	const T* sig1,
 	const T* sig2,
@@ -118,14 +126,15 @@ void sig_combine_cuda_core_(
 	bool scalar_term = true
 ) {
 	const uint64_t sig_len = host_sig_length(dimension, degree);
+	const cudaStream_t stream = cusig_active_stream();
 
 	if (degree == 0) {
 		// Signature of degree 0 is just the scalar 1 (length-1 layout when scalar_term=true).
 		// When scalar_term=false, degree-0 output has zero-length - nothing to write.
-		if (scalar_term) {
-			auto ones = std::make_unique<T[]>(batch_size);
-			std::fill(ones.get(), ones.get() + batch_size, static_cast<T>(1));
-			cudaMemcpy(out, ones.get(), batch_size * sizeof(T), cudaMemcpyHostToDevice);
+		if (scalar_term && batch_size > 0) {
+			sig_combine_fill_ones_kernel<T><<<make_cuda_1d_grid(batch_size, 256), 256U, 0, stream>>>(
+				out, batch_size);
+			check_cuda_kernel_launch();
 		}
 		return;
 	}
@@ -146,7 +155,7 @@ void sig_combine_cuda_core_(
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
 		sig_combine_kernel<T><<<
-			batch_chunk.grid, threads_per_block, smem_size>>>(
+			batch_chunk.grid, threads_per_block, smem_size, stream>>>(
 				sig1, sig2, out, dimension, degree, scalar_term,
 				batch_chunk.offset, batch_chunk.size
 			);
@@ -287,12 +296,13 @@ void sig_combine_backprop_cuda_core_(
 	uint64_t degree,
 	bool scalar_term = true
 ) {
+	const cudaStream_t stream = cusig_active_stream();
 	if (degree == 0) {
 		// With scalar_term=true the output holds a single scalar = 1*1; derivs of index 0 are 0.
 		// With scalar_term=false there is no element at all.
 		if (scalar_term) {
-			cudaMemset(sig1_deriv, 0, batch_size * sizeof(T));
-			cudaMemset(sig2_deriv, 0, batch_size * sizeof(T));
+			CUDA_CHECK(cudaMemsetAsync(sig1_deriv, 0, batch_size * sizeof(T), stream));
+			CUDA_CHECK(cudaMemsetAsync(sig2_deriv, 0, batch_size * sizeof(T), stream));
 		}
 		return;
 	}
@@ -311,7 +321,7 @@ void sig_combine_backprop_cuda_core_(
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			grid_x, batch_size, batch_offset);
 		sig_combine_backprop_kernel<T><<<
-			batch_chunk.grid, threads_per_block, smem_size>>>(
+			batch_chunk.grid, threads_per_block, smem_size, stream>>>(
 				sig_combined_deriv, sig1_deriv, sig2_deriv, sig1, sig2,
 				dimension, degree, sig_stride, scalar_term,
 				batch_chunk.offset, batch_chunk.size
@@ -396,8 +406,9 @@ void linear_sig_cuda_(
 	host_populate_level_index(li.get(), dimension, degree + 2);
 	const size_t li_bytes = (degree + 2) * sizeof(uint64_t);
 
-	CudaBuf<uint64_t> d_li(li_bytes);
-	CUDA_CHECK(cudaMemcpy(d_li.get(), li.get(), li_bytes, cudaMemcpyHostToDevice));
+	const cudaStream_t stream = cusig_active_stream();
+	StreamCudaBuf<uint64_t> d_li(li_bytes, stream);
+	CUDA_CHECK(cudaMemcpyAsync(d_li.get(), li.get(), li_bytes, cudaMemcpyHostToDevice, stream));
 
 	uint64_t max_level_size = li[degree + 1] - li[degree];
 	unsigned int threads = host_choose_threads_per_block(max_level_size);
@@ -408,7 +419,7 @@ void linear_sig_cuda_(
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
-		linear_sig_kernel<T><<<batch_chunk.grid, threads, smem>>>(
+		linear_sig_kernel<T><<<batch_chunk.grid, threads, smem, stream>>>(
 			displacement, out, d_li.get(), dimension, degree, sig_stride,
 			scalar_term, batch_chunk.offset, batch_chunk.size
 		);
@@ -502,8 +513,9 @@ void sig_join_cuda_(
 	host_populate_level_index(li.get(), dimension, degree + 2);
 	const size_t li_bytes = (degree + 2) * sizeof(uint64_t);
 
-	CudaBuf<uint64_t> d_li(li_bytes);
-	CUDA_CHECK(cudaMemcpy(d_li.get(), li.get(), li_bytes, cudaMemcpyHostToDevice));
+	const cudaStream_t stream = cusig_active_stream();
+	StreamCudaBuf<uint64_t> d_li(li_bytes, stream);
+	CUDA_CHECK(cudaMemcpyAsync(d_li.get(), li.get(), li_bytes, cudaMemcpyHostToDevice, stream));
 
 	int device = 0;
 	CUDA_CHECK(cudaGetDevice(&device));
@@ -512,7 +524,9 @@ void sig_join_cuda_(
 		checked_cuda_size_mul(batch_size, sig_stride, "sig_join_cuda"),
 		"sig_join_cuda");
 	std::lock_guard<std::mutex> lock(g_sig_join_workspaces.mutex);
+	DeviceWorkspacePool<GrowableCudaBuf>::ScopedStreamLease lease(g_sig_join_workspaces, device, stream);
 	auto& ws = g_sig_join_workspaces.devices[device];
+	if (need > ws.bytes) lease.sync_before_free();
 	ws.ensure(need);
 
 	uint64_t max_level_size = li[degree + 1] - li[degree];
@@ -524,7 +538,7 @@ void sig_join_cuda_(
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
-		sig_join_kernel<T><<<batch_chunk.grid, threads, smem>>>(
+		sig_join_kernel<T><<<batch_chunk.grid, threads, smem, stream>>>(
 			sig, displacement, out, ws.as<T>(),
 			d_li.get(), dimension, degree, sig_stride, prepend, scalar_term,
 			batch_chunk.offset, batch_chunk.size
@@ -551,13 +565,14 @@ void sig_join_backprop_cuda_(
 	const uint64_t full_len = host_sig_length(dimension, degree);
 	const uint64_t sig_stride = scalar_term ? full_len : full_len - 1;
 
+	const cudaStream_t stream = cusig_active_stream();
 	// Recompute linear_sig on device (same stride/layout as caller's sig).
 	size_t lsig_bytes = sizeof(T) * batch_size * sig_stride;
-	CudaBuf<T> d_lsig(lsig_bytes);
+	StreamCudaBuf<T> d_lsig(lsig_bytes, stream);
 	linear_sig_cuda_<T>(displacement, d_lsig.get(), batch_size, dimension, degree, scalar_term);
 
 	// Backprop through sig_combine: d_out -> d_sig, d_lsig_grad
-	CudaBuf<T> d_lsig_grad(lsig_bytes);
+	StreamCudaBuf<T> d_lsig_grad(lsig_bytes, stream);
 	if (prepend) {
 		// Forward was lsig \otimes sig
 		sig_combine_backprop_cuda_core_<T>(d_out, d_lsig_grad.get(), d_sig, d_lsig.get(), sig, batch_size, dimension, degree, scalar_term);
@@ -577,8 +592,9 @@ void sig_join_backprop_cuda_(
 	if (scalar_term) {
 		auto h_lsig = std::make_unique<T[]>(full_len * batch_size);
 		auto h_dlsig = std::make_unique<T[]>(full_len * batch_size);
-		CUDA_CHECK(cudaMemcpy(h_lsig.get(), d_lsig.get(), lsig_bytes, cudaMemcpyDeviceToHost));
-		CUDA_CHECK(cudaMemcpy(h_dlsig.get(), d_lsig_grad.get(), lsig_bytes, cudaMemcpyDeviceToHost));
+		CUDA_CHECK(cudaMemcpyAsync(h_lsig.get(), d_lsig.get(), lsig_bytes, cudaMemcpyDeviceToHost, stream));
+		CUDA_CHECK(cudaMemcpyAsync(h_dlsig.get(), d_lsig_grad.get(), lsig_bytes, cudaMemcpyDeviceToHost, stream));
+		CUDA_CHECK(cudaStreamSynchronize(stream));
 
 		for (uint64_t b = 0; b < batch_size; ++b) {
 			T* lsig_b = h_lsig.get() + b * full_len;
@@ -602,17 +618,18 @@ void sig_join_backprop_cuda_(
 		// Stage into full-length buffer with scalar-0 slot prepended.
 		auto h_lsig = std::make_unique<T[]>(full_len * batch_size);
 		auto h_dlsig = std::make_unique<T[]>(full_len * batch_size);
-		auto tmp_lsig = std::make_unique<T[]>(sig_stride);
-		auto tmp_dlsig = std::make_unique<T[]>(sig_stride);
+		auto tmp_lsig = std::make_unique<T[]>(sig_stride * batch_size);
+		auto tmp_dlsig = std::make_unique<T[]>(sig_stride * batch_size);
+		CUDA_CHECK(cudaMemcpyAsync(tmp_lsig.get(), d_lsig.get(), lsig_bytes, cudaMemcpyDeviceToHost, stream));
+		CUDA_CHECK(cudaMemcpyAsync(tmp_dlsig.get(), d_lsig_grad.get(), lsig_bytes, cudaMemcpyDeviceToHost, stream));
+		CUDA_CHECK(cudaStreamSynchronize(stream));
 		for (uint64_t b = 0; b < batch_size; ++b) {
-			CUDA_CHECK(cudaMemcpy(tmp_lsig.get(), d_lsig.get() + b * sig_stride, sig_stride * sizeof(T), cudaMemcpyDeviceToHost));
-			CUDA_CHECK(cudaMemcpy(tmp_dlsig.get(), d_lsig_grad.get() + b * sig_stride, sig_stride * sizeof(T), cudaMemcpyDeviceToHost));
 			T* lsig_b = h_lsig.get() + b * full_len;
 			T* dlsig_b = h_dlsig.get() + b * full_len;
 			lsig_b[0] = static_cast<T>(1);
 			dlsig_b[0] = static_cast<T>(0);
-			std::memcpy(lsig_b + 1, tmp_lsig.get(), sig_stride * sizeof(T));
-			std::memcpy(dlsig_b + 1, tmp_dlsig.get(), sig_stride * sizeof(T));
+			std::memcpy(lsig_b + 1, tmp_lsig.get() + b * sig_stride, sig_stride * sizeof(T));
+			std::memcpy(dlsig_b + 1, tmp_dlsig.get() + b * sig_stride, sig_stride * sizeof(T));
 		}
 
 		for (uint64_t b = 0; b < batch_size; ++b) {
@@ -634,7 +651,7 @@ void sig_join_backprop_cuda_(
 			std::memcpy(h_ddisp.get() + b * dimension, dlsig_b + 1, dimension * sizeof(T));
 		}
 	}
-	CUDA_CHECK(cudaMemcpy(d_displacement, h_ddisp.get(), sizeof(T) * dimension * batch_size, cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpyAsync(d_displacement, h_ddisp.get(), sizeof(T) * dimension * batch_size, cudaMemcpyHostToDevice, stream));
 }
 
 // =========================================================================

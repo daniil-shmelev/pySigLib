@@ -621,12 +621,11 @@ void branched_sig_backprop_cuda_core_(
 		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
 	const bool has_correction = correction_len != 0;
 	const auto& gc = get_gpu_cache(dimension, max_nodes, planar);
+	const cudaStream_t stream = cusig_active_stream();
 
 	// Single-point paths have no increments => zero path gradients
 	if (length <= 1) {
-		cudaMemset(out, 0, batch_size * length * dimension * sizeof(T));
-		cudaDeviceSynchronize();
-		check_cuda_error();
+		CUDA_CHECK(cudaMemsetAsync(out, 0, batch_size * length * dimension * sizeof(T), stream));
 		return;
 	}
 
@@ -718,7 +717,7 @@ void branched_sig_backprop_cuda_core_(
 			1, batch_size, batch_offset, max_chunk_size);
 		if (use_shared_storage) {
 			branched_sig_backprop_ker<T, true><<<
-				batch_chunk.grid, block, smem>>>(
+				batch_chunk.grid, block, smem, stream>>>(
 				path, out, bsig, bsig_derivs,
 				static_cast<int>(dimension), static_cast<int>(data_dimension),
 				steps, gc.total_length, path_stride,
@@ -732,7 +731,7 @@ void branched_sig_backprop_cuda_core_(
 				nullptr, 0, batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_backprop_ker<T, false><<<
-				batch_chunk.grid, std::min(block, 256u)>>>(
+				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				path, out, bsig, bsig_derivs,
 				static_cast<int>(dimension), static_cast<int>(data_dimension),
 				steps, gc.total_length, path_stride,
@@ -747,8 +746,7 @@ void branched_sig_backprop_cuda_core_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 template<typename T>

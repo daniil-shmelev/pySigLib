@@ -241,7 +241,7 @@ def test_native_argument_contract(device):
     backward = getattr(lib,"branched_sig_kernel_polynomial_backprop"+backend+"_d")
     tensor=torch.zeros(16,dtype=torch.float64,device=device)
     pointer=ct.cast(tensor.data_ptr(),ct.POINTER(ct.c_double))
-    tail=[1] if device=="cpu" else [None]
+    tail=[1] if device=="cpu" else []
     sizes=[1,2,3,3,False,*tail]
     for fn,ptrs,required in [(forward,[pointer,pointer,None],(0,1)),
                              (backward,[pointer,pointer,pointer,None],(0,1,2))]:
@@ -627,7 +627,11 @@ def test_linear_products_beyond_dtype_range(device, dtype, amplitude):
     jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
     import pysiglib.jax_api as pj
-    with jax.default_device(jax.devices("gpu" if device == "cuda" else "cpu")[0]):
+    try:
+        target = jax.devices("gpu" if device == "cuda" else "cpu")[0]
+    except RuntimeError:
+        pytest.skip("JAX backend unavailable")
+    with jax.default_device(target):
         v = jnp.array(x.detach().cpu().numpy())
         value, grad = jax.jit(jax.value_and_grad(lambda a: pj.branched_sig_kernel_gram(a, a, method="polynomial").sum()))(v)
         np.testing.assert_allclose(value, 8 + 8/9, rtol=1e-6)

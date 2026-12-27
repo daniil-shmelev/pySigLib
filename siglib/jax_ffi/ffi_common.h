@@ -64,12 +64,17 @@ inline ffi::Error NativeCallErrorCuda(const char* fn_name, int err_code) {
     return NativeCallError(fn_name, err_code, cusig_last_error_message());
 }
 
-inline std::string SyncCudaStream(void* stream) {
-    const auto sync_status = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
-    if (sync_status != cudaSuccess)
-        return cudaGetErrorString(sync_status);
-    return {};
-}
+struct ScopedCusigStream {
+    void* previous = nullptr;
+    explicit ScopedCusigStream(void* stream) noexcept : previous(cusig_get_stream()) {
+        cusig_set_stream(stream);
+    }
+    ~ScopedCusigStream() noexcept {
+        cusig_set_stream(previous);
+    }
+    ScopedCusigStream(const ScopedCusigStream&) = delete;
+    ScopedCusigStream& operator=(const ScopedCusigStream&) = delete;
+};
 #endif
 
 inline std::string UnsupportedDtypeMessage(ffi::DataType dtype) {

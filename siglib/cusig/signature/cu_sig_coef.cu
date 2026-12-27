@@ -292,7 +292,7 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 	if (!batch || !count) return;
 	if (!degrees) throw std::invalid_argument("Missing coefficient degrees");
 	const bool terminal = Backward && prefix_suffix && !coefs;
-	const cudaStream_t stream = nullptr;
+	const cudaStream_t stream = cusig_active_stream();
 
 	uint64_t max_degree = 0, index_count = 0, width = 0;
 	for (uint64_t w = 0; w < count; ++w) {
@@ -326,6 +326,8 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 	CUDA_CHECK(cudaGetDevice(&device));
 	auto& workspaces = sig_coef_workspaces();
 	std::lock_guard<std::mutex> lock(workspaces.mutex);
+	DeviceWorkspacePool<std::unique_ptr<SigCoefCudaWorkspace>>::ScopedStreamLease lease(workspaces, device, stream);
+	auto& fence = workspaces.fences[device];
 	auto& ws = get_sig_coef_cuda_workspace(device);
 
 	if (prefix_suffix || deep) {
@@ -335,16 +337,16 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 		if (!deep && length > 1 && (!Backward || remaining >= sizeof(int)) &&
 			prefix_suffix_coef_cuda<T, Backward>(path, out, coefs, deriv, indices,
 				degrees, metadata, count, batch, dimension, length, width, prefixes, time_aug,
-				lead_lag, end_time, ws, stream)) return;
+				lead_lag, end_time, ws, fence, stream)) return;
 
-		CudaBuf<uint64_t> temp_info;
-		uint64_t* info_dev = ws.acquire_meta(meta_total, stream);
-		if (!info_dev) { temp_info = CudaBuf<uint64_t>(metadata_bytes); info_dev = temp_info.get(); }
+		StreamCudaBuf<uint64_t> temp_info;
+		uint64_t* info_dev = ws.acquire_meta(meta_total, fence);
+		if (!info_dev) { temp_info = StreamCudaBuf<uint64_t>(metadata_bytes, stream); info_dev = temp_info.get(); }
 		CUDA_CHECK(cudaMemcpyAsync(info_dev, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
 		if constexpr (Backward) if (output_bytes) CUDA_CHECK(cudaMemsetAsync(out, 0, output_bytes, stream));
 		const uint64_t jobs = pc::mul(batch, count);
 		const auto blocks = unsigned(std::min<uint64_t>(1 + (jobs - 1) / 128, CUDA_GRID_X_LIMIT));
-		CudaBuf<T> scratch;
+		StreamCudaBuf<T> scratch;
 		if (deep) {
 			const uint64_t available = remaining / sizeof(T);
 			uint64_t stride = pc::add(pc::mul(6, max_degree), 1);
@@ -354,7 +356,7 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 				stride += std::min(segments - 1, (available - stride) / max_degree) * max_degree;
 			}
 			const uint64_t workers = std::min<uint64_t>({jobs, available / stride, uint64_t(blocks) * 128});
-			scratch = CudaBuf<T>(workers * stride * sizeof(T));
+			scratch = StreamCudaBuf<T>(workers * stride * sizeof(T), stream);
 			divided_horner_words<T, Backward, true><<<unsigned(1 + (workers - 1) / 128), 128, 0, stream>>>(path, out,
 				coefs, deriv, info_dev, count, width, dimension, length, time_aug, lead_lag, end_time,
 				prefixes, jobs, index_count, scratch.get(), stride, workers);
@@ -363,16 +365,15 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 				width, dimension, length, time_aug, lead_lag, end_time, prefixes, jobs, index_count);
 		}
 		CUDA_CHECK(cudaGetLastError());
-		CUDA_CHECK(cudaStreamSynchronize(stream));
 		return;
 	}
 
 	const bool use_table = count > WordPacket::capacity;
-	CudaBuf<uint64_t> temp_meta;
+	StreamCudaBuf<uint64_t> temp_meta;
 	const uint64_t* device_table = nullptr;
 	if (use_table) {
-		uint64_t* dst = ws.acquire_meta(meta_total, stream);
-		if (!dst) { temp_meta = CudaBuf<uint64_t>(metadata_bytes); dst = temp_meta.get(); }
+		uint64_t* dst = ws.acquire_meta(meta_total, fence);
+		if (!dst) { temp_meta = StreamCudaBuf<uint64_t>(metadata_bytes, stream); dst = temp_meta.get(); }
 		CUDA_CHECK(cudaMemcpyAsync(dst, metadata, metadata_bytes, cudaMemcpyHostToDevice, stream));
 		device_table = dst;
 	}
@@ -430,10 +431,6 @@ static void sig_coef_dispatch_cuda(const T* path, T* out, const T* coefs, const 
 			offset += work;
 		}
 	}
-	// Always synchronize stream 0 before returning so callers on non-blocking
-	// CUDA streams (such as JAX/XLA FFI) do not race against kernels or
-	// cudaMemsetAsync launched here, and cached ws.meta_device is safe to reuse.
-	CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void release_sig_coef_state() {

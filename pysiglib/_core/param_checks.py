@@ -13,6 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
+import os
 import numpy as np
 import torch
 
@@ -73,6 +74,21 @@ def ensure_contiguous_storage(arr):
         return np.array(arr, order='C', copy=True)
 
     raise TypeError("Unexpected error in ensure_contiguous_storage: arr must be of type torch.Tensor or numpy.ndarray")
+
+def should_check_cuda_warnings(tensor):
+    """Return True if host-side warning checks should run on ``tensor``.
+
+    CPU arrays and tensors are always checked. CUDA tensors skip
+    host-stalling reductions by default, unless ``PYSIGLIB_CUDA_CHECK_FINITE``
+    is set to a truthy value (``1``, ``true``, ``yes``, ``on``) and the
+    current CUDA stream is not capturing a graph.
+    """
+    if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+        return True
+    flag = os.environ.get("PYSIGLIB_CUDA_CHECK_FINITE", "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return False
+    return not torch.cuda.is_current_stream_capturing()
 
 def parse_dyadic_order(dyadic_order):
     if isinstance(dyadic_order, tuple) and len(dyadic_order) == 2:

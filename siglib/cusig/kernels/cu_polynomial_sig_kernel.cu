@@ -313,6 +313,7 @@ static void launch_sig_poly_tiles_(
 		"CUDA polynomial sig kernel", smem_limits);
 	const uint64_t rows = length1 - 1;
 	const uint64_t cols = length2 - 1;
+	const cudaStream_t stream = cusig_active_stream();
 	for (uint64_t diagonal = 0; diagonal < tile_rows + tile_cols - 1; ++diagonal) {
 		const uint64_t first_row = diagonal >= tile_cols
 			? diagonal - tile_cols + 1 : 0;
@@ -322,7 +323,7 @@ static void launch_sig_poly_tiles_(
 			const auto batch_chunk = make_cuda_batch_grid_chunk(
 				tiles, batch_size, batch_offset);
 			sig_poly_tile_forward_kernel_<T, FixedSize><<<
-				batch_chunk.grid, 32U, smem>>>(
+				batch_chunk.grid, 32U, smem, stream>>>(
 					gram, out, state, work, tables, rows, cols, length1, length2,
 					size, tile_width, tile_rows, tile_cols, diagonal,
 					return_grid, batch_chunk.offset, batch_chunk.size);
@@ -589,6 +590,7 @@ static void launch_sig_poly_backprop_tiles_(
 		"CUDA polynomial sig kernel backprop", smem_limits);
 	const uint64_t rows = length1 - 1;
 	const uint64_t cols = length2 - 1;
+	const cudaStream_t stream = cusig_active_stream();
 	for (uint64_t diagonal = tile_rows + tile_cols - 1; diagonal-- > 0;) {
 		const uint64_t first_row = diagonal >= tile_cols
 			? diagonal - tile_cols + 1 : 0;
@@ -598,7 +600,7 @@ static void launch_sig_poly_backprop_tiles_(
 			const auto batch_chunk = make_cuda_batch_grid_chunk(
 				tiles, batch_size, batch_offset);
 			sig_poly_tile_backprop_kernel_<T, FixedSize><<<
-				batch_chunk.grid, 32U, smem>>>(
+				batch_chunk.grid, 32U, smem, stream>>>(
 					gram, gram_derivs, output_derivs, state, work, tables,
 					rows, cols, length1, length2, size, tile_width,
 					tile_rows, tile_cols, diagonal, return_grid,
@@ -634,9 +636,10 @@ static void sig_kernel_poly_cuda_(
 	const uint64_t rows = length1 - 1;
 	const uint64_t cols = length2 - 1;
 	const uint64_t result_size = return_grid ? length1 * length2 : 1;
+	const cudaStream_t stream = cusig_active_stream();
 	if (rows == 0 || cols == 0) {
 		const uint64_t count = batch_size * result_size;
-		sig_poly_fill_kernel_<<<make_cuda_1d_grid(count, 256), 256U>>>(
+		sig_poly_fill_kernel_<<<make_cuda_1d_grid(count, 256), 256U, 0, stream>>>(
 			out, static_cast<T>(1), count);
 		check_cuda_kernel_launch();
 		return;
@@ -659,13 +662,13 @@ static void sig_kernel_poly_cuda_(
 	const uint64_t tile_cols = (cols + tile_width - 1) / tile_width;
 	const uint64_t boundary_tiles = batch_size * (tile_rows + tile_cols);
 	const uint64_t work_size = boundary_tiles * slots * tile_width;
-	CudaBuf<T> work(work_size * sizeof(T));
+	StreamCudaBuf<T> work(work_size * sizeof(T), stream);
 	sig_poly_init_frontiers_kernel_<<<
-		make_cuda_1d_grid(work_size, 256), 256U>>>(
+		make_cuda_1d_grid(work_size, 256), 256U, 0, stream>>>(
 			work.get(), boundary_tiles, slots, tile_width);
 	if (return_grid) {
 		const uint64_t count = batch_size * result_size;
-		sig_poly_fill_kernel_<<<make_cuda_1d_grid(count, 256), 256U>>>(
+		sig_poly_fill_kernel_<<<make_cuda_1d_grid(count, 256), 256U, 0, stream>>>(
 			out, static_cast<T>(1), count);
 	}
 
@@ -744,12 +747,13 @@ static void sig_kernel_poly_backprop_cuda_(
 		throw std::overflow_error(
 			"sig_kernel_poly_backprop_cuda: batch state size overflow");
 
-	CudaBuf<T> regenerated_state;
-	CudaBuf<T> ignored_output;
+	const cudaStream_t stream = cusig_active_stream();
+	StreamCudaBuf<T> regenerated_state;
+	StreamCudaBuf<T> ignored_output;
 	if (!state) {
-		regenerated_state = CudaBuf<T>(
-			static_cast<size_t>(batch_size) * state_batch_size * sizeof(T));
-		ignored_output = CudaBuf<T>(static_cast<size_t>(batch_size) * sizeof(T));
+		regenerated_state = StreamCudaBuf<T>(
+			static_cast<size_t>(batch_size) * state_batch_size * sizeof(T), stream);
+		ignored_output = StreamCudaBuf<T>(static_cast<size_t>(batch_size) * sizeof(T), stream);
 		sig_kernel_poly_cuda_(
 			gram, ignored_output.get(), regenerated_state.get(), batch_size,
 			dimension, length1, length2, order, false);
@@ -771,9 +775,9 @@ static void sig_kernel_poly_backprop_cuda_(
 	const uint64_t tile_cols = (cols + tile_width - 1) / tile_width;
 	const uint64_t work_size = batch_size * (tile_rows + tile_cols)
 		* size * tile_width;
-	CudaBuf<T> work(static_cast<size_t>(work_size) * sizeof(T));
-	CUDA_CHECK(cudaMemset(work.get(), 0,
-		static_cast<size_t>(work_size) * sizeof(T)));
+	StreamCudaBuf<T> work(static_cast<size_t>(work_size) * sizeof(T), stream);
+	CUDA_CHECK(cudaMemsetAsync(work.get(), 0,
+		static_cast<size_t>(work_size) * sizeof(T), stream));
 
 	const T* const tables = get_sig_poly_tables_<T>(order);
 #define LAUNCH_SIG_POLY_BACKPROP_FIXED(size_value) \

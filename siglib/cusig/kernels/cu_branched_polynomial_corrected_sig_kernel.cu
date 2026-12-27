@@ -329,7 +329,7 @@ __global__ void corrected_scale(S s, C coarse, const T* gen, T* fit, CorrectedDi
 }
 
 template<class T>
-void branched_sig_kernel_polynomial_corrected_scale_(const T* gen, T* fit, uint64_t batch, uint64_t segments, uint64_t dim, uint64_t levels, uint64_t order, cudaStream_t stream) {
+void branched_sig_kernel_polynomial_corrected_scale_(const T* gen, T* fit, uint64_t batch, uint64_t segments, uint64_t dim, uint64_t levels, uint64_t order) {
     const CorrectedDims d(batch, dim, segments, segments, false);
     if (!batch) return;
     if (!fit || (segments && !gen)) throw std::invalid_argument("null corrected scale buffer");
@@ -338,8 +338,8 @@ void branched_sig_kernel_polynomial_corrected_scale_(const T* gen, T* fit, uint6
         const auto kernel = corrected_scale<std::decay_t<decltype(s)>, std::decay_t<decltype(coarse)>, T>;
         const uint64_t words = thread_words(s);
         run_branched_poly(kernel, batch, threads_for(s, (segments+1)/2),
-                  std::max<uint64_t>(1, 2*segments*corrected_edge(s)), 0, stream,
-            [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+                  std::max<uint64_t>(1, 2*segments*corrected_edge(s)), 0,
+            [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status, cudaStream_t stream) {
                 kernel<<<chunk.grid, threads, shared, stream>>>(
                     s, coarse, gen, fit, d, work, elements, words, status, chunk.offset, chunk.size);
             }, words);
@@ -347,7 +347,7 @@ void branched_sig_kernel_polynomial_corrected_scale_(const T* gen, T* fit, uint6
 }
 
 template<class T>
-void branched_sig_kernel_polynomial_corrected_(const T* gen1, const T* gen2, T* out, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid, cudaStream_t stream) {
+void branched_sig_kernel_polynomial_corrected_(const T* gen1, const T* gen2, T* out, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid) {
     const CorrectedDims d(batch, dim, segments1, segments2, grid);
     if (!batch) return;
     if (!out || (segments1 && !gen1) || (segments2 && !gen2)) throw std::invalid_argument("null corrected kernel buffer");
@@ -355,8 +355,8 @@ void branched_sig_kernel_polynomial_corrected_(const T* gen1, const T* gen2, T* 
         const auto kernel = corrected_forward<std::decay_t<decltype(s)>, T>;
         const uint64_t words = thread_words(s);
         run_branched_poly(kernel, batch, threads_for(s, std::min(segments1, segments2)),
-                  std::max<uint64_t>(1, (segments1+segments2)*corrected_edge(s)), 0, stream,
-            [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+                  std::max<uint64_t>(1, (segments1+segments2)*corrected_edge(s)), 0,
+            [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status, cudaStream_t stream) {
                 kernel<<<chunk.grid, threads, shared, stream>>>(
                     s, gen1, gen2, out, d, work, elements, words, status, chunk.offset, chunk.size);
             }, words);
@@ -364,7 +364,7 @@ void branched_sig_kernel_polynomial_corrected_(const T* gen1, const T* gen2, T* 
 }
 
 template<class T>
-void branched_sig_kernel_polynomial_corrected_backprop_(const T* gen1, const T* gen2, const T* derivs, T* grad1, T* grad2, T* pull1, T* pull2, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid, cudaStream_t stream) {
+void branched_sig_kernel_polynomial_corrected_backprop_(const T* gen1, const T* gen2, const T* derivs, T* grad1, T* grad2, T* pull1, T* pull2, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid) {
     const CorrectedDims d(batch, dim, segments1, segments2, grid);
     if (!batch) return;
     if (!derivs || (segments1 && !gen1) || (segments2 && !gen2) || (grad1 && !pull1) || (grad2 && !pull2))
@@ -374,8 +374,8 @@ void branched_sig_kernel_polynomial_corrected_backprop_(const T* gen1, const T* 
         const uint64_t words = thread_words(s);
         const uint64_t saved = branched_poly_mul(segments1*segments2, s.nodes()*row_values(s))+(segments1+segments2)*dim+2;
         run_branched_poly(kernel, batch, threads_for(s, std::min(segments1, segments2)),
-                  std::max<uint64_t>(1, (segments1+segments2)*corrected_edge(s)), saved, stream,
-            [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status) {
+                  std::max<uint64_t>(1, (segments1+segments2)*corrected_edge(s)), saved,
+            [&](CudaBatchGridChunk chunk, unsigned threads, size_t shared, double* work, uint64_t elements, int* status, cudaStream_t stream) {
                 kernel<<<chunk.grid, threads, shared, stream>>>(
                     s, gen1, gen2, derivs, grad1, grad2, pull1, pull2, d, work, elements, saved, words, status, chunk.offset, chunk.size);
             }, words);
@@ -385,16 +385,16 @@ void branched_sig_kernel_polynomial_corrected_backprop_(const T* gen1, const T* 
 
 #define CORRECTED_API(T, suffix) \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_corrected_scale_cuda_##suffix( \
-    const T* gen, T* fit, uint64_t batch, uint64_t segments, uint64_t dim, uint64_t levels, uint64_t order, void* stream) noexcept { \
-    CUDA_SAFE_CALL(branched_sig_kernel_polynomial_corrected_scale_(gen, fit, batch, segments, dim, levels, order, static_cast<cudaStream_t>(stream))); \
+    const T* gen, T* fit, uint64_t batch, uint64_t segments, uint64_t dim, uint64_t levels, uint64_t order) noexcept { \
+    CUDA_SAFE_CALL(branched_sig_kernel_polynomial_corrected_scale_(gen, fit, batch, segments, dim, levels, order)); \
 } \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_corrected_cuda_##suffix( \
-    const T* gen1, const T* gen2, T* out, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid, void* stream) noexcept { \
-    CUDA_SAFE_CALL(branched_sig_kernel_polynomial_corrected_(gen1, gen2, out, batch, dim, levels, segments1, segments2, order, grid, static_cast<cudaStream_t>(stream))); \
+    const T* gen1, const T* gen2, T* out, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid) noexcept { \
+    CUDA_SAFE_CALL(branched_sig_kernel_polynomial_corrected_(gen1, gen2, out, batch, dim, levels, segments1, segments2, order, grid)); \
 } \
 extern "C" CUSIG_API int branched_sig_kernel_polynomial_corrected_backprop_cuda_##suffix( \
-    const T* gen1, const T* gen2, const T* derivs, T* grad1, T* grad2, T* pull1, T* pull2, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid, void* stream) noexcept { \
-    CUDA_SAFE_CALL(branched_sig_kernel_polynomial_corrected_backprop_(gen1, gen2, derivs, grad1, grad2, pull1, pull2, batch, dim, levels, segments1, segments2, order, grid, static_cast<cudaStream_t>(stream))); \
+    const T* gen1, const T* gen2, const T* derivs, T* grad1, T* grad2, T* pull1, T* pull2, uint64_t batch, uint64_t dim, uint64_t levels, uint64_t segments1, uint64_t segments2, uint64_t order, bool grid) noexcept { \
+    CUDA_SAFE_CALL(branched_sig_kernel_polynomial_corrected_backprop_(gen1, gen2, derivs, grad1, grad2, pull1, pull2, batch, dim, levels, segments1, segments2, order, grid)); \
 }
 CORRECTED_API(float, f)
 CORRECTED_API(double, d)

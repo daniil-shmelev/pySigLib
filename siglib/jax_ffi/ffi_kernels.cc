@@ -96,7 +96,7 @@ ffi::Error SigKernelPdeImpl(
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = KernelCudaFns<T>::sig_kernel(
                 BufferData<T>(gram), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -157,7 +157,7 @@ ffi::Error SigKernelPdeBackpropImpl(
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = KernelCudaFns<T>::sig_kernel_backprop(
                 BufferData<T>(gram), BufferData<T>(out),
                 BufferData<T>(derivs), BufferData<T>(k_grid),
@@ -220,7 +220,7 @@ ffi::Error SigKernelPolyPdeImpl(
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = KernelCudaFns<T>::sig_kernel_poly(
                 BufferData<T>(gram), BufferData<T>(out), BufferData<T>(state),
                 spec.is_batch ? spec.batch_size : 1,
@@ -277,7 +277,7 @@ ffi::Error SigKernelPolyPdeBackpropImpl(
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = KernelCudaFns<T>::sig_kernel_poly_backprop(
                 BufferData<T>(gram), BufferData<T>(out), BufferData<T>(derivs),
                 BufferData<T>(state), spec.is_batch ? spec.batch_size : 1,
@@ -334,7 +334,7 @@ ffi::Error BranchedSigKernelPdeImpl(
     return DispatchFloatDtype(BufferElementType(gram), [&]<typename T>() -> ffi::Error {
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = KernelCudaFns<T>::branched_sig_kernel(
                 BufferData<T>(gram), BufferData<T>(out),
                 spec.is_batch ? spec.batch_size : 1,
@@ -399,7 +399,7 @@ ffi::Error BranchedSigKernelPdeBackpropImpl(
         const T* stack_ptr = BufferElementCount(k_stack) == 0 ? nullptr : BufferData<T>(k_stack);
         if constexpr (Cuda) {
 #ifdef PYSIGLIB_JAX_WITH_CUDA
-            if (auto msg = SyncCudaStream(stream); !msg.empty()) return InternalError(msg);
+            ScopedCusigStream stream_guard(stream);
             const int err_code = KernelCudaFns<T>::branched_sig_kernel_backprop(
                 BufferData<T>(gram), BufferData<T>(out),
                 BufferData<T>(derivs), stack_ptr,

@@ -320,18 +320,19 @@ void branched_sig_combine_cuda_core_(
 		table_entries, sizeof(uint32_t), "CUDA branched sig combine");
 	const bool use_shared_tables = try_configure_dynamic_smem(
 		branched_sig_combine_ker<T, true>, smem);
+	const cudaStream_t stream = cusig_active_stream();
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
 		if (use_shared_tables) {
-			branched_sig_combine_ker<T, true><<<batch_chunk.grid, block, smem>>>(
+			branched_sig_combine_ker<T, true><<<batch_chunk.grid, block, smem, stream>>>(
 				bsig1, bsig2, out, gc.total_length,
 				gc.d_coprod_data32, gc.d_coprod_offsets32, gc.d_order_index32,
 				gc.max_nodes, gc.coprod_data_len,
 				batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_combine_ker<T, false><<<
-				batch_chunk.grid, std::min(block, 256u)>>>(
+				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				bsig1, bsig2, out, gc.total_length,
 				gc.d_coprod_data32, gc.d_coprod_offsets32, gc.d_order_index32,
 				gc.max_nodes, gc.coprod_data_len,
@@ -339,8 +340,7 @@ void branched_sig_combine_cuda_core_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 template<typename T>
@@ -365,19 +365,20 @@ void branched_sig_combine_backprop_cuda_core_(
 		"CUDA branched sig combine backprop");
 	const bool use_shared_tables = try_configure_dynamic_smem(
 		branched_sig_combine_backprop_ker<T, true>, smem);
+	const cudaStream_t stream = cusig_active_stream();
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto batch_chunk = make_cuda_batch_grid_chunk(
 			1, batch_size, batch_offset);
 		if (use_shared_tables) {
 			branched_sig_combine_backprop_ker<T, true><<<
-				batch_chunk.grid, block, smem>>>(
+				batch_chunk.grid, block, smem, stream>>>(
 				bsig1, bsig2, derivs, out1, out2, gc.total_length,
 				gc.d_coprod_data32, gc.d_coprod_offsets32, gc.d_order_index32,
 				gc.max_nodes, gc.coprod_data_len,
 				batch_chunk.offset, batch_chunk.size);
 		} else {
 			branched_sig_combine_backprop_ker<T, false><<<
-				batch_chunk.grid, std::min(block, 256u)>>>(
+				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
 				bsig1, bsig2, derivs, out1, out2, gc.total_length,
 				gc.d_coprod_data32, gc.d_coprod_offsets32, gc.d_order_index32,
 				gc.max_nodes, gc.coprod_data_len,
@@ -385,8 +386,7 @@ void branched_sig_combine_backprop_cuda_core_(
 		}
 		batch_offset += batch_chunk.size;
 	}
-	cudaDeviceSynchronize();
-	check_cuda_error();
+	check_cuda_kernel_launch();
 }
 
 extern "C" {

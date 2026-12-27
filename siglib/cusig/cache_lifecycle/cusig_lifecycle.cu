@@ -33,9 +33,21 @@ void release_sig_kernel_state();
 void release_prefix_suffix_state();
 void release_sig_coef_state();
 
+namespace {
+	thread_local cudaStream_t g_active_cuda_stream = nullptr;
+}
+
 extern "C" {
 	CUSIG_API const char* cusig_last_error_message() noexcept {
 		return get_pysiglib_last_error();
+	}
+
+	CUSIG_API void cusig_set_stream(void* stream) noexcept {
+		g_active_cuda_stream = static_cast<cudaStream_t>(stream);
+	}
+
+	CUSIG_API void* cusig_get_stream() noexcept {
+		return static_cast<void*>(g_active_cuda_stream);
 	}
 
 	CUSIG_API void cusig_shutdown() noexcept {

@@ -18,6 +18,8 @@ import math
 import warnings
 import torch
 
+from .._core.param_checks import should_check_cuda_warnings
+
 class Context:
     """
     Provides context for backpropagation through static kernels.
@@ -249,7 +251,7 @@ class PolynomialKernel(StaticKernel):
         inner = torch.bmm(x, y.permute(0, 2, 1))
         base = inner + self.gamma
         if self._needs_base_clamp:
-            if not self._warned_negative_base and (base < 0).any():
+            if not self._warned_negative_base and should_check_cuda_warnings(base) and (base < 0).any():
                 self._warned_negative_base = True
                 warnings.warn(
                     "PolynomialKernel: non-integer degree with negative base values "

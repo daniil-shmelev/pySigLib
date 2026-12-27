@@ -44,6 +44,7 @@ from ..load_siglib import (
     CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE,
     CUSIG_BRANCHED_SIG_KERNEL_POLY_SCALE_LINEAR,
 )
+from .._core.data_handlers import call_cuda
 from .._core.error_codes import err_msg
 from .sig_kernel import (
     _AUTO_GRAM_BUDGET_BYTES,
@@ -121,14 +122,13 @@ class _ScaledPairs:
         self.fits = fits
 
     def _call(self, cpu, cuda, *args):
-        """Run a native function. On CUDA it uses and synchronizes the caller's stream."""
+        """Run a native function. On CUDA it uses the caller's active stream."""
         device, dtype = self.paths[0].device, str(self.solver_dtype)[6:]
         args = [_array_ptr(a, dtype) if isinstance(a, torch.Tensor) else a for a in args]
         if device.type == "cpu":
             error = cpu[dtype](*args, self.n_jobs)
         else:
-            with torch.cuda.device(device):
-                error = cuda[dtype](*args, torch.cuda.current_stream().cuda_stream)
+            error = call_cuda(cuda[dtype], device, *args)
         if error:
             raise ValueError("Error in the branched polynomial kernel: " + err_msg(error, device.type))
 
