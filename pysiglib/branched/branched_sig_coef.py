@@ -37,7 +37,8 @@ def _encode_branched_tree(tree, dimension, planar):
         for child in tree[:-1]
     ]
     if not planar:
-        children.sort(key=lambda child: child[1])
+        # Torch 2.5 can trace sorted(), but not list.sort().
+        children = sorted(children, key=lambda child: child[1])
     nodes = 1 + sum(child[0] for child in children)
     key = (nodes, int(label), tuple(child[1] for child in children))
     data = [int(label), len(children)]
