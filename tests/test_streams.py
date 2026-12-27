@@ -640,3 +640,59 @@ def test_log_stream_method3_ignores_signature_options(kind, sig_method, split):
         np.testing.assert_allclose(actual.sig(), expected.sig())
     else:
         np.testing.assert_allclose(actual.sig(0, 1), expected.sig(0, 1))
+
+
+# ---- Checkpoint indexing and inverses ----
+
+@pytest.mark.parametrize("kind", ["SigStream", "LogSigStream"])
+def test_checkpoint_indices_of_push_and_push_batch(kind):
+    """The class docstring examples: push stores every point, push_batch only its endpoint."""
+    pysiglib.prepare_log_sig(3, 4, method=2)
+    pysiglib.prepare_log_sig(3, 4, method=3)
+    direct = pysiglib.sig if kind == "SigStream" else lambda p, n: pysiglib.log_sig(p, n, method=2)
+    rng = np.random.default_rng(3)
+
+    path = rng.normal(size=(50, 3))
+    stream = getattr(pysiglib, kind)(3, 4)
+    for point in path:
+        stream.push(point)
+    assert stream.size == 50
+    np.testing.assert_allclose(stream.sig(10, 30), direct(path[10:31], 4), rtol=1e-6, atol=1e-6)
+
+    paths = rng.normal(size=(8, 50, 3))
+    stream = getattr(pysiglib, kind)(3, 4)
+    stream.push(paths[:, 0])
+    for i in range(0, 50, 10):
+        stream.push_batch(paths[:, max(i, 1):i + 10])
+    assert stream.size == 6
+    np.testing.assert_allclose(stream.sig(1, 3), direct(paths[:, 9:30], 4), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("scalar_term", [False, True])
+@pytest.mark.parametrize("dim,deg", [(1, 5), (2, 6), (3, 1), (4, 3)])
+def test_inverse_is_sig_of_reversed_path(dim, deg, scalar_term):
+    path = np.random.default_rng(5).normal(size=(2, 9, dim))
+    stream = pysiglib.SigStream(dim, deg, scalar_term=scalar_term)
+    for i in range(9):
+        stream.push(path[:, i])
+    expected = pysiglib.sig(path[:, 6::-1].copy(), deg, scalar_term=scalar_term)
+    np.testing.assert_allclose(stream._inverse(6), expected, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_interval_gradient_matches_sig(device, dtype):
+    path = torch.randn(3, 12, 2, dtype=dtype, device=device, requires_grad=True)
+    stream = pysiglib.torch_api.SigStream(2, 4)
+    for i in range(12):
+        stream.push(path[:, i])
+    # The first query must not affect whether later ones are differentiable.
+    with torch.inference_mode():
+        stream.sig(4, 9)
+    actual, expected = stream.sig(4, 9), pysiglib.torch_api.sig(path[:, 4:10], 4)
+    weights = torch.randn_like(expected)
+    grad, = torch.autograd.grad((actual * weights).sum(), path)
+    expected_grad, = torch.autograd.grad((expected * weights).sum(), path)
+    tol = 1e-3 if dtype == torch.float32 else 1e-9
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+    torch.testing.assert_close(grad, expected_grad, atol=tol, rtol=tol)
