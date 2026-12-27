@@ -21,69 +21,45 @@ namespace pysiglib_nb {
 
 namespace {
 
-void parse_word_tuple(
-    PyObject* word_obj,
-    uint64_t max_val,
-    const char* err_prefix,
-    std::vector<uint64_t>& multi_idx,
-    std::vector<uint64_t>& degrees,
-    uint64_t& prefix_len
-) {
-    if (!PyTuple_Check(word_obj)) {
-        throw nb::type_error((std::string(err_prefix) + " must be a tuple of integers.").c_str());
-    }
-    Py_ssize_t wlen = PyTuple_Size(word_obj);
-    degrees.push_back(static_cast<uint64_t>(wlen));
-    prefix_len += (wlen == 0) ? 1 : static_cast<uint64_t>(wlen);
-
-    for (Py_ssize_t j = 0; j < wlen; ++j) {
-        PyObject* item = PyTuple_GetItem(word_obj, j);
-        if (!item || !PyLong_Check(item)) {
-            nb::object tname = nb::str(nb::handle(reinterpret_cast<PyObject*>(Py_TYPE(item))));
-            throw nb::type_error((
-                std::string(err_prefix) + " must be a tuple of integers. Found element of type " +
-                nb::cast<std::string>(tname) + " instead.").c_str());
-        }
-        long long v = PyLong_AsLongLong(item);
-        if (v == -1 && PyErr_Occurred()) throw nb::python_error();
-        if (v < 0 || static_cast<uint64_t>(v) >= max_val) {
-            throw nb::value_error((
-                std::string(err_prefix) + " must only contain letters in the range [0, " +
-                std::to_string(max_val) + ")").c_str());
-        }
-        multi_idx.push_back(static_cast<uint64_t>(v));
-    }
-}
-
 void unpack_words(
-    nb::handle words_obj,
+    nb::handle words,
     uint64_t max_val,
     std::vector<uint64_t>& multi_idx,
     std::vector<uint64_t>& degrees,
     uint64_t& prefix_len
 ) {
-    PyObject* raw = words_obj.ptr();
-    prefix_len = 0;
-
-    try {
-        if (PyTuple_Check(raw)) {
-            parse_word_tuple(raw, max_val, "word", multi_idx, degrees, prefix_len);
-        } else if (PyList_Check(raw)) {
-            Py_ssize_t n = PyList_Size(raw);
-            degrees.reserve(static_cast<size_t>(n));
-            for (Py_ssize_t i = 0; i < n; ++i) {
-                PyObject* item = PyList_GetItem(raw, i);
-                parse_word_tuple(item, max_val, "Every word in word", multi_idx, degrees, prefix_len);
-            }
-        } else {
-            throw nb::type_error("word must be a tuple of integers or a list of tuples of integers.");
+    auto append_word = [&](nb::handle word, const char* name) {
+        if (!nb::isinstance<nb::tuple>(word)) {
+            throw nb::type_error((std::string(name) + " must be a tuple of integers.").c_str());
         }
-    } catch (const nb::python_error&) {
-        throw;
-    }
+        const auto letters = nb::borrow<nb::tuple>(word);
+        degrees.push_back(letters.size());
+        prefix_len += letters.size() == 0 ? 1 : letters.size();
+        for (nb::handle item : letters) {
+            if (!nb::isinstance<nb::int_>(item)) {
+                throw nb::type_error((std::string(name) + " must be a tuple of integers. Found element of type " +
+                    nb::cast<std::string>(nb::str(item.type())) + " instead.").c_str());
+            }
+            const auto value = nb::cast<int64_t>(item);
+            if (value < 0 || static_cast<uint64_t>(value) >= max_val) {
+                throw nb::value_error((std::string(name) + " must only contain letters in the range [0, " +
+                    std::to_string(max_val) + ")").c_str());
+            }
+            multi_idx.push_back(static_cast<uint64_t>(value));
+        }
+    };
 
-    if (degrees.empty()) {
-        throw nb::value_error("words must be a non-empty list of multi-indices.");
+    if (nb::isinstance<nb::tuple>(words)) {
+        append_word(words, "word");
+    } else if (nb::isinstance<nb::list>(words)) {
+        const auto list = nb::borrow<nb::list>(words);
+        if (list.size() == 0) {
+            throw nb::value_error("words must be a non-empty list of multi-indices.");
+        }
+        degrees.reserve(list.size());
+        for (nb::handle word : list) append_word(word, "Every word in word");
+    } else {
+        throw nb::type_error("word must be a tuple of integers or a list of tuples of integers.");
     }
 }
 
@@ -139,8 +115,8 @@ nb::object sig_coef_impl(
     }
     const uint64_t result_len = prefixes ? prefix_len : num_words;
 
-    SmallShape out_shape = data.batch_shape;
-    out_shape.push(static_cast<int64_t>(result_len));
+    Shape out_shape = data.batch_shape;
+    out_shape.push_back(result_len);
     ArrayView result = alloc_output(data.arr, out_shape);
 
     if (data.batch_size == 0) {
@@ -152,33 +128,15 @@ nb::object sig_coef_impl(
 
     int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
         if (data.arr.device == DeviceKind::CPU) {
-            return run_cpu_op([&]() {
-                if constexpr (std::is_same_v<T, float>) {
-                    return ::sig_coef_f(
-                        data.arr.cptr<float>(), result.mptr<float>(),
-                        midx_ptr, num_words, deg_ptr,
-                        data.batch_size, data.data_dimension, data.data_length,
-                        data.time_aug, data.lead_lag, static_cast<float>(data.end_time),
-                        prefixes, n_jobs, method_code);
-                } else {
-                    return ::sig_coef_d(
-                        data.arr.cptr<double>(), result.mptr<double>(),
-                        midx_ptr, num_words, deg_ptr,
-                        data.batch_size, data.data_dimension, data.data_length,
-                        data.time_aug, data.lead_lag, data.end_time,
-                        prefixes, n_jobs, method_code);
-                }
-            });
+            return run_native(FnPair{::sig_coef_f, ::sig_coef_d}.get<T>(),
+                data.arr.cptr<T>(), result.mptr<T>(), midx_ptr, num_words, deg_ptr, data.batch_size,
+                data.data_dimension, data.data_length, data.time_aug, data.lead_lag,
+                static_cast<T>(data.end_time), prefixes, n_jobs, method_code);
         }
-        auto fn = cuda_api().sig_coef.get<T>();
-        return run_cuda_op(data.arr.torch_device, [&]() {
-            return fn(
-                data.arr.cptr<T>(), result.mptr<T>(),
-                midx_ptr, num_words, deg_ptr,
-                data.batch_size, data.data_dimension, data.data_length,
-                data.time_aug, data.lead_lag, static_cast<T>(data.end_time),
-                prefixes, method_code);
-        });
+        return run_cuda_op(data.arr.torch_device, cuda_api().sig_coef.get<T>(),
+            data.arr.cptr<T>(), result.mptr<T>(), midx_ptr, num_words, deg_ptr, data.batch_size,
+            data.data_dimension, data.data_length, data.time_aug, data.lead_lag,
+            static_cast<T>(data.end_time), prefixes, method_code);
     });
 
     if (err) {
@@ -204,32 +162,29 @@ nb::object sig_coef_backprop_impl(
         throw nb::value_error("words must be a non-empty list of multi-indices.");
     }
 
-    ArrayView coefs_probe = extract_array(coefs_obj, "coef");
-    ArrayView derivs_probe = extract_array(derivs_obj, "deriv");
+    ArrayView coefs_probe = extract_input(coefs_obj, "coef");
+    ArrayView derivs_probe = extract_input(derivs_obj, "deriv");
     if (coefs_probe.shape != derivs_probe.shape) {
         throw nb::value_error("coefs and derivs must have the same shape");
     }
-    if (coefs_probe.shape.ndim < 1) {
+    if (coefs_probe.shape.empty()) {
         throw nb::value_error("coef must have at least rank 1, got rank 0.");
     }
-    const uint64_t coefs_last = static_cast<uint64_t>(coefs_probe.shape.back(1));
+    const uint64_t coefs_last = coefs_probe.shape.back();
     const bool terminal = (method_code == 1) && (coefs_last == num_words);
-    const uint64_t expected_len = terminal ? num_words : prefix_len;
     if (!terminal && coefs_last != prefix_len) {
         throw nb::value_error((
             "Expected coefs.shape[-1] == " + std::to_string(prefix_len) +
             ". Please make sure coefs was generated using prefixes=True.").c_str());
     }
 
-    SmallShape coef_batch = coefs_probe.shape.leading(1);
-    SmallShape deriv_batch = derivs_probe.shape.leading(1);
-    check_compatible(coefs_probe, derivs_probe, coef_batch, deriv_batch, "coef, deriv");
+    Shape coef_batch(coefs_probe.shape.begin(), coefs_probe.shape.end() - 1);
+    check_compatible(coefs_probe, derivs_probe, {}, {}, "coef, deriv", false);
     check_compatible(data.arr, coefs_probe, data.batch_shape, coef_batch, "path, coefs and derivs");
-    (void)expected_len;
 
-    SmallShape out_shape = data.batch_shape;
-    out_shape.push(static_cast<int64_t>(data.data_length));
-    out_shape.push(static_cast<int64_t>(data.data_dimension));
+    Shape out_shape = data.batch_shape;
+    out_shape.push_back(data.data_length);
+    out_shape.push_back(data.data_dimension);
     ArrayView result = alloc_output(data.arr, out_shape);
 
     if (data.batch_size == 0) {
@@ -242,36 +197,15 @@ nb::object sig_coef_backprop_impl(
     int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
         const T* saved = terminal ? nullptr : coefs_probe.cptr<T>();
         if (data.arr.device == DeviceKind::CPU) {
-            return run_cpu_op([&]() {
-                if constexpr (std::is_same_v<T, float>) {
-                    return ::sig_coef_backprop_f(
-                        data.arr.cptr<float>(), result.mptr<float>(),
-                        saved, derivs_probe.cptr<float>(),
-                        midx_ptr, num_words, deg_ptr,
-                        data.batch_size, data.data_dimension, data.data_length,
-                        data.time_aug, data.lead_lag, static_cast<float>(data.end_time),
-                        n_jobs, method_code);
-                } else {
-                    return ::sig_coef_backprop_d(
-                        data.arr.cptr<double>(), result.mptr<double>(),
-                        saved, derivs_probe.cptr<double>(),
-                        midx_ptr, num_words, deg_ptr,
-                        data.batch_size, data.data_dimension, data.data_length,
-                        data.time_aug, data.lead_lag, data.end_time,
-                        n_jobs, method_code);
-                }
-            });
+            return run_native(FnPair{::sig_coef_backprop_f, ::sig_coef_backprop_d}.get<T>(),
+                data.arr.cptr<T>(), result.mptr<T>(), saved, derivs_probe.cptr<T>(), midx_ptr, num_words,
+                deg_ptr, data.batch_size, data.data_dimension, data.data_length, data.time_aug,
+                data.lead_lag, static_cast<T>(data.end_time), n_jobs, method_code);
         }
-        auto fn = cuda_api().sig_coef_backprop.get<T>();
-        return run_cuda_op(data.arr.torch_device, [&]() {
-            return fn(
-                data.arr.cptr<T>(), result.mptr<T>(),
-                saved, derivs_probe.cptr<T>(),
-                midx_ptr, num_words, deg_ptr,
-                data.batch_size, data.data_dimension, data.data_length,
-                data.time_aug, data.lead_lag, static_cast<T>(data.end_time),
-                method_code);
-        });
+        return run_cuda_op(data.arr.torch_device, cuda_api().sig_coef_backprop.get<T>(),
+            data.arr.cptr<T>(), result.mptr<T>(), saved, derivs_probe.cptr<T>(), midx_ptr, num_words,
+            deg_ptr, data.batch_size, data.data_dimension, data.data_length, data.time_aug, data.lead_lag,
+            static_cast<T>(data.end_time), method_code);
     });
 
     if (err) {
@@ -307,36 +241,18 @@ void bind_signature(nb::module_& m) {
                 "transform_path(time_aug=True) requires path length >= 2, got " +
                 std::to_string(data.data_length) + ". ").c_str());
         }
-        SmallShape out_shape = data.batch_shape;
-        out_shape.push(static_cast<int64_t>(data.length));
-        out_shape.push(static_cast<int64_t>(data.dimension));
+        Shape out_shape = data.batch_shape;
+        out_shape.push_back(data.length);
+        out_shape.push_back(data.dimension);
         ArrayView result = alloc_output(data.arr, out_shape);
         if (data.batch_size == 0) {
             return result.owner;
         }
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
-            if (data.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::transform_path_f(
-                            data.arr.cptr<float>(), result.mptr<float>(),
-                            data.batch_size, data.data_dimension, data.data_length,
-                            data.time_aug, data.lead_lag, static_cast<float>(data.end_time), n_jobs);
-                    } else {
-                        return ::transform_path_d(
-                            data.arr.cptr<double>(), result.mptr<double>(),
-                            data.batch_size, data.data_dimension, data.data_length,
-                            data.time_aug, data.lead_lag, data.end_time, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().transform_path.get<T>();
-            return run_cuda_op(data.arr.torch_device, [&]() {
-                return fn(
-                    data.arr.cptr<T>(), result.mptr<T>(),
-                    data.batch_size, data.data_dimension, data.data_length,
-                    data.time_aug, data.lead_lag, static_cast<T>(data.end_time));
-            });
+            return run_batched<T>(data.arr, n_jobs,
+                FnPair{::transform_path_f, ::transform_path_d}, cuda_api().transform_path,
+                data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension, data.data_length,
+                data.time_aug, data.lead_lag, static_cast<T>(data.end_time));
         });
         if (err) {
             throw_native_error("pysiglib.transform_path", err, result.device);
@@ -355,36 +271,18 @@ void bind_signature(nb::module_& m) {
         uint64_t dimension = time_aug ? (data.dimension - 1) : data.dimension;
         if (lead_lag) dimension /= 2;
 
-        SmallShape out_shape = data.batch_shape;
-        out_shape.push(static_cast<int64_t>(length));
-        out_shape.push(static_cast<int64_t>(dimension));
+        Shape out_shape = data.batch_shape;
+        out_shape.push_back(length);
+        out_shape.push_back(dimension);
         ArrayView result = alloc_output(data.arr, out_shape);
         if (data.batch_size == 0) {
             return result.owner;
         }
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
-            if (data.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::transform_path_backprop_f(
-                            data.arr.cptr<float>(), result.mptr<float>(),
-                            data.batch_size, dimension, length,
-                            time_aug, lead_lag, static_cast<float>(end_time), n_jobs);
-                    } else {
-                        return ::transform_path_backprop_d(
-                            data.arr.cptr<double>(), result.mptr<double>(),
-                            data.batch_size, dimension, length,
-                            time_aug, lead_lag, end_time, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().transform_path_backprop.get<T>();
-            return run_cuda_op(data.arr.torch_device, [&]() {
-                return fn(
-                    data.arr.cptr<T>(), result.mptr<T>(),
-                    data.batch_size, dimension, length,
-                    time_aug, lead_lag, static_cast<T>(end_time));
-            });
+            return run_batched<T>(data.arr, n_jobs,
+                FnPair{::transform_path_backprop_f, ::transform_path_backprop_d}, cuda_api().transform_path_backprop,
+                data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, dimension, length, time_aug, lead_lag,
+                static_cast<T>(end_time));
         });
         if (err) {
             throw_native_error("pysiglib.transform_path_backprop", err, result.device);
@@ -404,8 +302,8 @@ void bind_signature(nb::module_& m) {
         CorrectionView corr = extract_correction(correction, data, deg);
         uint64_t slen = checked_sig_length(data.dimension, deg, scalar_term);
 
-        SmallShape out_shape = data.batch_shape;
-        out_shape.push(static_cast<int64_t>(slen));
+        Shape out_shape = data.batch_shape;
+        out_shape.push_back(slen);
         ArrayView result = alloc_output(data.arr, out_shape);
         if (data.batch_size == 0) {
             return result.owner;
@@ -413,36 +311,17 @@ void bind_signature(nb::module_& m) {
 
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
             if (data.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::signature_f(
-                            data.arr.cptr<float>(), result.mptr<float>(),
-                            data.batch_size, data.data_dimension, data.data_length, deg,
-                            data.time_aug, data.lead_lag, static_cast<float>(data.end_time),
-                            scalar_term, n_jobs,
-                            corr.cptr<float>(), corr.length, corr.batch_stride, corr.segment_stride,
-                            method_code, ps_split_u64);
-                    } else {
-                        return ::signature_d(
-                            data.arr.cptr<double>(), result.mptr<double>(),
-                            data.batch_size, data.data_dimension, data.data_length, deg,
-                            data.time_aug, data.lead_lag, data.end_time,
-                            scalar_term, n_jobs,
-                            corr.cptr<double>(), corr.length, corr.batch_stride, corr.segment_stride,
-                            method_code, ps_split_u64);
-                    }
-                });
-            }
-            auto fn = cuda_api().signature.get<T>();
-            return run_cuda_op(data.arr.torch_device, [&]() {
-                return fn(
-                    data.arr.cptr<T>(), result.mptr<T>(),
-                    data.batch_size, data.data_dimension, data.data_length, deg,
-                    data.time_aug, data.lead_lag, static_cast<T>(data.end_time),
-                    scalar_term,
-                    corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride,
+                return run_native(FnPair{::signature_f, ::signature_d}.get<T>(),
+                    data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension,
+                    data.data_length, deg, data.time_aug, data.lead_lag, static_cast<T>(data.end_time),
+                    scalar_term, n_jobs, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride,
                     method_code, ps_split_u64);
-            });
+            }
+            return run_cuda_op(data.arr.torch_device, cuda_api().signature.get<T>(),
+                data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension, data.data_length,
+                deg, data.time_aug, data.lead_lag, static_cast<T>(data.end_time), scalar_term,
+                corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, method_code,
+                ps_split_u64);
         });
 
         if (err) {
@@ -479,9 +358,9 @@ void bind_signature(nb::module_& m) {
         check_compatible(sv.arr, dv.arr, sv.batch_shape, dv.batch_shape, "sig, sig_derivs");
         check_compatible(path_data.arr, sv.arr, path_data.batch_shape, sv.batch_shape, "path, sig and sig_derivs");
 
-        SmallShape out_shape = path_data.batch_shape;
-        out_shape.push(static_cast<int64_t>(path_data.data_length));
-        out_shape.push(static_cast<int64_t>(path_data.data_dimension));
+        Shape out_shape = path_data.batch_shape;
+        out_shape.push_back(path_data.data_length);
+        out_shape.push_back(path_data.data_dimension);
         ArrayView result = alloc_output(path_data.arr, out_shape);
         if (path_data.batch_size == 0) {
             return result.owner;
@@ -489,39 +368,19 @@ void bind_signature(nb::module_& m) {
 
         int err = dispatch_dtype(path_data.arr.dtype, [&]<typename T>() {
             if (path_data.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::sig_backprop_f(
-                            path_data.arr.cptr<float>(), result.mptr<float>(),
-                            dv.arr.cptr<float>(), sv.arr.cptr<float>(),
-                            path_data.batch_size, path_data.data_dimension, path_data.data_length,
-                            deg, path_data.time_aug, path_data.lead_lag,
-                            static_cast<float>(path_data.end_time), scalar_term, n_jobs,
-                            corr.cptr<float>(), corr.length, corr.batch_stride, corr.segment_stride,
-                            method_code, ps_split_u64);
-                    } else {
-                        return ::sig_backprop_d(
-                            path_data.arr.cptr<double>(), result.mptr<double>(),
-                            dv.arr.cptr<double>(), sv.arr.cptr<double>(),
-                            path_data.batch_size, path_data.data_dimension, path_data.data_length,
-                            deg, path_data.time_aug, path_data.lead_lag,
-                            path_data.end_time, scalar_term, n_jobs,
-                            corr.cptr<double>(), corr.length, corr.batch_stride, corr.segment_stride,
-                            method_code, ps_split_u64);
-                    }
-                });
+                return run_native(FnPair{::sig_backprop_f, ::sig_backprop_d}.get<T>(),
+                    path_data.arr.cptr<T>(), result.mptr<T>(), dv.arr.cptr<T>(), sv.arr.cptr<T>(),
+                    path_data.batch_size, path_data.data_dimension, path_data.data_length, deg,
+                    path_data.time_aug, path_data.lead_lag, static_cast<T>(path_data.end_time), scalar_term,
+                    n_jobs, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, method_code,
+                    ps_split_u64);
             }
-            auto fn = cuda_api().sig_backprop.get<T>();
-            return run_cuda_op(path_data.arr.torch_device, [&]() {
-                return fn(
-                    path_data.arr.cptr<T>(), result.mptr<T>(),
-                    dv.arr.cptr<T>(), sv.arr.cptr<T>(),
-                    path_data.batch_size, path_data.data_dimension, path_data.data_length,
-                    deg, path_data.time_aug, path_data.lead_lag,
-                    static_cast<T>(path_data.end_time), scalar_term,
-                    corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride,
-                    method_code, ps_split_u64);
-            });
+            return run_cuda_op(path_data.arr.torch_device, cuda_api().sig_backprop.get<T>(),
+                path_data.arr.cptr<T>(), result.mptr<T>(), dv.arr.cptr<T>(), sv.arr.cptr<T>(),
+                path_data.batch_size, path_data.data_dimension, path_data.data_length, deg,
+                path_data.time_aug, path_data.lead_lag, static_cast<T>(path_data.end_time), scalar_term,
+                corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, method_code,
+                ps_split_u64);
         });
         if (err) {
             throw_native_error("pysiglib.sig_backprop", err, result.device);
@@ -547,33 +406,17 @@ void bind_signature(nb::module_& m) {
         SigView s2 = extract_sig(sig2, slen, "sig2");
         check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, "sig1, sig2");
 
-        SmallShape out_shape = s1.batch_shape;
-        out_shape.push(static_cast<int64_t>(slen));
+        Shape out_shape = s1.batch_shape;
+        out_shape.push_back(slen);
         ArrayView result = alloc_output(s1.arr, out_shape);
         if (s1.batch_size == 0) {
             return result.owner;
         }
 
         int err = dispatch_dtype(s1.arr.dtype, [&]<typename T>() {
-            if (s1.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::sig_combine_f(
-                            s1.arr.cptr<float>(), s2.arr.cptr<float>(), result.mptr<float>(),
-                            s1.batch_size, ad, deg, scalar_term, n_jobs);
-                    } else {
-                        return ::sig_combine_d(
-                            s1.arr.cptr<double>(), s2.arr.cptr<double>(), result.mptr<double>(),
-                            s1.batch_size, ad, deg, scalar_term, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().sig_combine.get<T>();
-            return run_cuda_op(s1.arr.torch_device, [&]() {
-                return fn(
-                    s1.arr.cptr<T>(), s2.arr.cptr<T>(), result.mptr<T>(),
-                    s1.batch_size, ad, deg, scalar_term);
-            });
+            return run_batched<T>(s1.arr, n_jobs,
+                FnPair{::sig_combine_f, ::sig_combine_d}, cuda_api().sig_combine,
+                s1.arr.cptr<T>(), s2.arr.cptr<T>(), result.mptr<T>(), s1.batch_size, ad, deg, scalar_term);
         });
         if (err) {
             throw_native_error("pysiglib.sig_combine", err, result.device);
@@ -599,8 +442,8 @@ void bind_signature(nb::module_& m) {
         check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, "sig1, sig2, sig_combined_deriv");
         check_compatible(s1.arr, dv.arr, s1.batch_shape, dv.batch_shape, "sig1, sig2, sig_combined_deriv");
 
-        SmallShape out_shape = s1.batch_shape;
-        out_shape.push(static_cast<int64_t>(slen));
+        Shape out_shape = s1.batch_shape;
+        out_shape.push_back(slen);
         ArrayView r1 = alloc_output(s1.arr, out_shape);
         ArrayView r2 = alloc_output(s1.arr, out_shape);
         if (s1.batch_size == 0) {
@@ -608,28 +451,10 @@ void bind_signature(nb::module_& m) {
         }
 
         int err = dispatch_dtype(s1.arr.dtype, [&]<typename T>() {
-            if (s1.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::sig_combine_backprop_f(
-                            dv.arr.cptr<float>(), r1.mptr<float>(), r2.mptr<float>(),
-                            s1.arr.cptr<float>(), s2.arr.cptr<float>(),
-                            s1.batch_size, ad, deg, scalar_term, n_jobs);
-                    } else {
-                        return ::sig_combine_backprop_d(
-                            dv.arr.cptr<double>(), r1.mptr<double>(), r2.mptr<double>(),
-                            s1.arr.cptr<double>(), s2.arr.cptr<double>(),
-                            s1.batch_size, ad, deg, scalar_term, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().sig_combine_backprop.get<T>();
-            return run_cuda_op(s1.arr.torch_device, [&]() {
-                return fn(
-                    dv.arr.cptr<T>(), r1.mptr<T>(), r2.mptr<T>(),
-                    s1.arr.cptr<T>(), s2.arr.cptr<T>(),
-                    s1.batch_size, ad, deg, scalar_term);
-            });
+            return run_batched<T>(s1.arr, n_jobs,
+                FnPair{::sig_combine_backprop_f, ::sig_combine_backprop_d}, cuda_api().sig_combine_backprop,
+                dv.arr.cptr<T>(), r1.mptr<T>(), r2.mptr<T>(), s1.arr.cptr<T>(), s2.arr.cptr<T>(),
+                s1.batch_size, ad, deg, scalar_term);
         });
         if (err) {
             throw_native_error("pysiglib.sig_combine_backprop", err, r1.device);
@@ -647,33 +472,17 @@ void bind_signature(nb::module_& m) {
         uint64_t slen = checked_sig_length(dim, deg, scalar_term);
         SigView disp = extract_sig(displacement, dim, "displacement");
 
-        SmallShape out_shape = disp.batch_shape;
-        out_shape.push(static_cast<int64_t>(slen));
+        Shape out_shape = disp.batch_shape;
+        out_shape.push_back(slen);
         ArrayView result = alloc_output(disp.arr, out_shape);
         if (disp.batch_size == 0) {
             return result.owner;
         }
 
         int err = dispatch_dtype(disp.arr.dtype, [&]<typename T>() {
-            if (disp.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::linear_sig_f(
-                            disp.arr.cptr<float>(), result.mptr<float>(),
-                            disp.batch_size, dim, deg, scalar_term, n_jobs);
-                    } else {
-                        return ::linear_sig_d(
-                            disp.arr.cptr<double>(), result.mptr<double>(),
-                            disp.batch_size, dim, deg, scalar_term, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().linear_sig.get<T>();
-            return run_cuda_op(disp.arr.torch_device, [&]() {
-                return fn(
-                    disp.arr.cptr<T>(), result.mptr<T>(),
-                    disp.batch_size, dim, deg, scalar_term);
-            });
+            return run_batched<T>(disp.arr, n_jobs,
+                FnPair{::linear_sig_f, ::linear_sig_d}, cuda_api().linear_sig,
+                disp.arr.cptr<T>(), result.mptr<T>(), disp.batch_size, dim, deg, scalar_term);
         });
         if (err) {
             throw_native_error("pysiglib.linear_sig", err, result.device);
@@ -695,33 +504,18 @@ void bind_signature(nb::module_& m) {
         SigView disp = extract_sig(displacement, dim, "displacement");
         check_compatible(sv.arr, disp.arr, sv.batch_shape, disp.batch_shape, "sig and displacement");
 
-        SmallShape out_shape = sv.batch_shape;
-        out_shape.push(static_cast<int64_t>(slen));
+        Shape out_shape = sv.batch_shape;
+        out_shape.push_back(slen);
         ArrayView result = alloc_output(sv.arr, out_shape);
         if (sv.batch_size == 0) {
             return result.owner;
         }
 
         int err = dispatch_dtype(sv.arr.dtype, [&]<typename T>() {
-            if (sv.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::sig_join_f(
-                            sv.arr.cptr<float>(), disp.arr.cptr<float>(), result.mptr<float>(),
-                            sv.batch_size, dim, deg, prepend, scalar_term, n_jobs);
-                    } else {
-                        return ::sig_join_d(
-                            sv.arr.cptr<double>(), disp.arr.cptr<double>(), result.mptr<double>(),
-                            sv.batch_size, dim, deg, prepend, scalar_term, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().sig_join.get<T>();
-            return run_cuda_op(sv.arr.torch_device, [&]() {
-                return fn(
-                    sv.arr.cptr<T>(), disp.arr.cptr<T>(), result.mptr<T>(),
-                    sv.batch_size, dim, deg, prepend, scalar_term);
-            });
+            return run_batched<T>(sv.arr, n_jobs,
+                FnPair{::sig_join_f, ::sig_join_d}, cuda_api().sig_join,
+                sv.arr.cptr<T>(), disp.arr.cptr<T>(), result.mptr<T>(), sv.batch_size, dim, deg, prepend,
+                scalar_term);
         });
         if (err) {
             throw_native_error("pysiglib.sig_join", err, result.device);
@@ -745,10 +539,10 @@ void bind_signature(nb::module_& m) {
         check_compatible(dout.arr, sv.arr, dout.batch_shape, sv.batch_shape, "d_out and sig");
         check_compatible(sv.arr, disp.arr, sv.batch_shape, disp.batch_shape, "sig and displacement");
 
-        SmallShape sig_shape = dout.batch_shape;
-        sig_shape.push(static_cast<int64_t>(slen));
-        SmallShape disp_shape = dout.batch_shape;
-        disp_shape.push(static_cast<int64_t>(dim));
+        Shape sig_shape = dout.batch_shape;
+        sig_shape.push_back(slen);
+        Shape disp_shape = dout.batch_shape;
+        disp_shape.push_back(dim);
 
         ArrayView d_sig = alloc_output(dout.arr, sig_shape);
         ArrayView d_disp = alloc_output(dout.arr, disp_shape);
@@ -757,28 +551,10 @@ void bind_signature(nb::module_& m) {
         }
 
         int err = dispatch_dtype(dout.arr.dtype, [&]<typename T>() {
-            if (dout.arr.device == DeviceKind::CPU) {
-                return run_cpu_op([&]() {
-                    if constexpr (std::is_same_v<T, float>) {
-                        return ::sig_join_backprop_f(
-                            dout.arr.cptr<float>(), d_sig.mptr<float>(), d_disp.mptr<float>(),
-                            sv.arr.cptr<float>(), disp.arr.cptr<float>(),
-                            dout.batch_size, dim, deg, prepend, scalar_term, n_jobs);
-                    } else {
-                        return ::sig_join_backprop_d(
-                            dout.arr.cptr<double>(), d_sig.mptr<double>(), d_disp.mptr<double>(),
-                            sv.arr.cptr<double>(), disp.arr.cptr<double>(),
-                            dout.batch_size, dim, deg, prepend, scalar_term, n_jobs);
-                    }
-                });
-            }
-            auto fn = cuda_api().sig_join_backprop.get<T>();
-            return run_cuda_op(dout.arr.torch_device, [&]() {
-                return fn(
-                    dout.arr.cptr<T>(), d_sig.mptr<T>(), d_disp.mptr<T>(),
-                    sv.arr.cptr<T>(), disp.arr.cptr<T>(),
-                    dout.batch_size, dim, deg, prepend, scalar_term);
-            });
+            return run_batched<T>(dout.arr, n_jobs,
+                FnPair{::sig_join_backprop_f, ::sig_join_backprop_d}, cuda_api().sig_join_backprop,
+                dout.arr.cptr<T>(), d_sig.mptr<T>(), d_disp.mptr<T>(), sv.arr.cptr<T>(), disp.arr.cptr<T>(),
+                dout.batch_size, dim, deg, prepend, scalar_term);
         });
         if (err) {
             throw_native_error("pysiglib.sig_join_backprop", err, d_sig.device);

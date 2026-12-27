@@ -229,6 +229,42 @@ def test_numpy_threading_and_noncontiguous_paths():
         np.testing.assert_allclose(a, b.numpy(), atol=1e-12, rtol=1e-12)
 
 
+def test_numpy_scale_output_storage():
+    from pysiglib.load_siglib import _pysiglib
+
+    scale = _pysiglib.branched_sig_kernel_polynomial_scale
+    gram = np.broadcast_to(np.eye(3), (2, 3, 3))
+    fit = np.full((3, 2), -1.)
+    scale(gram, fit[1:], 2, 3, 1)
+    assert np.all(fit[0] == -1.)
+    assert np.all(fit[1:] > 0.)
+
+    invalid = np.full((2, 2), -1.)
+    with pytest.raises(ValueError, match="contiguous"):
+        scale(gram, invalid.T, 2, 3, 1)
+    invalid.flags.writeable = False
+    with pytest.raises(ValueError, match="writable"):
+        scale(gram, invalid, 2, 3, 1)
+    assert np.all(invalid == -1.)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_torch_scale_output_storage(device):
+    from pysiglib.load_siglib import _pysiglib
+
+    scale = _pysiglib.branched_sig_kernel_polynomial_scale
+    gram = torch.eye(3, device=device, dtype=torch.float64).expand(2, -1, -1)
+    fit = gram.new_full((2, 2), -1.)
+    with pytest.raises(ValueError, match="contiguous"):
+        scale(gram, fit.T, 2, 3, 1)
+    with pytest.raises(ValueError, match="dtype"):
+        scale(gram, fit.float(), 2, 3, 1)
+    with pytest.raises(ValueError, match="shape"):
+        scale(gram, fit[:1], 2, 3, 1)
+    scale(gram, fit, 2, 3, 1)
+    assert torch.all(fit > 0.)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_native_argument_contract(device):
     from pysiglib.load_siglib import CPSIG,CUSIG

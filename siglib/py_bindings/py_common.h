@@ -15,7 +15,6 @@
 
 #pragma once
 
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +25,7 @@
 #include <vector>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -48,140 +48,33 @@ decltype(auto) dispatch_dtype(DType dt, Fn&& fn) {
     return fn.template operator()<double>();
 }
 
-struct SmallShape {
-    static constexpr int INLINE_DIMS = 16;
-    std::array<int64_t, INLINE_DIMS> inline_dims{};
-    std::vector<int64_t> heap_dims;
-    int ndim = 0;
+using Shape = std::vector<uint64_t>;
 
-    void push(int64_t d) {
-        if (heap_dims.empty()) {
-            if (ndim < INLINE_DIMS) {
-                inline_dims[static_cast<size_t>(ndim++)] = d;
-                return;
-            }
-            heap_dims.reserve(static_cast<size_t>(INLINE_DIMS) * 2);
-            heap_dims.assign(inline_dims.begin(), inline_dims.end());
-        }
-        heap_dims.push_back(d);
-        ++ndim;
-    }
-
-    const int64_t* data() const noexcept {
-        return heap_dims.empty() ? inline_dims.data() : heap_dims.data();
-    }
-
-    int64_t operator[](int i) const noexcept { return data()[static_cast<size_t>(i)]; }
-    int64_t back(int from_end = 1) const noexcept { return data()[static_cast<size_t>(ndim - from_end)]; }
-
-    SmallShape leading(int drop_trailing) const {
-        SmallShape out;
-        int keep = ndim - drop_trailing;
-        const int64_t* ptr = data();
-        for (int i = 0; i < keep; ++i) {
-            out.push(ptr[static_cast<size_t>(i)]);
-        }
-        return out;
-    }
-
-    uint64_t product() const noexcept {
-        uint64_t p = 1;
-        const int64_t* ptr = data();
-        for (int i = 0; i < ndim; ++i) {
-            p *= static_cast<uint64_t>(ptr[static_cast<size_t>(i)]);
-        }
-        return p;
-    }
-
-    bool operator==(const SmallShape& other) const noexcept {
-        if (ndim != other.ndim) return false;
-        const int64_t* a = data();
-        const int64_t* b = other.data();
-        for (int i = 0; i < ndim; ++i) {
-            if (a[static_cast<size_t>(i)] != b[static_cast<size_t>(i)]) return false;
-        }
-        return true;
-    }
-
-    bool operator!=(const SmallShape& other) const noexcept { return !(*this == other); }
-
-    std::string to_string() const;
-    nb::tuple to_tuple() const;
-};
+uint64_t shape_product(const Shape& shape);
 
 struct ArrayView {
     nb::object owner;
     nb::object torch_device;
-    void* data = nullptr;
-    SmallShape shape;
-    uint64_t numel = 0;
+    nb::ndarray<nb::c_contig> storage;
+    Shape shape;
     DType dtype = DType::F64;
     ArrayKind kind = ArrayKind::NumPy;
     DeviceKind device = DeviceKind::CPU;
-    Py_buffer pybuf{};
-    bool has_pybuf = false;
-
-    ArrayView() = default;
-    ~ArrayView() { release(); }
-
-    ArrayView(const ArrayView&) = delete;
-    ArrayView& operator=(const ArrayView&) = delete;
-
-    ArrayView(ArrayView&& other) noexcept
-        : owner(std::move(other.owner)),
-          torch_device(std::move(other.torch_device)),
-          data(other.data),
-          shape(std::move(other.shape)),
-          numel(other.numel),
-          dtype(other.dtype),
-          kind(other.kind),
-          device(other.device),
-          pybuf(other.pybuf),
-          has_pybuf(other.has_pybuf) {
-        other.data = nullptr;
-        other.has_pybuf = false;
-    }
-
-    ArrayView& operator=(ArrayView&& other) noexcept {
-        if (this != &other) {
-            release();
-            owner = std::move(other.owner);
-            torch_device = std::move(other.torch_device);
-            data = other.data;
-            shape = std::move(other.shape);
-            numel = other.numel;
-            dtype = other.dtype;
-            kind = other.kind;
-            device = other.device;
-            pybuf = other.pybuf;
-            has_pybuf = other.has_pybuf;
-            other.data = nullptr;
-            other.has_pybuf = false;
-        }
-        return *this;
-    }
-
-    void release() noexcept {
-        if (has_pybuf) {
-            PyBuffer_Release(&pybuf);
-            has_pybuf = false;
-        }
-    }
 
     template <typename T>
     const T* cptr() const noexcept {
-        return reinterpret_cast<const T*>(data);
+        return static_cast<const T*>(storage.data());
     }
 
     template <typename T>
     T* mptr() noexcept {
-        return reinterpret_cast<T*>(data);
+        return static_cast<T*>(storage.data());
     }
 };
 
 struct PathView {
     ArrayView arr;
-    SmallShape batch_shape;
+    Shape batch_shape;
     uint64_t batch_size = 1;
     uint64_t data_length = 0;
     uint64_t data_dimension = 0;
@@ -194,7 +87,7 @@ struct PathView {
 
 struct SigView {
     ArrayView arr;
-    SmallShape batch_shape;
+    Shape batch_shape;
     uint64_t batch_size = 1;
     uint64_t width = 0;
 };
@@ -213,57 +106,11 @@ struct CorrectionView {
 };
 
 // =========================================================================
-// Cached Python module/type/attribute handles (cleared on shutdown)
-// =========================================================================
-
-struct PyCache {
-    bool initialized = false;
-    PyObject* np_module = nullptr;
-    PyObject* np_ndarray_type = nullptr;
-    PyObject* np_array_fn = nullptr;
-    PyObject* np_empty_fn = nullptr;
-    PyObject* np_zeros_fn = nullptr;
-    PyObject* np_float32 = nullptr;
-    PyObject* np_float64 = nullptr;
-
-    PyObject* torch_module = nullptr;
-    PyObject* torch_tensor_type = nullptr;
-    PyObject* torch_empty_fn = nullptr;
-    PyObject* torch_zeros_fn = nullptr;
-    PyObject* torch_float32 = nullptr;
-    PyObject* torch_float64 = nullptr;
-    PyObject* torch_aminmax_fn = nullptr;
-    PyObject* torch_stack_fn = nullptr;
-    PyObject* torch_cuda_device = nullptr;
-    PyObject* torch_cuda_current_stream = nullptr;
-    PyObject* torch_cuda_is_capturing = nullptr;
-    PyObject* os_environ_get = nullptr;
-    PyObject* str_cuda_check_finite = nullptr;
-
-    PyObject* attr_dtype = nullptr;
-    PyObject* attr_shape = nullptr;
-    PyObject* attr_device = nullptr;
-    PyObject* attr_type = nullptr;
-    PyObject* attr_is_contiguous = nullptr;
-    PyObject* attr_contiguous = nullptr;
-    PyObject* attr_data_ptr = nullptr;
-    PyObject* attr_cuda_stream = nullptr;
-    PyObject* attr_enter = nullptr;
-    PyObject* attr_exit = nullptr;
-    PyObject* attr_tolist = nullptr;
-
-    void ensure_initialized();
-    void clear() noexcept;
-};
-
-PyCache& py_cache();
-
-// =========================================================================
 // Dynamic CUDA API table (loaded via init_cuda(cusig_path))
 // =========================================================================
 
 template <typename FnF, typename FnD>
-struct CudaFnPair {
+struct FnPair {
     FnF f = nullptr;
     FnD d = nullptr;
 
@@ -290,7 +137,7 @@ struct CudaApi {
     decltype(&::prepare_branched_sig_coef_cuda) prepare_branched_sig_coef = nullptr;
 
     #define PYSIGLIB_DECL_CUDA_PAIR(FIELD, CNAME) \
-        CudaFnPair<decltype(&::CNAME##_cuda_f), decltype(&::CNAME##_cuda_d)> FIELD;
+        FnPair<decltype(&::CNAME##_cuda_f), decltype(&::CNAME##_cuda_d)> FIELD;
 
     PYSIGLIB_DECL_CUDA_PAIR(transform_path, transform_path)
     PYSIGLIB_DECL_CUDA_PAIR(transform_path_backprop, transform_path_backprop)
@@ -363,7 +210,8 @@ uint64_t checked_log_sig_length(uint64_t dimension, uint64_t degree);
 uint64_t checked_branched_sig_length(uint64_t dimension, uint64_t degree, bool planar, bool scalar_term);
 uint64_t checked_branched_log_sig_length(uint64_t dimension, uint64_t degree, bool planar);
 
-ArrayView extract_array(nb::handle obj, const char* param_name);
+ArrayView extract_input(nb::handle obj, const char* param_name);
+ArrayView extract_output(nb::handle obj, const char* param_name, const ArrayView& tmpl, const Shape& shape);
 PathView extract_path(nb::handle obj, bool time_aug, bool lead_lag, double end_time, const char* param_name);
 SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_name, bool allow_scalar_strip = false);
 CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data, uint64_t degree);
@@ -374,25 +222,17 @@ bool infer_branched_scalar_term(nb::handle bsig_obj, uint64_t dimension, uint64_
 void check_compatible(
     const ArrayView& lhs,
     const ArrayView& rhs,
-    const SmallShape& lhs_batch,
-    const SmallShape& rhs_batch,
+    const Shape& lhs_batch,
+    const Shape& rhs_batch,
     const char* names_desc,
     bool check_batch = true
 );
 
-ArrayView alloc_output(
-    const ArrayView& tmpl,
-    const SmallShape& full_shape,
-    bool zero = false
-);
+ArrayView alloc_output(const ArrayView& tmpl, const Shape& shape, ArrayKind kind);
 
-ArrayView alloc_output_kind(
-    ArrayKind kind,
-    DType dtype,
-    const nb::object& torch_device,
-    const SmallShape& full_shape,
-    bool zero = false
-);
+inline ArrayView alloc_output(const ArrayView& tmpl, const Shape& shape) {
+    return alloc_output(tmpl, shape, tmpl.kind);
+}
 
 std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree);
 int parse_coef_method(nb::handle method_obj);
@@ -405,7 +245,6 @@ struct CudaStreamGuard {
     nb::object dev_ctx;
     void* prev_stream = nullptr;
     bool changed_stream = false;
-    bool entered = false;
 
     explicit CudaStreamGuard(const nb::object& torch_device);
     ~CudaStreamGuard();
@@ -414,17 +253,24 @@ struct CudaStreamGuard {
     CudaStreamGuard& operator=(const CudaStreamGuard&) = delete;
 };
 
-template <typename Fn>
-int run_cuda_op(const nb::object& torch_device, Fn&& fn) {
-    CudaStreamGuard guard(torch_device);
+template <typename Fn, typename... Args>
+int run_native(Fn fn, Args... args) {
     nb::gil_scoped_release release;
-    return fn();
+    return fn(args...);
 }
 
-template <typename Fn>
-int run_cpu_op(Fn&& fn) {
-    nb::gil_scoped_release release;
-    return fn();
+template <typename Fn, typename... Args>
+int run_cuda_op(const nb::object& torch_device, Fn fn, Args... args) {
+    CudaStreamGuard guard(torch_device);
+    return run_native(fn, args...);
+}
+
+template <typename T, typename Cpu, typename Cuda, typename... Args>
+int run_batched(const ArrayView& input, int n_jobs, Cpu cpu, Cuda cuda, Args... args) {
+    if (input.device == DeviceKind::CPU) {
+        return run_native(cpu.template get<T>(), args..., n_jobs);
+    }
+    return run_cuda_op(input.torch_device, cuda.template get<T>(), args...);
 }
 
 // Module registration hooks implemented in separate translation units

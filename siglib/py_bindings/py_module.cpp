@@ -23,9 +23,6 @@ NB_MODULE(_pysiglib, m) {
     m.def("cuda_available", []() -> bool {
         return pysiglib_nb::cuda_api().loaded;
     });
-    m.def("_cleanup", []() {
-        pysiglib_nb::py_cache().clear();
-    });
 
     pysiglib_nb::bind_signature(m);
     pysiglib_nb::bind_log_sig(m);

@@ -161,10 +161,6 @@ if BUILT_WITH_CUDA:
 
 def _shutdown():
     try:
-        _pysiglib._cleanup()
-    except Exception:
-        pass
-    try:
         CPSIG.cpsig_shutdown()
     except Exception:
         pass
@@ -175,6 +171,4 @@ def _shutdown():
             pass
 
 
-# Registered after importing _pysiglib so LIFO atexit releases cached Python
-# references before nanobind runs its shutdown leak check.
 atexit.register(_shutdown)

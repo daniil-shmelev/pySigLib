@@ -15,9 +15,7 @@
 
 #include "py_common.h"
 
-#include <cctype>
-#include <cstring>
-#include <sstream>
+#include <algorithm>
 
 #if defined(_WIN32)
     #define NOMINMAX
@@ -30,148 +28,17 @@
 namespace pysiglib_nb {
 
 // =========================================================================
-// SmallShape helpers
+// Shape helpers
 // =========================================================================
 
-std::string SmallShape::to_string() const {
-    std::ostringstream oss;
-    const int64_t* ptr = data();
-    oss << "(";
-    for (int i = 0; i < ndim; ++i) {
-        if (i > 0) oss << ", ";
-        oss << ptr[static_cast<size_t>(i)];
-    }
-    if (ndim == 1) oss << ",";
-    oss << ")";
-    return oss.str();
+uint64_t shape_product(const Shape& shape) {
+    uint64_t size = 1;
+    for (uint64_t dim : shape) size *= dim;
+    return size;
 }
 
-nb::tuple SmallShape::to_tuple() const {
-    PyObject* tup = PyTuple_New(static_cast<Py_ssize_t>(ndim));
-    if (!tup) throw nb::python_error();
-    const int64_t* ptr = data();
-    for (int i = 0; i < ndim; ++i) {
-        PyObject* item = PyLong_FromLongLong(static_cast<long long>(ptr[static_cast<size_t>(i)]));
-        if (!item) {
-            Py_DECREF(tup);
-            throw nb::python_error();
-        }
-        PyTuple_SetItem(tup, static_cast<Py_ssize_t>(i), item);
-    }
-    return nb::steal<nb::tuple>(tup);
-}
-
-// =========================================================================
-// PyCache
-// =========================================================================
-
-static PyObject* intern_str(const char* s) {
-    PyObject* o = PyUnicode_FromString(s);
-    if (!o) throw nb::python_error();
-    return o;
-}
-
-static PyObject* get_attr_new(PyObject* obj, const char* name) {
-    PyObject* a = PyObject_GetAttrString(obj, name);
-    if (!a) throw nb::python_error();
-    return a;
-}
-
-void PyCache::ensure_initialized() {
-    if (initialized) return;
-
-    np_module = PyImport_ImportModule("numpy");
-    if (!np_module) throw nb::python_error();
-    np_ndarray_type = get_attr_new(np_module, "ndarray");
-    np_array_fn = get_attr_new(np_module, "array");
-    np_empty_fn = get_attr_new(np_module, "empty");
-    np_zeros_fn = get_attr_new(np_module, "zeros");
-    np_float32 = get_attr_new(np_module, "float32");
-    np_float64 = get_attr_new(np_module, "float64");
-
-    torch_module = PyImport_ImportModule("torch");
-    if (!torch_module) throw nb::python_error();
-    torch_tensor_type = get_attr_new(torch_module, "Tensor");
-    torch_empty_fn = get_attr_new(torch_module, "empty");
-    torch_zeros_fn = get_attr_new(torch_module, "zeros");
-    torch_float32 = get_attr_new(torch_module, "float32");
-    torch_float64 = get_attr_new(torch_module, "float64");
-    torch_aminmax_fn = get_attr_new(torch_module, "aminmax");
-    torch_stack_fn = get_attr_new(torch_module, "stack");
-
-    PyObject* cuda_mod = get_attr_new(torch_module, "cuda");
-    torch_cuda_device = get_attr_new(cuda_mod, "device");
-    torch_cuda_current_stream = get_attr_new(cuda_mod, "current_stream");
-    torch_cuda_is_capturing = get_attr_new(cuda_mod, "is_current_stream_capturing");
-    Py_DECREF(cuda_mod);
-
-    PyObject* os_mod = PyImport_ImportModule("os");
-    if (!os_mod) throw nb::python_error();
-    PyObject* os_env = get_attr_new(os_mod, "environ");
-    os_environ_get = get_attr_new(os_env, "get");
-    Py_DECREF(os_env);
-    Py_DECREF(os_mod);
-    str_cuda_check_finite = intern_str("PYSIGLIB_CUDA_CHECK_FINITE");
-
-    attr_dtype = intern_str("dtype");
-    attr_shape = intern_str("shape");
-    attr_device = intern_str("device");
-    attr_type = intern_str("type");
-    attr_is_contiguous = intern_str("is_contiguous");
-    attr_contiguous = intern_str("contiguous");
-    attr_data_ptr = intern_str("data_ptr");
-    attr_cuda_stream = intern_str("cuda_stream");
-    attr_enter = intern_str("__enter__");
-    attr_exit = intern_str("__exit__");
-    attr_tolist = intern_str("tolist");
-
-    initialized = true;
-}
-
-void PyCache::clear() noexcept {
-    if (!initialized) return;
-    if (Py_IsInitialized()) {
-        Py_CLEAR(np_module);
-        Py_CLEAR(np_ndarray_type);
-        Py_CLEAR(np_array_fn);
-        Py_CLEAR(np_empty_fn);
-        Py_CLEAR(np_zeros_fn);
-        Py_CLEAR(np_float32);
-        Py_CLEAR(np_float64);
-
-        Py_CLEAR(torch_module);
-        Py_CLEAR(torch_tensor_type);
-        Py_CLEAR(torch_empty_fn);
-        Py_CLEAR(torch_zeros_fn);
-        Py_CLEAR(torch_float32);
-        Py_CLEAR(torch_float64);
-        Py_CLEAR(torch_aminmax_fn);
-        Py_CLEAR(torch_stack_fn);
-        Py_CLEAR(torch_cuda_device);
-        Py_CLEAR(torch_cuda_current_stream);
-        Py_CLEAR(torch_cuda_is_capturing);
-        Py_CLEAR(os_environ_get);
-        Py_CLEAR(str_cuda_check_finite);
-
-        Py_CLEAR(attr_dtype);
-        Py_CLEAR(attr_shape);
-        Py_CLEAR(attr_device);
-        Py_CLEAR(attr_type);
-        Py_CLEAR(attr_is_contiguous);
-        Py_CLEAR(attr_contiguous);
-        Py_CLEAR(attr_data_ptr);
-        Py_CLEAR(attr_cuda_stream);
-        Py_CLEAR(attr_enter);
-        Py_CLEAR(attr_exit);
-        Py_CLEAR(attr_tolist);
-    }
-    initialized = false;
-}
-
-PyCache& py_cache() {
-    static PyCache instance;
-    instance.ensure_initialized();
-    return instance;
+static std::string shape_string(const Shape& shape) {
+    return nb::cast<std::string>(nb::str(nb::tuple(nb::cast(shape))));
 }
 
 // =========================================================================
@@ -367,185 +234,99 @@ uint64_t checked_branched_log_sig_length(uint64_t dimension, uint64_t degree, bo
 }
 
 // =========================================================================
-// Array extraction (NumPy via Limited API Py_buffer, Torch via fast attrs)
+// Array views
 // =========================================================================
 
-static std::string py_str(PyObject* obj) {
-    nb::object s = nb::str(nb::handle(obj));
-    return nb::cast<std::string>(s);
+static ArrayKind array_kind(nb::handle obj, const char* name) {
+    if (nb::isinstance(obj, nb::module_::import_("numpy").attr("ndarray"))) return ArrayKind::NumPy;
+    if (nb::isinstance(obj, nb::module_::import_("torch").attr("Tensor"))) return ArrayKind::Torch;
+    throw nb::type_error((std::string(name) + " must be of type ndarray or Tensor, got " +
+        nb::cast<std::string>(obj.type().attr("__name__")) + " instead").c_str());
 }
 
-static bool is_instance_fast(PyObject* obj, PyObject* type_obj) {
-    if (reinterpret_cast<PyObject*>(Py_TYPE(obj)) == type_obj) return true;
-    int rc = PyObject_IsInstance(obj, type_obj);
-    if (rc < 0) throw nb::python_error();
-    return rc == 1;
-}
-
-static void check_cuda_available_for_device(const std::string& dev_type) {
-    if (dev_type == "cpu") return;
-    if (dev_type != "cuda") {
-        throw nb::value_error(
-            ("Unsupported torch device '" + dev_type + "'. pySigLib only supports 'cpu' and 'cuda' tensors.").c_str());
-    }
-    if (!cuda_api().loaded) {
-        throw std::runtime_error(
-            "pySigLib was built without CUDA support but received a GPU tensor. "
-            "Either move your tensor to CPU with .cpu(), or install CUDA support "
-            "with `pip install pysiglib[cuda]`.");
-    }
-}
-
-static SmallShape read_shape_tuple(PyObject* shape_obj) {
-    SmallShape s;
-    Py_ssize_t n = PySequence_Size(shape_obj);
-    if (n < 0) throw nb::python_error();
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject* item = PySequence_GetItem(shape_obj, i);
-        if (!item) throw nb::python_error();
-        long long v = PyLong_AsLongLong(item);
-        Py_DECREF(item);
-        if (v == -1 && PyErr_Occurred()) throw nb::python_error();
-        s.push(static_cast<int64_t>(v));
-    }
-    return s;
-}
-
-static bool parse_numpy_format(const char* fmt, DType& out_dtype) {
-    if (!fmt) return false;
-    if (std::strcmp(fmt, "f") == 0 || std::strcmp(fmt, "=f") == 0 || std::strcmp(fmt, "<f") == 0) {
-        out_dtype = DType::F32;
-        return true;
-    }
-    if (std::strcmp(fmt, "d") == 0 || std::strcmp(fmt, "=d") == 0 || std::strcmp(fmt, "<d") == 0) {
-        out_dtype = DType::F64;
-        return true;
-    }
-    return false;
-}
-
-ArrayView extract_array(nb::handle obj, const char* param_name) {
-    auto& c = py_cache();
-    PyObject* raw = obj.ptr();
-
-    if (is_instance_fast(raw, c.torch_tensor_type)) {
-        ArrayView view;
-        view.kind = ArrayKind::Torch;
-
-        nb::object dt_obj = nb::steal(PyObject_GetAttr(raw, c.attr_dtype));
-        if (!dt_obj.is_valid()) throw nb::python_error();
-        if (dt_obj.ptr() == c.torch_float32) {
-            view.dtype = DType::F32;
-        } else if (dt_obj.ptr() == c.torch_float64) {
-            view.dtype = DType::F64;
-        } else {
-            throw nb::type_error((std::string(param_name) + ".dtype must be float or double, got " + py_str(dt_obj.ptr()) + " instead").c_str());
-        }
-
-        nb::object dev_obj = nb::steal(PyObject_GetAttr(raw, c.attr_device));
-        if (!dev_obj.is_valid()) throw nb::python_error();
-        nb::object dev_type_obj = nb::steal(PyObject_GetAttr(dev_obj.ptr(), c.attr_type));
-        if (!dev_type_obj.is_valid()) throw nb::python_error();
-        std::string dev_type = nb::cast<std::string>(dev_type_obj);
-        check_cuda_available_for_device(dev_type);
-
-        view.device = (dev_type == "cuda") ? DeviceKind::CUDA : DeviceKind::CPU;
-        view.torch_device = std::move(dev_obj);
-
-        nb::object is_contig_fn = nb::steal(PyObject_GetAttr(raw, c.attr_is_contiguous));
-        if (!is_contig_fn.is_valid()) throw nb::python_error();
-        nb::object is_contig_res = nb::steal(PyObject_CallObject(is_contig_fn.ptr(), nullptr));
-        if (!is_contig_res.is_valid()) throw nb::python_error();
-
-        if (is_contig_res.ptr() == Py_True) {
-            view.owner = nb::borrow(obj);
-        } else {
-            nb::object contig_fn = nb::steal(PyObject_GetAttr(raw, c.attr_contiguous));
-            if (!contig_fn.is_valid()) throw nb::python_error();
-            nb::object contig_arr = nb::steal(PyObject_CallObject(contig_fn.ptr(), nullptr));
-            if (!contig_arr.is_valid()) throw nb::python_error();
-            view.owner = std::move(contig_arr);
-        }
-
-        nb::object shape_obj = nb::steal(PyObject_GetAttr(view.owner.ptr(), c.attr_shape));
-        if (!shape_obj.is_valid()) throw nb::python_error();
-        view.shape = read_shape_tuple(shape_obj.ptr());
-        view.numel = view.shape.product();
-
-        nb::object dptr_fn = nb::steal(PyObject_GetAttr(view.owner.ptr(), c.attr_data_ptr));
-        if (!dptr_fn.is_valid()) throw nb::python_error();
-        nb::object dptr_val = nb::steal(PyObject_CallObject(dptr_fn.ptr(), nullptr));
-        if (!dptr_val.is_valid()) throw nb::python_error();
-        unsigned long long ptr_u64 = PyLong_AsUnsignedLongLong(dptr_val.ptr());
-        if (ptr_u64 == static_cast<unsigned long long>(-1) && PyErr_Occurred()) throw nb::python_error();
-        view.data = reinterpret_cast<void*>(static_cast<uintptr_t>(ptr_u64));
-        return view;
-    }
-
-    if (is_instance_fast(raw, c.np_ndarray_type)) {
-        ArrayView view;
-        view.kind = ArrayKind::NumPy;
-        view.device = DeviceKind::CPU;
-
-        if (PyObject_GetBuffer(raw, &view.pybuf, PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT) != 0) {
-            throw nb::python_error();
-        }
-        view.has_pybuf = true;
-
-        if (!parse_numpy_format(view.pybuf.format, view.dtype)) {
-            view.release();
-            nb::object dt_obj = nb::steal(PyObject_GetAttr(raw, c.attr_dtype));
-            std::string dt_str = dt_obj.is_valid() ? py_str(dt_obj.ptr()) : "unknown";
-            throw nb::type_error((std::string(param_name) + ".dtype must be float or double, got " + dt_str + " instead").c_str());
-        }
-
-        const size_t align = (view.dtype == DType::F32) ? alignof(float) : alignof(double);
-        const bool c_contig = PyBuffer_IsContiguous(&view.pybuf, 'C') != 0;
-        const bool aligned = (view.pybuf.buf == nullptr) ||
-            ((reinterpret_cast<uintptr_t>(view.pybuf.buf) % align) == 0);
-
-        if (c_contig && aligned) {
-            view.owner = nb::borrow(obj);
-        } else {
-            view.release();
-            nb::dict kw;
-            kw["order"] = "C";
-            kw["copy"] = true;
-            nb::object copied = nb::handle(c.np_array_fn)(obj, **kw);
-            if (PyObject_GetBuffer(copied.ptr(), &view.pybuf, PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT) != 0) {
-                throw nb::python_error();
+static ArrayView array_view(nb::handle obj, const char* name, bool output) {
+    ArrayView view;
+    view.kind = array_kind(obj, name);
+    view.owner = nb::borrow(obj);
+    if (view.kind == ArrayKind::Torch) {
+        view.torch_device = obj.attr("device");
+        const auto device = nb::cast<std::string>(view.torch_device.attr("type"));
+        if (device == "cuda") {
+            if (!cuda_api().loaded) {
+                throw std::runtime_error(
+                    "pySigLib was built without CUDA support but received a GPU tensor. "
+                    "Either move your tensor to CPU with .cpu(), or install CUDA support "
+                    "with `pip install pysiglib[cuda]`.");
             }
-            view.has_pybuf = true;
-            view.owner = std::move(copied);
+            view.device = DeviceKind::CUDA;
+        } else if (device != "cpu") {
+            throw nb::value_error(("Unsupported torch device '" + device +
+                "'. pySigLib only supports 'cpu' and 'cuda' tensors.").c_str());
         }
-
-        for (int i = 0; i < view.pybuf.ndim; ++i) {
-            view.shape.push(static_cast<int64_t>(view.pybuf.shape[i]));
+        if (!nb::cast<bool>(obj.attr("is_contiguous")()) || nb::cast<bool>(obj.attr("is_neg")())) {
+            if (output) {
+                throw nb::value_error((std::string(name) + " must be a contiguous output tensor without a negative bit").c_str());
+            }
+            view.owner = obj.attr("resolve_neg")().attr("contiguous")();
         }
-        view.numel = view.shape.product();
-        view.data = view.pybuf.buf;
-        return view;
+    } else {
+        nb::object flags = obj.attr("flags");
+        if (!nb::cast<bool>(flags.attr("c_contiguous")) || !nb::cast<bool>(flags.attr("aligned")) ||
+            !nb::cast<bool>(flags.attr("writeable"))) {
+            if (output) {
+                throw nb::value_error((std::string(name) + " must be a writable, aligned, C-contiguous output array").c_str());
+            }
+            view.owner = nb::module_::import_("numpy").attr("array")(obj, nb::arg("order") = "C", nb::arg("copy") = true);
+        }
     }
 
-    nb::object type_name = nb::getattr(nb::handle(reinterpret_cast<PyObject*>(Py_TYPE(raw))), "__name__", nb::str("UNKNOWN"));
-    throw nb::type_error((std::string(param_name) + " must be of type ndarray or Tensor, got " + nb::cast<std::string>(type_name) + " instead").c_str());
+    // DLPack cannot export tensors requiring gradients. Keep the original owner for autograd.
+    nb::object buffer = view.owner;
+    if (view.kind == ArrayKind::Torch && nb::cast<bool>(buffer.attr("requires_grad"))) {
+        buffer = buffer.attr("detach")();
+    }
+    if (!nb::try_cast(buffer, view.storage, false) ||
+        (view.storage.dtype() != nb::dtype<float>() && view.storage.dtype() != nb::dtype<double>())) {
+        const nb::object dtype = obj.attr("dtype");
+        throw nb::type_error((std::string(name) + ".dtype must be float or double, got " +
+            nb::cast<std::string>(nb::str(dtype)) + " instead").c_str());
+    }
+    view.dtype = view.storage.dtype() == nb::dtype<float>() ? DType::F32 : DType::F64;
+    view.shape.resize(view.storage.ndim());
+    for (size_t i = 0; i < view.shape.size(); ++i) view.shape[i] = view.storage.shape(i);
+    return view;
+}
+
+ArrayView extract_input(nb::handle obj, const char* param_name) {
+    return array_view(obj, param_name, false);
+}
+
+ArrayView extract_output(nb::handle obj, const char* param_name, const ArrayView& tmpl, const Shape& shape) {
+    ArrayView out = array_view(obj, param_name, true);
+    check_compatible(tmpl, out, {}, {}, param_name, false);
+    if (out.shape != shape) {
+        throw nb::value_error((std::string(param_name) + " must have shape " + shape_string(shape) +
+            ", got " + shape_string(out.shape)).c_str());
+    }
+    return out;
 }
 
 PathView extract_path(nb::handle obj, bool time_aug, bool lead_lag, double end_time, const char* param_name) {
     PathView pv;
-    pv.arr = extract_array(obj, param_name);
+    pv.arr = extract_input(obj, param_name);
     pv.time_aug = time_aug;
     pv.lead_lag = lead_lag;
     pv.end_time = end_time;
 
-    if (pv.arr.shape.ndim < 2) {
-        throw nb::value_error((std::string(param_name) + " must have at least rank 2, got rank " + std::to_string(pv.arr.shape.ndim) + ".").c_str());
+    const Shape& shape = pv.arr.shape;
+    if (shape.size() < 2) {
+        throw nb::value_error((std::string(param_name) + " must have at least rank 2, got rank " + std::to_string(shape.size()) + ".").c_str());
     }
 
-    pv.batch_shape = pv.arr.shape.leading(2);
-    pv.batch_size = pv.batch_shape.product();
-    pv.data_length = static_cast<uint64_t>(pv.arr.shape.back(2));
-    pv.data_dimension = static_cast<uint64_t>(pv.arr.shape.back(1));
+    pv.batch_shape.assign(shape.begin(), shape.end() - 2);
+    pv.batch_size = shape_product(pv.batch_shape);
+    pv.data_length = shape[shape.size() - 2];
+    pv.data_dimension = shape.back();
 
     if (pv.data_dimension == 0) {
         throw nb::value_error((std::string(param_name) + " has 0 channels (dimension). Path dimension must be at least 1.").c_str());
@@ -565,34 +346,20 @@ PathView extract_path(nb::handle obj, bool time_aug, bool lead_lag, double end_t
     return pv;
 }
 
-static nb::object slice_drop_first_last_axis(nb::handle obj) {
-    nb::tuple idx = nb::make_tuple(nb::ellipsis(), nb::slice(nb::int_(1), nb::none(), nb::none()));
-    PyObject* sliced = PyObject_GetItem(obj.ptr(), idx.ptr());
-    if (!sliced) throw nb::python_error();
-    return nb::steal(sliced);
+static uint64_t get_trailing_dim(nb::handle obj, const char* param_name) {
+    array_kind(obj, param_name);
+    nb::tuple shape = nb::borrow<nb::tuple>(obj.attr("shape"));
+    if (shape.size() == 0) {
+        throw nb::value_error((std::string(param_name) + " must have at least rank 1, got rank 0.").c_str());
+    }
+    return nb::cast<uint64_t>(shape[shape.size() - 1]);
 }
 
 SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_name, bool allow_scalar_strip) {
-    auto& c = py_cache();
-    PyObject* raw = obj.ptr();
-
-    // Check type & rank before slicing so errors match SigInputHandler order.
-    if (!is_instance_fast(raw, c.torch_tensor_type) && !is_instance_fast(raw, c.np_ndarray_type)) {
-        nb::object type_name = nb::getattr(nb::handle(reinterpret_cast<PyObject*>(Py_TYPE(raw))), "__name__", nb::str("UNKNOWN"));
-        throw nb::type_error((std::string(param_name) + " must be of type ndarray or Tensor, got " + nb::cast<std::string>(type_name) + " instead").c_str());
-    }
-
-    nb::object shape_obj = nb::steal(PyObject_GetAttr(raw, c.attr_shape));
-    if (!shape_obj.is_valid()) throw nb::python_error();
-    SmallShape raw_shape = read_shape_tuple(shape_obj.ptr());
-    if (raw_shape.ndim < 1) {
-        throw nb::value_error((std::string(param_name) + " must have at least rank 1, got rank 0.").c_str());
-    }
-
+    uint64_t last_len = get_trailing_dim(obj, param_name);
     nb::object target = nb::borrow(obj);
-    uint64_t last_len = static_cast<uint64_t>(raw_shape.back(1));
     if (allow_scalar_strip && last_len == expected_len + 1) {
-        target = slice_drop_first_last_axis(obj);
+        target = obj[nb::make_tuple(nb::ellipsis(), nb::slice(nb::int_(1), nb::none(), nb::none()))];
         last_len = expected_len;
     }
     if (last_len != expected_len) {
@@ -601,9 +368,9 @@ SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_nam
     }
 
     SigView sv;
-    sv.arr = extract_array(target, param_name);
-    sv.batch_shape = sv.arr.shape.leading(1);
-    sv.batch_size = sv.batch_shape.product();
+    sv.arr = extract_input(target, param_name);
+    sv.batch_shape.assign(sv.arr.shape.begin(), sv.arr.shape.end() - 1);
+    sv.batch_size = shape_product(sv.batch_shape);
     sv.width = expected_len;
     return sv;
 }
@@ -628,7 +395,7 @@ CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data
     CorrectionView cv;
     if (corr_obj.is_none()) return cv;
 
-    cv.arr = extract_array(corr_obj, "correction");
+    cv.arr = extract_input(corr_obj, "correction");
     if (cv.arr.kind != path_data.arr.kind) {
         throw nb::value_error("correction must have the same array type as path");
     }
@@ -639,37 +406,36 @@ CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data
         (cv.arr.kind == ArrayKind::Torch && !cv.arr.torch_device.equal(path_data.arr.torch_device))) {
         throw nb::value_error("correction and path must be on the same device");
     }
-    if (cv.arr.numel == 0) {
+    if (cv.arr.storage.size() == 0) {
         return cv;
     }
     if (path_data.lead_lag) {
         throw nb::value_error("correction cannot be used with lead_lag=True");
     }
-    if (cv.arr.shape.ndim == 0) {
+    if (cv.arr.shape.empty()) {
         throw nb::value_error(
             "correction shape must be (C,), (path.shape[-2] - 1, C), or "
             "path.shape[:-2] + (path.shape[-2] - 1, C)");
     }
 
     uint64_t segments = (path_data.data_length > 0) ? (path_data.data_length - 1) : 0;
-    if (cv.arr.shape.ndim == 1) {
-        cv.length = static_cast<uint64_t>(cv.arr.shape[0]);
+    if (cv.arr.shape.size() == 1) {
+        cv.length = cv.arr.shape[0];
         cv.batch_stride = 0;
         cv.segment_stride = 0;
-    } else if (cv.arr.shape.ndim == 2 && static_cast<uint64_t>(cv.arr.shape[0]) == segments) {
-        cv.length = static_cast<uint64_t>(cv.arr.shape[1]);
+    } else if (cv.arr.shape.size() == 2 && cv.arr.shape[0] == segments) {
+        cv.length = cv.arr.shape[1];
         cv.batch_stride = 0;
         cv.segment_stride = cv.length;
     } else {
-        SmallShape expected = path_data.batch_shape;
-        expected.push(static_cast<int64_t>(segments));
-        expected.push(cv.arr.shape.back(1));
+        Shape expected = path_data.batch_shape;
+        expected.insert(expected.end(), {segments, cv.arr.shape.back()});
         if (cv.arr.shape != expected) {
             throw nb::value_error((
                 "correction shape must be (C,), (path.shape[-2] - 1, C), or " +
-                expected.to_string() + " for path shape " + path_data.arr.shape.to_string()).c_str());
+                shape_string(expected) + " for path shape " + shape_string(path_data.arr.shape)).c_str());
         }
-        cv.length = static_cast<uint64_t>(cv.arr.shape.back(1));
+        cv.length = cv.arr.shape.back();
         cv.batch_stride = segments * cv.length;
         cv.segment_stride = cv.length;
     }
@@ -677,22 +443,6 @@ CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data
     infer_correction_degree(path_data.data_dimension, degree, cv.length);
     cv.has_data = true;
     return cv;
-}
-
-static uint64_t get_trailing_dim(nb::handle obj, const char* param_name) {
-    auto& c = py_cache();
-    PyObject* raw = obj.ptr();
-    if (!is_instance_fast(raw, c.torch_tensor_type) && !is_instance_fast(raw, c.np_ndarray_type)) {
-        nb::object type_name = nb::getattr(nb::handle(reinterpret_cast<PyObject*>(Py_TYPE(raw))), "__name__", nb::str("UNKNOWN"));
-        throw nb::type_error((std::string(param_name) + " must be of type ndarray or Tensor, got " + nb::cast<std::string>(type_name) + " instead").c_str());
-    }
-    nb::object shape_obj = nb::steal(PyObject_GetAttr(raw, c.attr_shape));
-    if (!shape_obj.is_valid()) throw nb::python_error();
-    SmallShape s = read_shape_tuple(shape_obj.ptr());
-    if (s.ndim < 1) {
-        throw nb::value_error((std::string(param_name) + " must have at least rank 1, got rank 0.").c_str());
-    }
-    return static_cast<uint64_t>(s.back(1));
 }
 
 bool infer_scalar_term(nb::handle sig_obj, uint64_t dimension, uint64_t degree, bool time_aug, bool lead_lag) {
@@ -724,8 +474,8 @@ bool infer_branched_scalar_term(nb::handle bsig_obj, uint64_t dimension, uint64_
 void check_compatible(
     const ArrayView& lhs,
     const ArrayView& rhs,
-    const SmallShape& lhs_batch,
-    const SmallShape& rhs_batch,
+    const Shape& lhs_batch,
+    const Shape& rhs_batch,
     const char* names_desc,
     bool check_batch
 ) {
@@ -748,63 +498,30 @@ void check_compatible(
 // Output allocation
 // =========================================================================
 
-ArrayView alloc_output_kind(
-    ArrayKind kind,
-    DType dtype,
-    const nb::object& torch_device,
-    const SmallShape& full_shape,
-    bool zero
-) {
-    auto& c = py_cache();
+ArrayView alloc_output(const ArrayView& tmpl, const Shape& shape, ArrayKind kind) {
     ArrayView out;
     out.kind = kind;
-    out.dtype = dtype;
-    out.shape = full_shape;
-    out.numel = full_shape.product();
-
-    nb::tuple shape_tup = full_shape.to_tuple();
-
+    out.dtype = tmpl.dtype;
+    out.shape = shape;
+    const nb::tuple dims(nb::cast(shape));
     if (kind == ArrayKind::NumPy) {
-        out.device = DeviceKind::CPU;
-        nb::dict kw;
-        kw["dtype"] = nb::handle(dtype == DType::F32 ? c.np_float32 : c.np_float64);
-        PyObject* fn = zero ? c.np_zeros_fn : c.np_empty_fn;
-        out.owner = nb::handle(fn)(shape_tup, **kw);
-        if (PyObject_GetBuffer(out.owner.ptr(), &out.pybuf, PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT) != 0) {
-            throw nb::python_error();
+        if (tmpl.device != DeviceKind::CPU) {
+            throw nb::value_error("NumPy output requires CPU inputs");
         }
-        out.has_pybuf = true;
-        out.data = out.pybuf.buf;
+        auto np = nb::module_::import_("numpy");
+        out.owner = np.attr("empty")(dims, np.attr(tmpl.dtype == DType::F32 ? "float32" : "float64"));
+    } else if (tmpl.kind == ArrayKind::Torch) {
+        out.device = tmpl.device;
+        out.torch_device = tmpl.torch_device;
+        out.owner = tmpl.owner.attr("new_empty")(dims);
     } else {
-        nb::dict kw;
-        kw["dtype"] = nb::handle(dtype == DType::F32 ? c.torch_float32 : c.torch_float64);
-        if (torch_device.is_valid() && !torch_device.is_none()) {
-            kw["device"] = torch_device;
-            out.torch_device = torch_device;
-        } else {
-            kw["device"] = "cpu";
-        }
-        PyObject* fn = zero ? c.torch_zeros_fn : c.torch_empty_fn;
-        out.owner = nb::handle(fn)(shape_tup, **kw);
-        if (!out.torch_device.is_valid() || out.torch_device.is_none()) {
-            out.torch_device = nb::steal(PyObject_GetAttr(out.owner.ptr(), c.attr_device));
-        }
-        nb::object dev_type_obj = nb::steal(PyObject_GetAttr(out.torch_device.ptr(), c.attr_type));
-        std::string dev_type = nb::cast<std::string>(dev_type_obj);
-        out.device = (dev_type == "cuda") ? DeviceKind::CUDA : DeviceKind::CPU;
-
-        nb::object dptr_fn = nb::steal(PyObject_GetAttr(out.owner.ptr(), c.attr_data_ptr));
-        nb::object dptr_val = nb::steal(PyObject_CallObject(dptr_fn.ptr(), nullptr));
-        unsigned long long ptr_u64 = PyLong_AsUnsignedLongLong(dptr_val.ptr());
-        if (ptr_u64 == static_cast<unsigned long long>(-1) && PyErr_Occurred()) throw nb::python_error();
-        out.data = reinterpret_cast<void*>(static_cast<uintptr_t>(ptr_u64));
+        auto torch = nb::module_::import_("torch");
+        out.owner = torch.attr("empty")(dims, nb::arg("device") = "cpu",
+            nb::arg("dtype") = torch.attr(tmpl.dtype == DType::F32 ? "float32" : "float64"));
+        out.torch_device = out.owner.attr("device");
     }
-
+    out.storage = nb::cast<nb::ndarray<nb::c_contig>>(out.owner, false);
     return out;
-}
-
-ArrayView alloc_output(const ArrayView& tmpl, const SmallShape& full_shape, bool zero) {
-    return alloc_output_kind(tmpl.kind, tmpl.dtype, tmpl.torch_device, full_shape, zero);
 }
 
 // =========================================================================
@@ -812,7 +529,7 @@ ArrayView alloc_output(const ArrayView& tmpl, const SmallShape& full_shape, bool
 // =========================================================================
 
 std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree) {
-    if (!PyUnicode_Check(method_obj.ptr())) {
+    if (!nb::isinstance<nb::str>(method_obj)) {
         throw nb::value_error("method must be 'horner', 'ps', or 'auto'");
     }
     std::string method = nb::cast<std::string>(method_obj);
@@ -828,7 +545,7 @@ std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_s
     if (code != 1) {
         throw nb::value_error("ps_split requires method='ps'");
     }
-    if (PyBool_Check(ps_split_obj.ptr())) {
+    if (nb::isinstance<nb::bool_>(ps_split_obj)) {
         throw nb::type_error("ps_split must be an integer");
     }
     int64_t val = 0;
@@ -844,7 +561,7 @@ std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_s
 }
 
 int parse_coef_method(nb::handle method_obj) {
-    if (!PyUnicode_Check(method_obj.ptr())) {
+    if (!nb::isinstance<nb::str>(method_obj)) {
         throw nb::value_error("method must be 'horner' or 'ps'");
     }
     std::string method = nb::cast<std::string>(method_obj);
@@ -901,64 +618,23 @@ void throw_native_error(const char* fn_name, int err_code, DeviceKind device) {
     throw std::runtime_error(std::string("Error in ") + fn_name + ": " + format_native_error(err_code, device));
 }
 
-static bool should_check_cuda_warnings_cpp() {
-    auto& c = py_cache();
-    nb::object val = nb::handle(c.os_environ_get)(nb::handle(c.str_cuda_check_finite));
-    if (!val.is_valid() || val.is_none()) return false;
-    std::string s = nb::cast<std::string>(val);
-    size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    std::string trimmed = s.substr(start, end - start);
-    for (char& ch : trimmed) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (trimmed != "1" && trimmed != "true" && trimmed != "yes" && trimmed != "on") {
-        return false;
-    }
-    nb::object capturing = nb::steal(PyObject_CallObject(c.torch_cuda_is_capturing, nullptr));
-    if (!capturing.is_valid()) throw nb::python_error();
-    return !nb::cast<bool>(capturing);
-}
-
 void warn_if_non_finite(const ArrayView& out_view, const char* message) {
-    if (out_view.numel == 0) return;
+    const size_t count = out_view.storage.size();
+    if (count == 0) return;
 
-    bool has_bad = false;
+    bool has_bad;
     if (out_view.device == DeviceKind::CPU) {
         nb::gil_scoped_release release;
-        if (out_view.dtype == DType::F32) {
-            const float* p = out_view.cptr<float>();
-            for (uint64_t i = 0; i < out_view.numel; ++i) {
-                if (!std::isfinite(p[i])) {
-                    has_bad = true;
-                    break;
-                }
-            }
-        } else {
-            const double* p = out_view.cptr<double>();
-            for (uint64_t i = 0; i < out_view.numel; ++i) {
-                if (!std::isfinite(p[i])) {
-                    has_bad = true;
-                    break;
-                }
-            }
-        }
+        has_bad = dispatch_dtype(out_view.dtype, [&]<typename T>() {
+            const T* p = out_view.cptr<T>();
+            return std::any_of(p, p + count, [](T x) { return !std::isfinite(x); });
+        });
     } else {
-        if (!should_check_cuda_warnings_cpp()) return;
-        auto& c = py_cache();
-        nb::object mm = nb::handle(c.torch_aminmax_fn)(out_view.owner);
-        nb::object stacked = nb::handle(c.torch_stack_fn)(mm);
-        nb::object tolist_fn = nb::steal(PyObject_GetAttr(stacked.ptr(), c.attr_tolist));
-        nb::object bounds = nb::steal(PyObject_CallObject(tolist_fn.ptr(), nullptr));
-        Py_ssize_t n = PySequence_Size(bounds.ptr());
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            nb::object v = nb::steal(PySequence_GetItem(bounds.ptr(), i));
-            double dv = nb::cast<double>(v);
-            if (!std::isfinite(dv)) {
-                has_bad = true;
-                break;
-            }
-        }
+        auto checks = nb::module_::import_("pysiglib._core.param_checks");
+        if (!nb::cast<bool>(checks.attr("should_check_cuda_warnings")(out_view.owner))) return;
+        auto torch = nb::module_::import_("torch");
+        auto bounds = torch.attr("stack")(torch.attr("aminmax")(out_view.owner));
+        has_bad = !nb::cast<bool>(bounds.attr("isfinite")().attr("all")().attr("item")());
     }
 
     if (has_bad) {
@@ -973,20 +649,11 @@ void warn_if_non_finite(const ArrayView& out_view, const char* message) {
 // =========================================================================
 
 CudaStreamGuard::CudaStreamGuard(const nb::object& torch_device) {
-    auto& c = py_cache();
-    dev_ctx = nb::handle(c.torch_cuda_device)(torch_device);
-    nb::object enter_fn = nb::steal(PyObject_GetAttr(dev_ctx.ptr(), c.attr_enter));
-    if (!enter_fn.is_valid()) throw nb::python_error();
-    nb::steal(PyObject_CallObject(enter_fn.ptr(), nullptr));
-    if (PyErr_Occurred()) throw nb::python_error();
-    entered = true;
-
-    nb::object cur_stream_obj = nb::handle(c.torch_cuda_current_stream)(torch_device);
-    nb::object stream_id_obj = nb::steal(PyObject_GetAttr(cur_stream_obj.ptr(), c.attr_cuda_stream));
-    if (!stream_id_obj.is_valid()) throw nb::python_error();
-    unsigned long long stream_u64 = PyLong_AsUnsignedLongLong(stream_id_obj.ptr());
-    if (stream_u64 == static_cast<unsigned long long>(-1) && PyErr_Occurred()) throw nb::python_error();
-    void* cur_stream = reinterpret_cast<void*>(static_cast<uintptr_t>(stream_u64));
+    nb::object cuda = nb::module_::import_("torch").attr("cuda");
+    auto stream = cuda.attr("current_stream")(torch_device);
+    auto cur_stream = reinterpret_cast<void*>(nb::cast<uintptr_t>(stream.attr("cuda_stream")));
+    dev_ctx = cuda.attr("device")(torch_device);
+    dev_ctx.attr("__enter__")();
 
     auto& api = cuda_api();
     prev_stream = api.get_stream();
@@ -997,23 +664,12 @@ CudaStreamGuard::CudaStreamGuard(const nb::object& torch_device) {
 }
 
 CudaStreamGuard::~CudaStreamGuard() {
-    if (changed_stream) {
-        cuda_api().set_stream(prev_stream);
-    }
-    if (entered) {
-        auto& c = py_cache();
-        PyObject *etype = nullptr, *eval = nullptr, *etb = nullptr;
-        PyErr_Fetch(&etype, &eval, &etb);
-        PyObject* exit_fn = PyObject_GetAttr(dev_ctx.ptr(), c.attr_exit);
-        if (exit_fn) {
-            PyObject* res = PyObject_CallFunctionObjArgs(exit_fn, Py_None, Py_None, Py_None, nullptr);
-            Py_XDECREF(res);
-            Py_DECREF(exit_fn);
-        }
-        PyErr_Clear();
-        if (etype || eval || etb) {
-            PyErr_Restore(etype, eval, etb);
-        }
+    if (changed_stream) cuda_api().set_stream(prev_stream);
+    nb::error_scope scope;
+    try {
+        dev_ctx.attr("__exit__")(nb::none(), nb::none(), nb::none());
+    } catch (nb::python_error& e) {
+        e.discard_as_unraisable(dev_ctx);
     }
 }
 
