@@ -301,7 +301,7 @@ void bind_kernels(nb::module_& m) {
         int err = dispatch_dtype(gram.dtype, [&]<typename T>() {
             return run_batched<T>(gram, n_jobs,
                 FnPair{::branched_sig_kernel_polynomial_scale_f, ::branched_sig_kernel_polynomial_scale_d},
-                cuda_api().branched_sig_kernel_poly_scale,
+                cuda_api().branched_sig_kernel_polynomial_scale,
                 gram.cptr<T>(), fit.mptr<T>(), batch, segments);
         });
         throw_bpoly_err(err, gram.device);
@@ -313,7 +313,7 @@ void bind_kernels(nb::module_& m) {
         if (inc.device != DeviceKind::CUDA) throw nb::value_error("increments must be on CUDA");
         ArrayView fit = extract_output(fit_obj, "fit", inc, {batch, 2});
         int err = dispatch_dtype(inc.dtype, [&]<typename T>() {
-            return run_cuda_op(inc.torch_device, cuda_api().branched_sig_kernel_poly_scale_linear.get<T>(),
+            return run_cuda_op(inc.torch_device, cuda_api().branched_sig_kernel_polynomial_scale_linear.get<T>(),
                 inc.cptr<T>(), fit.mptr<T>(), batch, segments, dimension);
         });
         throw_bpoly_err(err, inc.device);
@@ -331,7 +331,7 @@ void bind_kernels(nb::module_& m) {
             T* st_ptr = state_obj.is_none() ? nullptr : state.mptr<T>();
             return run_batched<T>(gram, n_jobs,
                 FnPair{::branched_sig_kernel_polynomial_f, ::branched_sig_kernel_polynomial_d},
-                cuda_api().branched_sig_kernel_poly,
+                cuda_api().branched_sig_kernel_polynomial,
                 gram.cptr<T>(), out.mptr<T>(), st_ptr, batch, dimension, length1, length2, return_grid);
         });
         throw_bpoly_err(err, gram.device);
@@ -353,7 +353,7 @@ void bind_kernels(nb::module_& m) {
             const T* st_ptr = state_obj.is_none() ? nullptr : state.cptr<T>();
             return run_batched<T>(gram, n_jobs,
                 FnPair{::branched_sig_kernel_polynomial_backprop_f, ::branched_sig_kernel_polynomial_backprop_d},
-                cuda_api().branched_sig_kernel_poly_backprop,
+                cuda_api().branched_sig_kernel_polynomial_backprop,
                 gram.cptr<T>(), grad.mptr<T>(), derivs.cptr<T>(), st_ptr, batch, dimension, length1, length2,
                 return_grid);
         });
@@ -428,7 +428,7 @@ void bind_kernels(nb::module_& m) {
         int err = dispatch_dtype(gen.dtype, [&]<typename T>() {
             return run_batched<T>(gen, n_jobs,
                 FnPair{::branched_sig_kernel_polynomial_corrected_scale_f, ::branched_sig_kernel_polynomial_corrected_scale_d},
-                cuda_api().branched_sig_kernel_poly_corrected_scale,
+                cuda_api().branched_sig_kernel_polynomial_corrected_scale,
                 gen.cptr<T>(), fit.mptr<T>(), batch, segments, dimension, levels, order);
         });
         throw_bpoly_err(err, gen.device);
@@ -446,7 +446,7 @@ void bind_kernels(nb::module_& m) {
         int err = dispatch_dtype(gen1.dtype, [&]<typename T>() {
             return run_batched<T>(gen1, n_jobs,
                 FnPair{::branched_sig_kernel_polynomial_corrected_f, ::branched_sig_kernel_polynomial_corrected_d},
-                cuda_api().branched_sig_kernel_poly_corrected,
+                cuda_api().branched_sig_kernel_polynomial_corrected,
                 gen1.cptr<T>(), gen2.cptr<T>(), out.mptr<T>(), batch, dimension, levels, segments1,
                 segments2, order, return_grid);
         });
@@ -478,7 +478,7 @@ void bind_kernels(nb::module_& m) {
             T* p2_ptr = pull2_obj.is_none() ? nullptr : pull2.mptr<T>();
             return run_batched<T>(gen1, n_jobs,
                 FnPair{::branched_sig_kernel_polynomial_corrected_backprop_f, ::branched_sig_kernel_polynomial_corrected_backprop_d},
-                cuda_api().branched_sig_kernel_poly_corrected_backprop,
+                cuda_api().branched_sig_kernel_polynomial_corrected_backprop,
                 gen1.cptr<T>(), gen2.cptr<T>(), derivs.cptr<T>(), g1_ptr, g2_ptr, p1_ptr, p2_ptr, batch,
                 dimension, levels, segments1, segments2, order, return_grid);
         });
