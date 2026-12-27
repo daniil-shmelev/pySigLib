@@ -163,6 +163,7 @@ def branched_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term : bool = False,
+        stream : bool = False,
         correction = None,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
@@ -193,6 +194,9 @@ def branched_sig(
     :param scalar_term: If True, the output includes the leading constant 1 at index 0
         (the empty-word term). If False (default), this leading element is stripped from the output.
     :type scalar_term: bool
+    :param stream: If True, returns the branched signature of every prefix of the path, as in :func:`sig`, with shape
+        ``(*batch_shape, length - 1, bsig_len)``.
+    :type stream: bool
     :param correction: Optional per-segment correction of level
         :math:`\\geq 2` added to the path increment on each path
         segment. The level-1 part of the local lift is the segment's
@@ -226,6 +230,7 @@ def branched_sig(
     :param n_jobs: Number of parallel threads for batch processing.
     :type n_jobs: int
     :return: Branched signature array of shape ``(bsig_len,)`` or ``(..., bsig_len)``.
+        With ``stream=True``, one branched signature per segment.
 
     Example usage:
     ----------------
@@ -263,6 +268,7 @@ def branched_sig(
     check_type(lead_lag, "lead_lag", bool)
     check_type(end_time, "end_time", float)
     check_type(planar, "planar", bool)
+    check_type(stream, "stream", bool)
     check_non_neg(degree, "degree")
     check_n_jobs(n_jobs)
 
@@ -271,9 +277,9 @@ def branched_sig(
     dimension = data.data_dimension
     aug_dimension = data.dimension
     bsig_len = branched_sig_length(aug_dimension, degree, planar=planar, scalar_term=scalar_term)
-    result = SigOutputHandler(data, bsig_len)
+    result = SigOutputHandler(data, bsig_len, stream)
 
-    if data.batch_size == 0:
+    if result.empty:
         return result.data
 
     if data.device == "cpu":
@@ -282,7 +288,7 @@ def branched_sig(
             dimension, data.data_length, degree, n_jobs,
             data.time_aug, data.lead_lag, data.end_time, planar, scalar_term,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride)
+            correction_data.batch_stride, correction_data.segment_stride, stream)
     else:
         err_code = call_cuda(
             CUSIG_BRANCHED_SIG[data.dtype], data.torch_device,
@@ -290,7 +296,7 @@ def branched_sig(
             dimension, data.data_length, degree,
             data.time_aug, data.lead_lag, data.end_time, planar, scalar_term,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride)
+            correction_data.batch_stride, correction_data.segment_stride, stream)
     if err_code:
         raise RuntimeError(
             "Error in pysiglib.branched_sig: "

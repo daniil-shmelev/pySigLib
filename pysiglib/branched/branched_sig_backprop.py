@@ -28,7 +28,7 @@ from ..load_siglib import (
 )
 from .._core.data_handlers import (
     PathInputHandler, PathOutputHandler, MultipleSigInputHandler,
-    SigOutputHandler, CorrectionInputHandler, check_handlers_compatible, call_cuda,
+    SigOutputHandler, CorrectionInputHandler, _infer_stream, call_cuda,
 )
 from .branched_sig import branched_sig_length, _infer_branched_scalar_term
 
@@ -55,7 +55,7 @@ def branched_sig_backprop(
 
     :param path: Input path, shape ``(length, dimension)`` or ``(batch, length, dimension)``.
     :type path: numpy.ndarray | torch.Tensor
-    :param bsig: Forward branched signature output.
+    :param bsig: Forward branched signature output, computed with or without ``stream=True``.
     :type bsig: numpy.ndarray | torch.Tensor
     :param bsig_derivs: Upstream derivatives w.r.t. the branched signature.
     :type bsig_derivs: numpy.ndarray | torch.Tensor
@@ -128,7 +128,7 @@ def branched_sig_backprop(
     bsig_len = branched_sig_length(aug_dimension, degree, planar=planar, scalar_term=scalar_term)
     sig_data = MultipleSigInputHandler(
         [bsig, bsig_derivs], bsig_len, ["bsig", "bsig_derivs"], allow_scalar_strip=True)
-    check_handlers_compatible(path_data, sig_data, "path and bsig")
+    stream = _infer_stream(path_data, sig_data, "path and bsig")
     result = PathOutputHandler(path_data.data_length, path_data.data_dimension, path_data)
 
     if path_data.batch_size == 0:
@@ -141,7 +141,7 @@ def branched_sig_backprop(
             path_data.batch_size, dimension, path_data.data_length, degree, n_jobs,
             path_data.time_aug, path_data.lead_lag, path_data.end_time, planar, scalar_term,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride)
+            correction_data.batch_stride, correction_data.segment_stride, stream)
     else:
         err_code = call_cuda(
             CUSIG_BRANCHED_SIG_BACKPROP[path_data.dtype], path_data.torch_device,
@@ -150,7 +150,7 @@ def branched_sig_backprop(
             path_data.batch_size, dimension, path_data.data_length, degree,
             path_data.time_aug, path_data.lead_lag, path_data.end_time, planar, scalar_term,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride)
+            correction_data.batch_stride, correction_data.segment_stride, stream)
     if err_code:
         raise RuntimeError(
             "Error in pysiglib.branched_sig_backprop: "

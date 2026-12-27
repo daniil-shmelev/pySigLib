@@ -32,8 +32,8 @@ from ._common import _require_first_order
 
 class Sig(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, path, correction, degree, time_aug, lead_lag, end_time, scalar_term, n_jobs, method, ps_split):
-        sig_ = sig_forward(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,
+    def forward(ctx, path, correction, degree, time_aug, lead_lag, end_time, scalar_term, stream, n_jobs, method, ps_split):
+        sig_ = sig_forward(path, degree, scalar_term=scalar_term, stream=stream, time_aug=time_aug, lead_lag=lead_lag,
                            end_time=end_time, correction=correction, n_jobs=n_jobs, method=method,
                            ps_split=ps_split)
 
@@ -58,7 +58,7 @@ class Sig(torch.autograd.Function):
         grad = sig_backprop(path, sig_, grad_output, ctx.degree, time_aug=ctx.time_aug, lead_lag=ctx.lead_lag,
                             end_time=ctx.end_time, correction=correction, n_jobs=ctx.n_jobs, method=ctx.method,
                             ps_split=ctx.ps_split)
-        return grad, None, None, None, None, None, None, None, None, None
+        return grad, None, None, None, None, None, None, None, None, None, None
 
 
 def sig(
@@ -69,18 +69,19 @@ def sig(
         lead_lag: bool = False,
         end_time: float = 1.,
         scalar_term: bool = False,
+        stream: bool = False,
         correction=None,
         method="auto",
         ps_split=None,
         n_jobs: int = 1
 ) -> Union[np.ndarray, torch.Tensor]:
     if not isinstance(path, torch.Tensor):
-        return sig_forward(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,
+        return sig_forward(path, degree, scalar_term=scalar_term, stream=stream, time_aug=time_aug, lead_lag=lead_lag,
                            end_time=end_time, correction=correction, n_jobs=n_jobs,
                            method=method, ps_split=ps_split)
     if torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
         raise NotImplementedError("Signature computation does not support forward-mode automatic differentiation")
-    return Sig.apply(path, correction, degree, time_aug, lead_lag, end_time, scalar_term, n_jobs, method, ps_split)
+    return Sig.apply(path, correction, degree, time_aug, lead_lag, end_time, scalar_term, stream, n_jobs, method, ps_split)
 
 
 sig.__doc__ = sig_forward.__doc__

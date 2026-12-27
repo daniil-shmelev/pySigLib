@@ -132,9 +132,12 @@ def sig_combine(
             + err_msg(err_code, result.device))
     return result.data
 
-def _check_sig_method(method, ps_split, degree):
+def _check_sig_method(method, ps_split, degree, stream=False):
+    check_type(stream, "stream", bool)
     if method not in ("horner", "ps", "auto"):
         raise ValueError("method must be 'horner', 'ps', or 'auto'")
+    if stream and method == "ps":
+        raise ValueError("stream=True is not supported with the 'ps' signature method")
     if ps_split is None:
         return {"horner": 0, "ps": 1, "auto": 2}[method], 0
     if method != "ps":
@@ -155,6 +158,7 @@ def sig(
         lead_lag : bool = False,
         end_time : float = 1.,
         scalar_term : bool = False,
+        stream : bool = False,
         correction = None,
         method = "auto",
         ps_split = None,
@@ -195,6 +199,12 @@ def sig(
     :param scalar_term: If True, the output includes the leading constant 1 at index 0
         (the empty-word term). If False (default), this leading element is stripped from the output.
     :type scalar_term: bool
+    :param stream: If True, returns the signature of every prefix of the path instead of only the full path.
+        The output has shape ``(*batch_shape, length - 1, sig_length)``, where entry ``t`` is the signature
+        of the first ``t + 2`` points. With ``lead_lag=True`` there is one entry per segment of the transformed path,
+        ``2 * (length - 1)`` in total. Cannot be combined with ``method="ps"``.
+        For points that arrive over time, use :class:`SigStream` instead.
+    :type stream: bool
     :param correction: Optional per-segment correction of level
         :math:`\\geq 2` added to each path increment before exponentiation.
         The level-1 part of the local
@@ -227,7 +237,7 @@ def sig(
         If set to -1, all available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs)
         threads are used. For example if n_jobs = -2, all threads but one are used.
     :type n_jobs: int
-    :return: Truncated signature, or a batch of truncated signatures.
+    :return: Truncated signature, or a batch of truncated signatures. With ``stream=True``, one signature per segment.
     :rtype: numpy.ndarray | torch.Tensor
 
     .. note::
@@ -264,6 +274,16 @@ def sig(
         )
         print(sigs)
 
+    .. code-block:: python
+
+        # Signatures of every prefix of the path
+        import torch
+        import pysiglib
+
+        path = torch.rand((10, 100, 5))
+        sigs = pysiglib.sig(path, degree=4, stream=True)
+        print(sigs.shape)  # (10, 99, 780)
+
     Ito-lifted signature of a sampled Brownian path. For Brownian motion
     with instantaneous covariance :math:`\\Sigma`, setting the level-2
     correction to :math:`c^{(2)}_{ij} = -\\frac{1}{2}\\Sigma_{ij}\\,\\Delta t` per segment
@@ -297,15 +317,15 @@ def sig(
     check_type(end_time, "end_time", float)
 
     check_n_jobs(n_jobs)
-    method_code, ps_split = _check_sig_method(method, ps_split, degree)
+    method_code, ps_split = _check_sig_method(method, ps_split, degree, stream)
     if isinstance(path, torch.Tensor) and torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
         raise NotImplementedError("Signature computation does not support forward-mode automatic differentiation")
     data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
     correction_data = CorrectionInputHandler(correction, data, degree)
     sig_len = sig_length(data.dimension, degree, scalar_term=scalar_term)
-    result = SigOutputHandler(data, sig_len)
+    result = SigOutputHandler(data, sig_len, stream)
 
-    if data.batch_size == 0:
+    if result.empty:
         return result.data
 
     if data.device == "cpu":
@@ -314,7 +334,7 @@ def sig(
             data.data_dimension, data.data_length, degree,
             data.time_aug, data.lead_lag, data.end_time, scalar_term, n_jobs,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
+            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split, stream)
     else:
         err_code = call_cuda(
             CUSIG_SIGNATURE[data.dtype], data.torch_device,
@@ -322,21 +342,25 @@ def sig(
             data.data_dimension, data.data_length, degree,
             data.time_aug, data.lead_lag, data.end_time, scalar_term,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
+            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split, stream)
     if err_code:
         raise RuntimeError(
             "Error in pysiglib.sig: " + err_msg(err_code, result.device))
 
-    if should_check_cuda_warnings(result.data):
-        if isinstance(result.data, np.ndarray):
-            has_bad = not np.isfinite(result.data).all()
-        elif result.data.is_cuda:
-            bounds = torch.stack(torch.aminmax(result.data)).tolist() if result.data.numel() else ()
+    checked = result.data
+    if stream and degree > 1 and data.dimension > 1:
+        # Rows accumulate, so a non-finite value persists to the last row.
+        checked = checked[..., -1, :]
+    if should_check_cuda_warnings(checked):
+        if isinstance(checked, np.ndarray):
+            has_bad = not np.isfinite(checked).all()
+        elif checked.is_cuda:
+            bounds = torch.stack(torch.aminmax(checked)).tolist() if checked.numel() else ()
             has_bad = not all(math.isfinite(value) for value in bounds)
-        elif result.data.device.type == "cpu":
-            has_bad = not np.isfinite(result.data.detach().numpy()).all()
+        elif checked.device.type == "cpu":
+            has_bad = not np.isfinite(checked.detach().numpy()).all()
         else:
-            has_bad = torch.isnan(result.data).any().item() or torch.isinf(result.data).any().item()
+            has_bad = torch.isnan(checked).any().item() or torch.isinf(checked).any().item()
         if has_bad:
             warnings.warn(
                 "sig produced NaN or Inf values. This is typically caused by paths "

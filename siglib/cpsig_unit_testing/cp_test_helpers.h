@@ -102,12 +102,15 @@ void check_result(FN f, std::vector<T>& path, std::vector<T>& true_, Args... arg
         if constexpr (std::is_invocable_v<FN, T*, T*, Args...>) {
             return f(path.data(), out.data(), args...);
         }
+        else if constexpr (std::is_invocable_v<FN, T*, T*, Args..., bool>) {
+            return f(path.data(), out.data(), args..., false);
+        }
         else if constexpr (std::is_invocable_v<FN, T*, T*, Args..., const T*, uint64_t>) {
             return f(path.data(), out.data(), args..., static_cast<const T*>(nullptr), static_cast<uint64_t>(0));
         }
         else {
             return f(path.data(), out.data(), args..., static_cast<const T*>(nullptr),
-                static_cast<uint64_t>(0), static_cast<uint64_t>(0), static_cast<uint64_t>(0), 0, 0);
+                static_cast<uint64_t>(0), static_cast<uint64_t>(0), static_cast<uint64_t>(0), 0, 0, false);
         }
     };
 

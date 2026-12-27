@@ -23,7 +23,7 @@ from .._core.error_codes import err_msg
 from .._core.data_handlers import (
     PathInputHandler, SigOutputHandler, PathOutputHandler,
     MultipleSigInputHandler, CorrectionInputHandler,
-    check_handlers_compatible, call_cuda,
+    _infer_stream, call_cuda,
 )
 from ..load_siglib import (
     CPSIG_SIG_BACKPROP,
@@ -162,7 +162,7 @@ def sig_backprop(
         For a single path, this must be of shape ``(length, dimension)``. For a batch of paths, this must
         be of shape ``(batch_size, length, dimension)``.
     :type path: numpy.ndarray | torch.Tensor
-    :param sig: Signature(s) of the path or batch of paths.
+    :param sig: Signature(s) of the path or batch of paths, computed with or without ``stream=True``.
     :type sig: numpy.ndarray | torch.Tensor
     :param sig_derivs: Derivatives of the scalar function :math:`F` with respect to the signature(s),
         :math:`\\partial F / \\partial S(x)`. This must be an array of the same shape as the
@@ -233,7 +233,6 @@ def sig_backprop(
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
     check_type(end_time, "end_time", float)
-    method_code, ps_split = _check_sig_method(method, ps_split, degree)
     check_n_jobs(n_jobs)
 
     path_data = PathInputHandler(path, time_aug, lead_lag, end_time, "path")
@@ -243,7 +242,8 @@ def sig_backprop(
     sig_data = MultipleSigInputHandler(
         [sig, sig_derivs], sig_len, ["sig", "sig_derivs"], allow_scalar_strip=True)
 
-    check_handlers_compatible(path_data, sig_data, "path, sig and sig_derivs")
+    stream = _infer_stream(path_data, sig_data, "path, sig and sig_derivs")
+    method_code, ps_split = _check_sig_method(method, ps_split, degree, stream)
 
     result = PathOutputHandler(path_data.data_length, path_data.data_dimension, path_data)
 
@@ -257,7 +257,7 @@ def sig_backprop(
             path_data.batch_size, path_data.data_dimension, path_data.data_length,
             degree, path_data.time_aug, path_data.lead_lag, path_data.end_time, scalar_term, n_jobs,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
+            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split, stream)
     else:
         err_code = call_cuda(
             CUSIG_SIG_BACKPROP[path_data.dtype], path_data.torch_device,
@@ -266,7 +266,7 @@ def sig_backprop(
             path_data.batch_size, path_data.data_dimension, path_data.data_length,
             degree, path_data.time_aug, path_data.lead_lag, path_data.end_time, scalar_term,
             correction_data.data_ptr, correction_data.length,
-            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split)
+            correction_data.batch_stride, correction_data.segment_stride, method_code, ps_split, stream)
     if err_code:
         raise RuntimeError(
             "Error in pysiglib.sig_backprop: "

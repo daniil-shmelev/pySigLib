@@ -458,11 +458,13 @@ extern "C" {
 	* @param correction_segment_stride Stride between correction segments, in elements; zero broadcasts.
 	* @param method 0 for standard evaluation, 1 for prefix-suffix, or 2 for automatic selection.
 	* @param ps_split With `method=1`, pass a prefix length from 1 to `degree`, or zero to select the split automatically. All other methods require zero.
+	* @param stream If true, write one row per segment instead of only the final result, `(lead_lag ? 2 : 1) * (length - 1)` rows for each path.
+	*				Row `t` is the result for the first `t + 2` points (default = false).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int signature_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0) noexcept;
+	[[nodiscard]] CUSIG_API int signature_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0, bool stream = false) noexcept;
 	/** @copydoc signature_cuda_f */
-	[[nodiscard]] CUSIG_API int signature_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0) noexcept;
+	[[nodiscard]] CUSIG_API int signature_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0, bool stream = false) noexcept;
 	/** @} */
 
 	/** @defgroup sig_backprop_cuda_functions Signature backpropagation CUDA functions
@@ -490,11 +492,12 @@ extern "C" {
 	* @param correction_segment_stride Stride between correction segments, in elements; zero broadcasts.
 	* @param method 0 for standard evaluation, 1 for prefix-suffix, or 2 for automatic selection.
 	* @param ps_split With `method=1`, pass a prefix length from 1 to `degree`, or zero to select the split automatically. All other methods require zero.
+	* @param stream If true, the signatures and their derivatives hold one row per segment, laid out as `signature_cuda` writes them (default = false).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int sig_backprop_cuda_f(const float* path, float* out, const float* sig_derivs, const float* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0) noexcept;
+	[[nodiscard]] CUSIG_API int sig_backprop_cuda_f(const float* path, float* out, const float* sig_derivs, const float* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0, bool stream = false) noexcept;
 	/** @copydoc sig_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int sig_backprop_cuda_d(const double* path, double* out, const double* sig_derivs, const double* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0) noexcept;
+	[[nodiscard]] CUSIG_API int sig_backprop_cuda_d(const double* path, double* out, const double* sig_derivs, const double* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0, bool stream = false) noexcept;
 	/** @} */
 
 	/** @defgroup sig_combine_cuda_functions Signature combine CUDA functions
@@ -748,13 +751,15 @@ extern "C" {
 	* @param length Number of points in each input path.
 	* @param dimension Dimension of the input path before transformations requested by this call.
 	* @param degree Truncation degree.
+	* @param stream If true, write one row per segment instead of only the final result, `length - 1` rows for each path.
+	*				Row `t` is the result for the first `t + 2` points (default = false).
 	* @return Status code (0 = success).
 	*/
 	[[nodiscard]] CUSIG_API int log_sig_from_path_cuda_f(const float* path, float* out,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree) noexcept;
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, bool stream = false) noexcept;
 	/** @copydoc log_sig_from_path_cuda_f */
 	[[nodiscard]] CUSIG_API int log_sig_from_path_cuda_d(const double* path, double* out,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree) noexcept;
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, bool stream = false) noexcept;
 
 	/**
 	* @brief Backpropagates through direct BCH path computation. Prepare method 3 first.
@@ -765,13 +770,14 @@ extern "C" {
 	* @param length Number of points in each input path.
 	* @param dimension Dimension of the input path before transformations requested by this call.
 	* @param degree Truncation degree.
+	* @param stream If true, the derivatives hold one row per segment, laid out as `log_sig_from_path_cuda` writes them (default = false).
 	* @return Status code (0 = success).
 	*/
 	[[nodiscard]] CUSIG_API int log_sig_from_path_backprop_cuda_f(const float* d_out, float* d_path, const float* path,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree) noexcept;
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, bool stream = false) noexcept;
 	/** @copydoc log_sig_from_path_backprop_cuda_f */
 	[[nodiscard]] CUSIG_API int log_sig_from_path_backprop_cuda_d(const double* d_out, double* d_path, const double* path,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree) noexcept;
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, bool stream = false) noexcept;
 	/** @} */
 
 	/** @defgroup clear_cache_cuda_functions Clear cache CUDA functions
@@ -914,11 +920,13 @@ extern "C" {
 	* @param correction_len Number of coefficients per correction row.
 	* @param correction_batch_stride Stride between correction batch items, in elements; zero broadcasts.
 	* @param correction_segment_stride Stride between correction segments, in elements; zero broadcasts.
+	* @param stream If true, write one row per segment instead of only the final result, `(lead_lag ? 2 : 1) * (length - 1)` rows for each path.
+	*				Row `t` is the result for the first `t + 2` points (default = false).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool planar = false, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool planar = false, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, bool stream = false) noexcept;
 	/** @copydoc branched_sig_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool planar = false, bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool planar = false, bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, bool stream = false) noexcept;
 
 	/**
 	* @brief Combines branched signatures using the prepared coproduct.
@@ -973,11 +981,12 @@ extern "C" {
 	* @param correction_len Number of coefficients per correction row.
 	* @param correction_batch_stride Stride between correction batch items, in elements; zero broadcasts.
 	* @param correction_segment_stride Stride between correction segments, in elements; zero broadcasts.
+	* @param stream If true, the signatures and their derivatives hold one row per segment, laid out as `branched_sig_cuda` writes them (default = false).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_sig_backprop_cuda_f(const float* path, float* out, const float* bsig_derivs, const float* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool planar = false, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_backprop_cuda_f(const float* path, float* out, const float* bsig_derivs, const float* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, float end_time = 1.f, bool planar = false, bool scalar_term = true, const float* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, bool stream = false) noexcept;
 	/** @copydoc branched_sig_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_sig_backprop_cuda_d(const double* path, double* out, const double* bsig_derivs, const double* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool planar = false, bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0) noexcept;
+	[[nodiscard]] CUSIG_API int branched_sig_backprop_cuda_d(const double* path, double* out, const double* bsig_derivs, const double* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool planar = false, bool scalar_term = true, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, bool stream = false) noexcept;
 	/** @} */
 
 	/** @defgroup branched_log_sig_cuda_functions Branched log signature CUDA functions
@@ -1034,11 +1043,13 @@ extern "C" {
 	* @param length Number of points in each input path.
 	* @param dimension Dimension of the input path before transformations requested by this call.
 	* @param max_nodes Maximum number of nodes in the branched basis.
+	* @param stream If true, write one row per segment instead of only the final result, `length - 1` rows for each path.
+	*				Row `t` is the result for the first `t + 2` points (default = false).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, bool stream = false) noexcept;
 	/** @copydoc branched_log_sig_from_path_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, bool stream = false) noexcept;
 
 	/**
 	* @brief Backpropagates through direct planar MKW BCH path computation.
@@ -1049,11 +1060,12 @@ extern "C" {
 	* @param length Number of points in each input path.
 	* @param dimension Dimension of the input path before transformations requested by this call.
 	* @param max_nodes Maximum number of nodes in the branched basis.
+	* @param stream If true, the derivatives hold one row per segment, laid out as `branched_log_sig_from_path_cuda` writes them (default = false).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_f(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, bool stream = false) noexcept;
 	/** @copydoc branched_log_sig_from_path_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes) noexcept;
+	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, bool stream = false) noexcept;
 
 	/**
 	* @brief Append or prepend a linear segment to planar method-2/3 log coordinates on CUDA.

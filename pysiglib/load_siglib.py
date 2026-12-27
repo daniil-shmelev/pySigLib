@@ -231,12 +231,12 @@ CPSIG_LOG_SIG_COMBINE = _bind_float_pair(
 
 CPSIG_LOG_SIG_FROM_PATH = _bind_float_pair(
     CPSIG, "log_sig_from_path",
-    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int),
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int, c_bool),
 )
 
 CPSIG_LOG_SIG_FROM_PATH_BACKPROP = _bind_float_pair(
     CPSIG, "log_sig_from_path_backprop",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int),
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int, c_bool),
 )
 
 CPSIG_LOG_SIG_COMBINE_BACKPROP = _bind_float_pair(
@@ -282,13 +282,13 @@ CPSIG_SIG_COEF_BACKPROP = _bind_float_pair(
 CPSIG_SIGNATURE = _bind_float_pair(
     CPSIG, "signature",
     lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_bool, T,
-               c_bool, c_int, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64),
+               c_bool, c_int, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64, c_bool),
 )
 
 CPSIG_SIG_BACKPROP = _bind_float_pair(
     CPSIG, "sig_backprop",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64,
-               c_bool, c_bool, T, c_bool, c_int, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64),
+               c_bool, c_bool, T, c_bool, c_int, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64, c_bool),
 )
 
 CPSIG_SIG_TO_LOG_SIG = _bind_float_pair(
@@ -398,7 +398,7 @@ CPSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP = _bind_float_pair(
 CPSIG_BRANCHED_SIG = _bind_float_pair(
     CPSIG, "branched_sig",
     lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int, c_bool, c_bool, T,
-               c_bool, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64),
+               c_bool, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CPSIG_BRANCHED_SIG_COEF = _bind_float_pair(
@@ -443,12 +443,12 @@ CPSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP = _bind_float_pair(
 
 CPSIG_BRANCHED_LOG_SIG_FROM_PATH = _bind_float_pair(
     CPSIG, "branched_log_sig_from_path",
-    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int),
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int, c_bool),
 )
 
 CPSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP = _bind_float_pair(
     CPSIG, "branched_log_sig_from_path_backprop",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int),
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int, c_bool),
 )
 
 CPSIG_BRANCHED_SIG_COMBINE_BACKPROP = _bind_float_pair(
@@ -460,7 +460,7 @@ CPSIG_BRANCHED_SIG_COMBINE_BACKPROP = _bind_float_pair(
 CPSIG_BRANCHED_SIG_BACKPROP = _bind_float_pair(
     CPSIG, "branched_sig_backprop",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_int,
-               c_bool, c_bool, T, c_bool, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64),
+               c_bool, c_bool, T, c_bool, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CPSIG_LINEAR_SIG = _bind_float_pair(
@@ -510,12 +510,12 @@ CUSIG_LOG_SIG_COMBINE = _bind_float_pair(
 
 CUSIG_LOG_SIG_FROM_PATH = _bind_float_pair(
     CUSIG, "log_sig_from_path_cuda",
-    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64),
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CUSIG_LOG_SIG_FROM_PATH_BACKPROP = _bind_float_pair(
     CUSIG, "log_sig_from_path_backprop_cuda",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64),
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CUSIG_LOG_SIG_COMBINE_BACKPROP = _bind_float_pair(
@@ -560,13 +560,13 @@ CUSIG_SIG_COEF_BACKPROP = _bind_float_pair(
 CUSIG_SIGNATURE = _bind_float_pair(
     CUSIG, "signature_cuda",
     lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_bool, T,
-               c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64),
+               c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64, c_bool),
 )
 
 CUSIG_SIG_BACKPROP = _bind_float_pair(
     CUSIG, "sig_backprop_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64,
-               c_bool, c_bool, T, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64),
+               c_bool, c_bool, T, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_int, c_uint64, c_bool),
 )
 
 CUSIG_SIG_TO_LOG_SIG = _bind_float_pair(
@@ -666,7 +666,7 @@ CUSIG_BRANCHED_SIG_KERNEL_POLY_BACKPROP = _bind_float_pair(
 CUSIG_BRANCHED_SIG = _bind_float_pair(
     CUSIG, "branched_sig_cuda",
     lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool, c_bool, T, c_bool,
-               c_bool, POINTER(T), c_uint64, c_uint64, c_uint64),
+               c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CUSIG_BRANCHED_SIG_COEF = _bind_float_pair(
@@ -709,12 +709,12 @@ CUSIG_BRANCHED_LOG_SIG_JOIN_BACKPROP = _bind_float_pair(
 
 CUSIG_BRANCHED_LOG_SIG_FROM_PATH = _bind_float_pair(
     CUSIG, "branched_log_sig_from_path_cuda",
-    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64),
+    lambda T: (POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP = _bind_float_pair(
     CUSIG, "branched_log_sig_from_path_backprop_cuda",
-    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64),
+    lambda T: (POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CUSIG_BRANCHED_SIG_COMBINE_BACKPROP = _bind_float_pair(
@@ -726,7 +726,7 @@ CUSIG_BRANCHED_SIG_COMBINE_BACKPROP = _bind_float_pair(
 CUSIG_BRANCHED_SIG_BACKPROP = _bind_float_pair(
     CUSIG, "branched_sig_backprop_cuda",
     lambda T: (POINTER(T), POINTER(T), POINTER(T), POINTER(T), c_uint64, c_uint64, c_uint64, c_uint64,
-               c_bool, c_bool, T, c_bool, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64),
+               c_bool, c_bool, T, c_bool, c_bool, POINTER(T), c_uint64, c_uint64, c_uint64, c_bool),
 )
 
 CUSIG_LINEAR_SIG = _bind_float_pair(

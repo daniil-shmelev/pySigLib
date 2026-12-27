@@ -135,20 +135,20 @@ def branched_sig_coef(
 branched_sig_coef.__doc__ = branched_sig_coef_forward.__doc__
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7))
-def _branched_sig(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar):
-    return branched_sig_ffi_call(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar)
+@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7, 8))
+def _branched_sig(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream):
+    return branched_sig_ffi_call(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream)
 
 
-def _branched_sig_fwd(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar):
-    bsig = branched_sig_ffi_call(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar)
+def _branched_sig_fwd(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream):
+    bsig = branched_sig_ffi_call(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream)
     return bsig, (path, bsig, correction)
 
 
-def _branched_sig_bwd(max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, residual, cotangent):
+def _branched_sig_bwd(max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream, residual, cotangent):
     path, bsig, correction = residual
     grad = branched_sig_backprop_ffi_call(
-        path, bsig, cotangent, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar)
+        path, bsig, cotangent, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream)
     return (grad, jnp.zeros_like(correction))
 
 
@@ -164,6 +164,7 @@ def branched_sig(
     end_time: float = 1.0,
     planar: bool = False,
     scalar_term: bool = False,
+    stream: bool = False,
     correction=None,
     n_jobs: int = 1,
 ):
@@ -176,11 +177,12 @@ def branched_sig(
     check_type(lead_lag, "lead_lag", bool)
     check_type(end_time, "end_time", float)
     check_type(planar, "planar", bool)
+    check_type(stream, "stream", bool)
     check_n_jobs(n_jobs)
     correction = _prepare_correction_jax(correction, path, degree, lead_lag)
     ensure_registered()
 
-    result = _branched_sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, planar)
+    result = _branched_sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, planar, stream)
     if not scalar_term:
         result = _strip_scalar(result)
     return result
@@ -317,23 +319,23 @@ def branched_sig_to_log_sig(
 branched_sig_to_log_sig.__doc__ = branched_sig_to_log_sig_forward.__doc__
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
-def _branched_log_sig_from_path(path, dimension, degree, n_jobs):
+@partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
+def _branched_log_sig_from_path(path, dimension, degree, n_jobs, stream):
     return branched_log_sig_from_path_ffi_call(
-        path, dimension, degree, n_jobs)
+        path, dimension, degree, n_jobs, stream)
 
 
-def _branched_log_sig_from_path_fwd(path, dimension, degree, n_jobs):
+def _branched_log_sig_from_path_fwd(path, dimension, degree, n_jobs, stream):
     result = branched_log_sig_from_path_ffi_call(
-        path, dimension, degree, n_jobs)
+        path, dimension, degree, n_jobs, stream)
     return result, (path,)
 
 
 def _branched_log_sig_from_path_bwd(
-        dimension, degree, n_jobs, residual, cotangent):
+        dimension, degree, n_jobs, stream, residual, cotangent):
     path, = residual
     grad = branched_log_sig_from_path_backprop_ffi_call(
-        cotangent, path, dimension, degree, n_jobs)
+        cotangent, path, dimension, degree, n_jobs, stream)
     return (grad,)
 
 
@@ -352,6 +354,7 @@ def branched_log_sig(
     end_time: float = 1.0,
     planar: bool = False,
     scalar_term: bool = False,
+    stream: bool = False,
     method: Optional[int] = None,
     correction=None,
     n_jobs: int = 1,
@@ -359,6 +362,7 @@ def branched_log_sig(
     ensure_registered()
     path = jnp.asarray(path)
     _validate_shape(path)
+    check_type(stream, "stream", bool)
     method = _resolve_branched_log_sig_method(method, planar)
     if method == 3:
         if path.shape[-2] == 0:
@@ -374,10 +378,10 @@ def branched_log_sig(
                 path, time_aug=time_aug, lead_lag=lead_lag,
                 end_time=end_time, n_jobs=n_jobs)
         return _branched_log_sig_from_path(
-            path, path.shape[-1], degree, n_jobs)
+            path, path.shape[-1], degree, n_jobs, stream)
     bsig = branched_sig(
         path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        planar=planar, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs)
+        planar=planar, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs)
     dimension = path.shape[-1]
     return branched_sig_to_log_sig(
         bsig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag,

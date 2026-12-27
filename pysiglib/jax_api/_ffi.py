@@ -426,12 +426,17 @@ def ensure_registered() -> None:
     _REGISTERED = True
 
 
-def _sig_shape(path_shape, degree: int, time_aug: bool, lead_lag: bool) -> tuple[int, ...]:
+def _output_shape(path_shape, out_len, lead_lag, stream) -> tuple[int, ...]:
+    steps = (2 if lead_lag else 1) * max(path_shape[-2] - 1, 0)
+    return (*path_shape[:-2], *((steps,) if stream else ()), out_len)
+
+
+def _sig_shape(path_shape, degree: int, time_aug: bool, lead_lag: bool, stream: bool) -> tuple[int, ...]:
     dimension = path_shape[-1]
     out_len = sig_length(_augmented_dim(dimension, time_aug, lead_lag), degree, scalar_term=True)
     if out_len == 0:
         raise ValueError("Signature length overflow.")
-    return (*path_shape[:-2], out_len)
+    return _output_shape(path_shape, out_len, lead_lag, stream)
 
 
 def _make_ffi_call(op_name, inputs, out_type, call_kwargs, vmap_method="broadcast_all"):
@@ -450,22 +455,22 @@ def _make_ffi_call(op_name, inputs, out_type, call_kwargs, vmap_method="broadcas
 # sig
 # ---------------------------------------------------------------------------
 
-def sig_ffi_call(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split):
+def sig_ffi_call(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream):
     _check_same_dtype(path, correction)
-    out_type = jax.ShapeDtypeStruct(_sig_shape(path.shape, degree, time_aug, lead_lag), path.dtype)
+    out_type = jax.ShapeDtypeStruct(_sig_shape(path.shape, degree, time_aug, lead_lag, stream), path.dtype)
     call_kwargs = dict(degree=np.int64(degree), time_aug=np.bool_(time_aug), lead_lag=np.bool_(lead_lag),
                        end_time=np.float64(end_time), n_jobs=np.int64(n_jobs),
-                       method=np.int32(method), ps_split=np.uint64(ps_split))
+                       method=np.int32(method), ps_split=np.uint64(ps_split), stream=np.bool_(stream))
     return _make_ffi_call("sig", (path, correction), out_type, call_kwargs,
                           vmap_method="sequential" if correction.size else "broadcast_all")
 
 
-def sig_backprop_ffi_call(path, sig_, cotangent, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split):
+def sig_backprop_ffi_call(path, sig_, cotangent, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream):
     _check_same_dtype(path, sig_, cotangent, correction)
     out_type = jax.ShapeDtypeStruct(path.shape, path.dtype)
     call_kwargs = dict(degree=np.int64(degree), time_aug=np.bool_(time_aug), lead_lag=np.bool_(lead_lag),
                        end_time=np.float64(end_time), n_jobs=np.int64(n_jobs),
-                       method=np.int32(method), ps_split=np.uint64(ps_split))
+                       method=np.int32(method), ps_split=np.uint64(ps_split), stream=np.bool_(stream))
     return _make_ffi_call("sig_backprop", (path, sig_, cotangent, correction), out_type, call_kwargs,
                           vmap_method="sequential" if correction.size else "broadcast_all")
 
@@ -806,18 +811,18 @@ def logsig_to_sig_backprop_ffi_call(log_sig_arr, cotangent, dimension, degree, m
 # log_sig_from_path (method=3)
 # ---------------------------------------------------------------------------
 
-def log_sig_from_path_ffi_call(path, dimension, degree, n_jobs):
+def log_sig_from_path_ffi_call(path, dimension, degree, n_jobs, stream):
     _normalize_dtype(path.dtype)
     out_len = log_sig_length(dimension, degree)
-    out_type = jax.ShapeDtypeStruct((*path.shape[:-2], out_len), path.dtype)
-    call_kwargs = dict(dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs))
+    out_type = jax.ShapeDtypeStruct(_output_shape(path.shape, out_len, False, stream), path.dtype)
+    call_kwargs = dict(dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs), stream=np.bool_(stream))
     return _make_ffi_call("log_sig_from_path", (path,), out_type, call_kwargs)
 
 
-def log_sig_from_path_backprop_ffi_call(cotangent, path, dimension, degree, n_jobs):
+def log_sig_from_path_backprop_ffi_call(cotangent, path, dimension, degree, n_jobs, stream):
     _check_same_dtype(cotangent, path)
     out_type = jax.ShapeDtypeStruct(path.shape, path.dtype)
-    call_kwargs = dict(dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs))
+    call_kwargs = dict(dimension=np.int64(dimension), degree=np.int64(degree), n_jobs=np.int64(n_jobs), stream=np.bool_(stream))
     return _make_ffi_call("log_sig_from_path_backprop", (cotangent, path), out_type, call_kwargs)
 
 
@@ -825,30 +830,32 @@ def log_sig_from_path_backprop_ffi_call(cotangent, path, dimension, degree, n_jo
 # branched_sig
 # ---------------------------------------------------------------------------
 
-def _branched_sig_shape(path_shape, dimension, max_nodes, time_aug, lead_lag, planar):
+def _branched_sig_shape(path_shape, dimension, max_nodes, time_aug, lead_lag, planar, stream):
     aug_dim = _augmented_dim(dimension, time_aug, lead_lag)
     out_len = branched_sig_length(aug_dim, max_nodes, scalar_term=True, planar=planar)
     if out_len == 0:
         raise ValueError("Branched signature length overflow.")
-    return (*path_shape[:-2], out_len)
+    return _output_shape(path_shape, out_len, lead_lag, stream)
 
 
-def branched_sig_ffi_call(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar):
+def branched_sig_ffi_call(path, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream):
     _check_same_dtype(path, correction)
     dimension = path.shape[-1]
     out_type = jax.ShapeDtypeStruct(
-        _branched_sig_shape(path.shape, dimension, max_nodes, time_aug, lead_lag, planar), path.dtype)
+        _branched_sig_shape(path.shape, dimension, max_nodes, time_aug, lead_lag, planar, stream), path.dtype)
     call_kwargs = dict(max_nodes=np.int64(max_nodes), time_aug=np.bool_(time_aug), lead_lag=np.bool_(lead_lag),
-                       end_time=np.float64(end_time), n_jobs=np.int64(n_jobs), planar=np.bool_(planar))
+                       end_time=np.float64(end_time), n_jobs=np.int64(n_jobs), planar=np.bool_(planar),
+                       stream=np.bool_(stream))
     return _make_ffi_call("branched_sig", (path, correction), out_type, call_kwargs,
                           vmap_method="sequential" if correction.size else "broadcast_all")
 
 
-def branched_sig_backprop_ffi_call(path, bsig, cotangent, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar):
+def branched_sig_backprop_ffi_call(path, bsig, cotangent, correction, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, stream):
     _check_same_dtype(path, bsig, cotangent, correction)
     out_type = jax.ShapeDtypeStruct(path.shape, path.dtype)
     call_kwargs = dict(max_nodes=np.int64(max_nodes), time_aug=np.bool_(time_aug), lead_lag=np.bool_(lead_lag),
-                       end_time=np.float64(end_time), n_jobs=np.int64(n_jobs), planar=np.bool_(planar))
+                       end_time=np.float64(end_time), n_jobs=np.int64(n_jobs), planar=np.bool_(planar),
+                       stream=np.bool_(stream))
     return _make_ffi_call("branched_sig_backprop", (path, bsig, cotangent, correction), out_type, call_kwargs,
                           vmap_method="sequential" if correction.size else "broadcast_all")
 
@@ -954,26 +961,26 @@ def branched_sig_to_log_sig_backprop_ffi_call(
 
 
 def branched_log_sig_from_path_ffi_call(
-        path, dimension, max_nodes, n_jobs):
+        path, dimension, max_nodes, n_jobs, stream):
     _normalize_dtype(path.dtype)
     out_len = branched_log_sig_length(
         dimension, max_nodes, planar=True)
     out_type = jax.ShapeDtypeStruct(
-        (*path.shape[:-2], out_len), path.dtype)
+        _output_shape(path.shape, out_len, False, stream), path.dtype)
     call_kwargs = dict(
         dimension=np.int64(dimension), max_nodes=np.int64(max_nodes),
-        n_jobs=np.int64(n_jobs))
+        n_jobs=np.int64(n_jobs), stream=np.bool_(stream))
     return _make_ffi_call(
         "branched_log_sig_from_path", (path,), out_type, call_kwargs)
 
 
 def branched_log_sig_from_path_backprop_ffi_call(
-        cotangent, path, dimension, max_nodes, n_jobs):
+        cotangent, path, dimension, max_nodes, n_jobs, stream):
     _check_same_dtype(cotangent, path)
     out_type = jax.ShapeDtypeStruct(path.shape, path.dtype)
     call_kwargs = dict(
         dimension=np.int64(dimension), max_nodes=np.int64(max_nodes),
-        n_jobs=np.int64(n_jobs))
+        n_jobs=np.int64(n_jobs), stream=np.bool_(stream))
     return _make_ffi_call(
         "branched_log_sig_from_path_backprop", (cotangent, path),
         out_type, call_kwargs)

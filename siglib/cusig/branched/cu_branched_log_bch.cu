@@ -533,7 +533,8 @@ void branched_log_sig_from_path_cuda_(
 	uint64_t batch_size,
 	uint64_t length,
 	uint64_t dimension,
-	uint64_t max_nodes
+	uint64_t max_nodes,
+	bool keep_rows
 ) {
 	if (length == 0)
 		throw std::invalid_argument(
@@ -543,9 +544,10 @@ void branched_log_sig_from_path_cuda_(
 	const CuMkwBchDeviceData data = cache.device_data();
 	if (batch_size == 0 || data.m == 0)
 		return;
+	const auto rows = SignatureRows::make(length, false, data.m, true, keep_rows);
 	if (length == 1) {
 		const uint64_t output_elements = checked_mkw_product_(
-			batch_size, data.m, "MKW BCH output size overflow");
+			batch_size, rows.stride(), "MKW BCH output size overflow");
 		CUDA_CHECK(cudaMemsetAsync(
 			out, 0, checked_mkw_product_(output_elements, sizeof(T),
 				"MKW BCH output byte size overflow"),
@@ -565,12 +567,12 @@ void branched_log_sig_from_path_cuda_(
 	threads = std::max(32U, ((threads + 31) / 32) * 32);
 	if (use_shared)
 		cuda_path_reduce<T>(
-			path, out, batch_size, length, dimension, data.m, data.m2,
+			path, out, batch_size, length, dimension, rows, data.m2,
 			threads, shared_size, segment, MkwBchCombine_<T, true>{ data },
 			"CUDA MKW path reduction");
 	else
 		cuda_path_reduce<T>(
-			path, out, batch_size, length, dimension, data.m, data.m2,
+			path, out, batch_size, length, dimension, rows, data.m2,
 			threads, 0, segment, MkwBchCombine_<T, false>{ data },
 			"CUDA MKW path reduction");
 }
@@ -700,6 +702,7 @@ __global__ void branched_log_sig_from_path_backprop_kernel_(
 	T* __restrict__ workspace,
 	uint64_t length,
 	uint64_t dimension,
+	SignatureRows rows,
 	CuMkwBchDeviceData data
 ) {
 	const uint64_t batch_idx = blockIdx.x;
@@ -718,7 +721,7 @@ __global__ void branched_log_sig_from_path_backprop_kernel_(
 
 	const T* path_row = path + batch_idx * length * dimension;
 	T* path_derivs_row = path_derivs + batch_idx * length * dimension;
-	const T* out_derivs_row = out_derivs + batch_idx * data.m;
+	const T* out_derivs_row = out_derivs + batch_idx * rows.stride();
 	T* shared_left = nullptr;
 	T* shared_right = nullptr;
 	if constexpr (Shared) {
@@ -775,11 +778,12 @@ __global__ void branched_log_sig_from_path_backprop_kernel_(
 	}
 
 	for (uint64_t k = tid; k < data.m; k += stride)
-		accumulated_derivs[k] = out_derivs_row[k];
+		accumulated_derivs[k] = T(0);
 	__syncthreads();
 	for (uint64_t segment_offset = 0;
 		segment_offset + 1 < segment_count; ++segment_offset) {
 		const uint64_t segment = segment_count - segment_offset - 1;
+		rows.add(out_derivs_row, accumulated_derivs, segment, tid, stride);
 		const T* left = path_row + segment * dimension;
 		const T* right = left + dimension;
 		if constexpr (SaveStates) {
@@ -861,6 +865,8 @@ __global__ void branched_log_sig_from_path_backprop_kernel_(
 		}
 	}
 
+	rows.add(out_derivs_row, accumulated_derivs, 0, tid, stride);
+	__syncthreads();
 	add_mkw_segment_vjp_(
 		path_row, path_row + dimension, accumulated_derivs,
 		static_cast<const T*>(nullptr),
@@ -880,6 +886,7 @@ void launch_mkw_backward_(
 	uint64_t dimension,
 	unsigned int threads,
 	size_t shared_size,
+	const SignatureRows& rows,
 	const CuMkwBchDeviceData& data
 ) {
 	const cudaStream_t stream = cusig_active_stream();
@@ -888,28 +895,28 @@ void launch_mkw_backward_(
 			T, true, SaveStates, true, Shared><<<
 				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
-					length, dimension, data);
+					length, dimension, rows, data);
 	}
 	else if (sparse_forward) {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, true, SaveStates, false, Shared><<<
 				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
-					length, dimension, data);
+					length, dimension, rows, data);
 	}
 	else if (sparse_reverse) {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, false, SaveStates, true, Shared><<<
 				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
-					length, dimension, data);
+					length, dimension, rows, data);
 	}
 	else {
 		branched_log_sig_from_path_backprop_kernel_<
 			T, false, SaveStates, false, Shared><<<
 				static_cast<unsigned int>(batch), threads, shared_size, stream>>>(
 					out_derivs, path_derivs, path, workspace,
-					length, dimension, data);
+					length, dimension, rows, data);
 	}
 }
 
@@ -921,7 +928,8 @@ void branched_log_sig_from_path_backprop_cuda_(
 	uint64_t batch_size,
 	uint64_t length,
 	uint64_t dimension,
-	uint64_t max_nodes
+	uint64_t max_nodes,
+	bool keep_rows
 ) {
 	if (length == 0)
 		throw std::invalid_argument(
@@ -935,8 +943,9 @@ void branched_log_sig_from_path_backprop_cuda_(
 		length, dimension, "MKW BCH path stride overflow");
 	const uint64_t path_elements = checked_mkw_product_(
 		batch_size, path_stride, "MKW BCH path gradient size overflow");
+	const auto rows = SignatureRows::make(length, false, data.m, true, keep_rows);
 	checked_mkw_product_(
-		batch_size, data.m, "MKW BCH output derivative size overflow");
+		batch_size, rows.stride(), "MKW BCH output derivative size overflow");
 	const cudaStream_t stream = cusig_active_stream();
 	if (length == 1 || data.m == 0) {
 		if (path_elements != 0) {
@@ -1003,32 +1012,32 @@ void branched_log_sig_from_path_backprop_cuda_(
 	for (uint64_t offset = 0; offset < batch_size; offset += chunk_size) {
 		const uint64_t current_batch = std::min(
 			chunk_size, batch_size - offset);
-		const T* chunk_out_derivs = out_derivs + offset * data.m;
+		const T* chunk_out_derivs = out_derivs + offset * rows.stride();
 		T* chunk_path_derivs = path_derivs + offset * path_stride;
 		const T* chunk_path = path + offset * path_stride;
 		if (save_states && shared) {
 			launch_mkw_backward_<T, true, true>(
 				sparse_forward, sparse_reverse, chunk_out_derivs,
 				chunk_path_derivs, chunk_path, workspace.get(), current_batch,
-				length, dimension, threads, shared_size, data);
+				length, dimension, threads, shared_size, rows, data);
 		}
 		else if (save_states) {
 			launch_mkw_backward_<T, true, false>(
 				sparse_forward, sparse_reverse, chunk_out_derivs,
 				chunk_path_derivs, chunk_path, workspace.get(), current_batch,
-				length, dimension, threads, 0, data);
+				length, dimension, threads, 0, rows, data);
 		}
 		else if (shared) {
 			launch_mkw_backward_<T, false, true>(
 				sparse_forward, sparse_reverse, chunk_out_derivs,
 				chunk_path_derivs, chunk_path, workspace.get(), current_batch,
-				length, dimension, threads, shared_size, data);
+				length, dimension, threads, shared_size, rows, data);
 		}
 		else {
 			launch_mkw_backward_<T, false, false>(
 				sparse_forward, sparse_reverse, chunk_out_derivs,
 				chunk_path_derivs, chunk_path, workspace.get(), current_batch,
-				length, dimension, threads, 0, data);
+				length, dimension, threads, 0, rows, data);
 		}
 		check_cuda_kernel_launch();
 	}
@@ -1163,36 +1172,36 @@ extern "C" {
 
 	CUSIG_API int branched_log_sig_from_path_cuda_f(
 		const float* path, float* out, uint64_t batch_size, uint64_t length,
-		uint64_t dimension, uint64_t max_nodes
+		uint64_t dimension, uint64_t max_nodes, bool stream
 	) noexcept {
 		CUDA_SAFE_CALL(branched_log_sig_from_path_cuda_<float>(
-			path, out, batch_size, length, dimension, max_nodes));
+			path, out, batch_size, length, dimension, max_nodes, stream));
 	}
 
 	CUSIG_API int branched_log_sig_from_path_cuda_d(
 		const double* path, double* out, uint64_t batch_size, uint64_t length,
-		uint64_t dimension, uint64_t max_nodes
+		uint64_t dimension, uint64_t max_nodes, bool stream
 	) noexcept {
 		CUDA_SAFE_CALL(branched_log_sig_from_path_cuda_<double>(
-			path, out, batch_size, length, dimension, max_nodes));
+			path, out, batch_size, length, dimension, max_nodes, stream));
 	}
 
 	CUSIG_API int branched_log_sig_from_path_backprop_cuda_f(
 		const float* derivs, float* path_derivs, const float* path,
 		uint64_t batch_size, uint64_t length, uint64_t dimension,
-		uint64_t max_nodes
+		uint64_t max_nodes, bool stream
 	) noexcept {
 		CUDA_SAFE_CALL(branched_log_sig_from_path_backprop_cuda_<float>(
-			derivs, path_derivs, path, batch_size, length, dimension, max_nodes));
+			derivs, path_derivs, path, batch_size, length, dimension, max_nodes, stream));
 	}
 
 	CUSIG_API int branched_log_sig_from_path_backprop_cuda_d(
 		const double* derivs, double* path_derivs, const double* path,
 		uint64_t batch_size, uint64_t length, uint64_t dimension,
-		uint64_t max_nodes
+		uint64_t max_nodes, bool stream
 	) noexcept {
 		CUDA_SAFE_CALL(branched_log_sig_from_path_backprop_cuda_<double>(
-			derivs, path_derivs, path, batch_size, length, dimension, max_nodes));
+			derivs, path_derivs, path, batch_size, length, dimension, max_nodes, stream));
 	}
 
 }

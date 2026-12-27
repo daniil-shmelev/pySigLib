@@ -74,6 +74,22 @@ def check_handlers_compatible(lhs, rhs, names_desc, *, check_batch=True):
         raise ValueError(f"{names_desc} must be on the same device")
 
 
+def _stream_rows(path_data):
+    return max(path_data.length - 1, 0)
+
+
+def _infer_stream(path_data, sig_data, names_desc):
+    """Return True iff ``sig_data`` holds one signature per path segment, as with ``stream=True``.
+
+    Raises ``ValueError`` if the signatures do not match the paths.
+    """
+    stream = len(sig_data.batch_shape) == len(path_data.batch_shape) + 1
+    check_handlers_compatible(path_data, sig_data, names_desc, check_batch=not stream)
+    if stream and sig_data.batch_shape != (*path_data.batch_shape, _stream_rows(path_data)):
+        raise ValueError(f"{names_desc} must have one signature per path or one per path segment")
+    return stream
+
+
 def call_cuda(fn, device, *args):
     """Invoke a CUSIG C entry point on ``device`` using PyTorch's current CUDA stream."""
     with torch.cuda.device(device):
@@ -189,14 +205,17 @@ class MultipleSigInputHandler:
 
 class SigOutputHandler:
     """
-    Handle output which is (shaped like) a signature or a batch of signatures
+    Handle output which is (shaped like) a signature or a batch of signatures.
+    With ``stream``, each path gives one signature per segment.
     """
-    def __init__(self, data, sig_len):
+    def __init__(self, data, sig_len, stream=False):
         self.batch_shape = data.batch_shape
         self.batch_size = data.batch_size
         self.type_ = data.type_
         self.dtype = data.dtype
-        make_output(self, data, (sig_len,))
+        rows = (_stream_rows(data),) if stream else ()
+        self.empty = 0 in (self.batch_size, *rows)
+        make_output(self, data, (*rows, sig_len))
 
 class PathInputHandler:
     """

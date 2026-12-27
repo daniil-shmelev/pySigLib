@@ -28,7 +28,7 @@ from ..load_siglib import (
 )
 from .._core.data_handlers import (
     PathInputHandler, PathOutputHandler, SigInputHandler, SigOutputHandler,
-    check_handlers_compatible, call_cuda,
+    check_handlers_compatible, _infer_stream, call_cuda,
 )
 from ..basis.sig_length import aug_dim
 from .branched_sig import (
@@ -178,7 +178,7 @@ def _branched_log_sig_from_path_backprop(
     out_len = branched_log_sig_length(
         data.data_dimension, degree, planar=True)
     derivs_data = SigInputHandler(grad_output, out_len, "grad_output")
-    check_handlers_compatible(data, derivs_data, "grad_output and path")
+    stream = _infer_stream(data, derivs_data, "grad_output and path")
 
     result = PathOutputHandler(data.data_length, data.data_dimension, data)
     if data.batch_size == 0:
@@ -187,12 +187,12 @@ def _branched_log_sig_from_path_backprop(
         err_code = CPSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP[data.dtype](
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
             data.batch_size, data.data_length, data.data_dimension, degree,
-            n_jobs)
+            n_jobs, stream)
     else:
         err_code = call_cuda(
             CUSIG_BRANCHED_LOG_SIG_FROM_PATH_BACKPROP[data.dtype], data.torch_device,
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
-            data.batch_size, data.data_length, data.data_dimension, degree)
+            data.batch_size, data.data_length, data.data_dimension, degree, stream)
     if err_code:
         raise RuntimeError(
             "Error in pysiglib.branched_log_sig_from_path_backprop: "

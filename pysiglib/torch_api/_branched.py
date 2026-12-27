@@ -106,8 +106,8 @@ branched_sig_coef.__doc__ = branched_sig_coef_forward.__doc__
 
 class BranchedSig(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, n_jobs):
-        bsig = branched_sig_forward(path, degree, scalar_term=scalar_term, n_jobs=n_jobs,
+    def forward(ctx, path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, stream, n_jobs):
+        bsig = branched_sig_forward(path, degree, scalar_term=scalar_term, stream=stream, n_jobs=n_jobs,
                                      time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, planar=planar,
                                      correction=correction)
 
@@ -130,7 +130,7 @@ class BranchedSig(torch.autograd.Function):
         grad = branched_sig_backprop(path, bsig, grad_output, ctx.degree,
                                      time_aug=ctx.time_aug, lead_lag=ctx.lead_lag, end_time=ctx.end_time,
                                      planar=ctx.planar, correction=saved_correction, n_jobs=ctx.n_jobs)
-        return grad, None, None, None, None, None, None, None, None
+        return grad, None, None, None, None, None, None, None, None, None
 
 
 def branched_sig(
@@ -142,15 +142,16 @@ def branched_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term: bool = False,
+        stream: bool = False,
         correction=None,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
     if not isinstance(path, torch.Tensor):
         return branched_sig_forward(
-            path, degree, scalar_term=scalar_term, n_jobs=n_jobs,
+            path, degree, scalar_term=scalar_term, stream=stream, n_jobs=n_jobs,
             time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
             planar=planar, correction=correction)
-    return BranchedSig.apply(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, n_jobs)
+    return BranchedSig.apply(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, stream, n_jobs)
 
 
 branched_sig.__doc__ = branched_sig_forward.__doc__
@@ -253,7 +254,7 @@ branched_sig_to_log_sig.__doc__ = branched_sig_to_log_sig_forward.__doc__
 
 class BranchedLogSigFromPath(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, path, degree, time_aug, lead_lag, end_time, n_jobs):
+    def forward(ctx, path, degree, time_aug, lead_lag, end_time, stream, n_jobs):
         if time_aug or lead_lag:
             transformed = transform_path(
                 path, time_aug=time_aug, lead_lag=lead_lag,
@@ -262,7 +263,7 @@ class BranchedLogSigFromPath(torch.autograd.Function):
             transformed = path
         result = branched_log_sig_forward(
             transformed, degree, planar=True, method=3,
-            time_aug=False, lead_lag=False, n_jobs=n_jobs)
+            time_aug=False, lead_lag=False, stream=stream, n_jobs=n_jobs)
         ctx.save_for_backward(transformed)
         ctx.degree = degree
         ctx.time_aug = time_aug
@@ -281,7 +282,7 @@ class BranchedLogSigFromPath(torch.autograd.Function):
             d_path = transform_path_backprop(
                 d_path, time_aug=ctx.time_aug, lead_lag=ctx.lead_lag,
                 end_time=ctx.end_time, n_jobs=ctx.n_jobs)
-        return d_path, None, None, None, None, None
+        return d_path, None, None, None, None, None, None
 
 
 def branched_log_sig(
@@ -293,6 +294,7 @@ def branched_log_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term: bool = False,
+        stream: bool = False,
         method: Optional[int] = None,
         correction=None,
         n_jobs: int = 1,
@@ -303,17 +305,17 @@ def branched_log_sig(
             return branched_log_sig_forward(
                 path, degree, time_aug=time_aug, lead_lag=lead_lag,
                 end_time=end_time, planar=planar, scalar_term=scalar_term,
-                method=method, correction=correction, n_jobs=n_jobs)
+                method=method, stream=stream, correction=correction, n_jobs=n_jobs)
         if path.requires_grad:
             return BranchedLogSigFromPath.apply(
-                path, degree, time_aug, lead_lag, end_time, n_jobs)
+                path, degree, time_aug, lead_lag, end_time, stream, n_jobs)
         return branched_log_sig_forward(
             path, degree, time_aug=time_aug, lead_lag=lead_lag,
             end_time=end_time, planar=planar, scalar_term=scalar_term,
-            method=method, n_jobs=n_jobs)
+            method=method, stream=stream, n_jobs=n_jobs)
     bsig = branched_sig(
         path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        planar=planar, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs)
+        planar=planar, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs)
     dimension = path.shape[-1]
     return branched_sig_to_log_sig(
         bsig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag,

@@ -29,7 +29,7 @@ from ..load_siglib import (
 from ..basis.sig_length import sig_length, log_sig_length, aug_dim, _infer_scalar_term
 from .._core.data_handlers import (
     SigOutputHandler, SigInputHandler, PathInputHandler, PathOutputHandler,
-    check_handlers_compatible, call_cuda,
+    check_handlers_compatible, _infer_stream, call_cuda,
 )
 
 
@@ -158,7 +158,7 @@ def _log_sig_from_path_backprop(
     data = PathInputHandler(path, False, False, 1.0, "path")
     ls_len = log_sig_length(data.data_dimension, degree)
     derivs_data = SigInputHandler(grad_output, ls_len, "grad_output")
-    check_handlers_compatible(data, derivs_data, "path and grad_output")
+    stream = _infer_stream(data, derivs_data, "path and grad_output")
 
     result = PathOutputHandler(data.data_length, data.data_dimension, data)
 
@@ -168,12 +168,12 @@ def _log_sig_from_path_backprop(
     if data.device == "cpu":
         err_code = CPSIG_LOG_SIG_FROM_PATH_BACKPROP[data.dtype](
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
-            data.batch_size, data.data_length, data.data_dimension, degree, n_jobs)
+            data.batch_size, data.data_length, data.data_dimension, degree, n_jobs, stream)
     else:
         err_code = call_cuda(
             CUSIG_LOG_SIG_FROM_PATH_BACKPROP[data.dtype], data.torch_device,
             derivs_data.data_ptr, result.data_ptr, data.data_ptr,
-            data.batch_size, data.data_length, data.data_dimension, degree)
+            data.batch_size, data.data_length, data.data_dimension, degree, stream)
     if err_code:
         raise RuntimeError(
             "Error in pysiglib.log_sig_from_path_backprop: "

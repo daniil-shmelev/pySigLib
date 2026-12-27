@@ -27,6 +27,7 @@
 #include "../../shared/preparation/log_sig/lyndon_words.h"
 #include "../../shared/preparation/log_sig/bch_cache.h"
 #include "common/macros.h"
+#include "signature_rows.h"
 #include "common/cp_simd-inl.h"
 
 HWY_BEFORE_NAMESPACE();
@@ -34,10 +35,12 @@ namespace cpsig {
 namespace HWY_NAMESPACE {
 
 // One prepared arithmetic schedule for all dimensions and degrees.
+// A scan folds `count` segments into `out`, and writes the state after each to `rows` if given.
 inline constexpr uint64_t bch_tile = 16;
 template<std::floating_point T, bool scan = false>
 void bch_combine_batch_(
-	const T* ls1, const T* ls2, T* out, const BchSchedule& cache, T* memo, uint64_t count, uint64_t input_stride = 0, uint64_t right_width = 0
+	const T* ls1, const T* ls2, T* out, const BchSchedule& cache, T* memo, uint64_t count, uint64_t input_stride = 0, uint64_t right_width = 0,
+	T* rows = nullptr
 ) {
 	const hn::CappedTag<T, 64 / sizeof(T)> d;
 	constexpr uint64_t lanes = hn::MaxLanes(decltype(d)());
@@ -73,7 +76,7 @@ void bch_combine_batch_(
 			if (block * lanes < count) hn::StoreU(totals[block], d, destination + block * lanes);
 		if (row.destination != UINT64_MAX) continue;
 		if constexpr (scan) {
-			if (row.coordinate >= stride) {
+			if (row.coordinate >= stride && !rows) {
 				if (row.coordinate < right_width)
 					for (uint64_t lane = 0; lane < count; ++lane) sum[lane] += ls2[row.coordinate * input_stride + lane];
 				std::fill(sum + count, sum + active_lanes, T(0));
@@ -86,6 +89,7 @@ void bch_combine_batch_(
 			for (uint64_t lane = 0; lane < count; ++lane) {
 				if (row.coordinate < stride) memo[row.coordinate * bch_tile + lane] = prefix;
 				prefix += (row.coordinate < right_width ? ls2[row.coordinate * input_stride + lane] : T(0)) + sum[lane];
+				if (rows) rows[lane * m + row.coordinate] = prefix;
 			}
 			out[row.coordinate] = prefix;
 		}
@@ -119,11 +123,12 @@ inline uint64_t bch_backward_workspace_size(const BchSchedule& cache) {
 
 // Reverse the same arithmetic program. Contributions with a common primal
 // factor are summed before multiplying, avoiding repeated gradient scatters.
+// For a scan, `d_rows` optionally holds derivatives with respect to the state after each segment.
 template<std::floating_point T, bool scan = false>
 void bch_combine_backprop_batch_(
 	const T* d_out, T* d_left, T* d_right, const T* left, const T* right,
 	const BchSchedule& cache, T* workspace, uint64_t count,
-	uint64_t input_stride = 0, uint64_t right_width = 0
+	uint64_t input_stride = 0, uint64_t right_width = 0, const T* d_rows = nullptr
 ) {
 	const hn::CappedTag<T, 64 / sizeof(T)> d;
 	constexpr uint64_t lanes = hn::MaxLanes(decltype(d)());
@@ -141,6 +146,7 @@ void bch_combine_backprop_batch_(
 			const uint64_t k = row.coordinate;
 			T prefix = scan ? d_out[k] : T(0);
 			for (uint64_t lane = count; lane-- > 0;) {
+				if (d_rows) prefix += d_rows[lane * m + k];
 				const T value = scan ? prefix : d_out[lane * m + k];
 				output_gradient[k * bch_tile + lane] = value;
 				const T dl = k < stride ? gradient[lane] : T(0);
@@ -203,7 +209,7 @@ void batch_bch_backprop_(
 template<std::floating_point T, typename Lift, typename Pullback>
 void bch_path_backprop_(
 	const T* d_out, T* d_path, const T* path, uint64_t length, uint64_t dimension,
-	const BchSchedule& cache, uint64_t right_width, Lift lift, Pullback pullback
+	const BchSchedule& cache, uint64_t right_width, Lift lift, Pullback pullback, bool stream
 ) {
 	const uint64_t m = cache.m, ws = bch_backward_workspace_size(cache);
 	thread_local std::vector<T> scratch;
@@ -216,7 +222,8 @@ void bch_path_backprop_(
 	T* increment_gradient = increment + dimension;
 	std::fill_n(current, m, T(0));
 	std::fill_n(d_path, length * dimension, T(0));
-	std::copy_n(d_out, m, cotangent);
+	if (stream) std::fill_n(cotangent, m, T(0));
+	else std::copy_n(d_out, m, cotangent);
 	auto pack = [&](uint64_t first, uint64_t count, bool reverse) {
 		for (uint64_t lane = 0; lane < count; ++lane) {
 			const uint64_t segment = first + (reverse ? count - 1 - lane : lane);
@@ -240,7 +247,8 @@ void bch_path_backprop_(
 			scratch.data(), count, bch_tile, right_width);
 		pack(first, count, false);
 		bch_combine_backprop_batch_<T, true>(cotangent, cotangent, segment_gradient,
-			current, segments, cache, scratch.data(), count, bch_tile, right_width);
+			current, segments, cache, scratch.data(), count, bch_tile, right_width,
+			stream ? d_out + first * m : nullptr);
 		for (uint64_t lane = 0; lane < count; ++lane) {
 			for (uint64_t k = 0; k < dimension; ++k)
 				increment[k] = path[(first + lane + 1) * dimension + k] - path[(first + lane) * dimension + k];

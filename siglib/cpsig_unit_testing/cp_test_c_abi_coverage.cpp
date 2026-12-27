@@ -448,6 +448,71 @@ void check_branched_poly_kernels() {
     }
 }
 
+// Every row must match the call on that prefix, and derivatives of the last row only must give the
+// gradient of the plain call.
+template<typename T>
+void check_stream() {
+    const uint64_t dim = 2, deg = 3, len = 4, steps = len - 1;
+    const double tol = std::is_same_v<T, float> ? 1e-5 : 1e-12;
+    std::vector<T> path = { T(0), T(0), T(0.2), T(-0.1), T(0.4), T(0.3), T(0.1), T(0.5) };
+    std::vector<T> correction = { T(0.1), T(-0.2), T(0.05), T(0.3) };
+    ASSERT_EQ(0, prepare_log_sig(dim, deg, 3, false));
+    ASSERT_EQ(0, prepare_branched_sig(dim, deg, false, false));
+    ASSERT_EQ(0, prepare_branched_sig(dim, deg, true, false));
+    ASSERT_EQ(0, prepare_branched_log_sig(dim, deg, 3, true, false));
+    const auto signature = [] { if constexpr (std::is_same_v<T, float>) return &::signature_f; else return &::signature_d; }();
+    const auto sig_backprop = [] { if constexpr (std::is_same_v<T, float>) return &::sig_backprop_f; else return &::sig_backprop_d; }();
+    const auto branched_sig = [] { if constexpr (std::is_same_v<T, float>) return &::branched_sig_f; else return &::branched_sig_d; }();
+    const auto branched_sig_backprop = [] { if constexpr (std::is_same_v<T, float>) return &::branched_sig_backprop_f; else return &::branched_sig_backprop_d; }();
+    const auto log_sig_from_path = [] { if constexpr (std::is_same_v<T, float>) return &::log_sig_from_path_f; else return &::log_sig_from_path_d; }();
+    const auto log_sig_from_path_backprop = [] { if constexpr (std::is_same_v<T, float>) return &::log_sig_from_path_backprop_f; else return &::log_sig_from_path_backprop_d; }();
+    const auto branched_log_sig_from_path = [] { if constexpr (std::is_same_v<T, float>) return &::branched_log_sig_from_path_f; else return &::branched_log_sig_from_path_d; }();
+    const auto branched_log_sig_from_path_backprop = [] { if constexpr (std::is_same_v<T, float>) return &::branched_log_sig_from_path_backprop_f; else return &::branched_log_sig_from_path_backprop_d; }();
+
+    const auto check = [&](uint64_t width, const auto& forward, const auto& backward) {
+        std::vector<T> last(width, T(0)), derivs(steps * width, T(0));
+        for (uint64_t i = 1; i < width; ++i) last[i] = derivs[(steps - 1) * width + i] = T(0.1) * static_cast<T>(i);
+        std::vector<T> rows(steps * width), row(width), grad(path.size()), expected(path.size());
+        ASSERT_EQ(0, forward(rows.data(), len, true));
+        ASSERT_EQ(0, backward(derivs.data(), grad.data(), rows.data(), true));
+        for (uint64_t t = 0; t < steps; ++t) {
+            ASSERT_EQ(0, forward(row.data(), t + 2, false));
+            for (uint64_t i = 0; i < width; ++i) EXPECT_NEAR(rows[t * width + i], row[i], tol);
+        }
+        ASSERT_EQ(0, backward(last.data(), expected.data(), row.data(), false));
+        for (uint64_t i = 0; i < path.size(); ++i) EXPECT_NEAR(grad[i], expected[i], tol);
+    };
+
+    for (const uint64_t correction_len : { uint64_t(0), dim * dim }) {
+        const T* const c = correction_len ? correction.data() : nullptr;
+        check(sig_length(dim, deg),
+            [&](T* out, uint64_t n, bool stream) {
+                return signature(path.data(), out, 1, dim, n, deg, false, false, T(1), true, 1, c, correction_len, 0, 0, 2, 0, stream);
+            },
+            [&](const T* derivs, T* out, const T* sig, bool stream) {
+                return sig_backprop(path.data(), out, derivs, sig, 1, dim, len, deg, false, false, T(1), true, 1, c, correction_len, 0, 0, 2, 0, stream);
+            });
+        for (const bool planar : { false, true })
+            check(branched_sig_length(dim, deg, planar),
+                [&](T* out, uint64_t n, bool stream) {
+                    return branched_sig(path.data(), out, 1, dim, n, deg, 1, false, false, T(1), planar, true, c, correction_len, 0, 0, stream);
+                },
+                [&](const T* derivs, T* out, const T* sig, bool stream) {
+                    return branched_sig_backprop(path.data(), out, derivs, sig, 1, dim, len, deg, 1, false, false, T(1), planar, true, c, correction_len, 0, 0, stream);
+                });
+    }
+    check(log_sig_length(dim, deg),
+        [&](T* out, uint64_t n, bool stream) { return log_sig_from_path(path.data(), out, 1, n, dim, deg, 1, stream); },
+        [&](const T* derivs, T* out, const T*, bool stream) {
+            return log_sig_from_path_backprop(derivs, out, path.data(), 1, len, dim, deg, 1, stream);
+        });
+    check(branched_log_sig_length(dim, deg, true),
+        [&](T* out, uint64_t n, bool stream) { return branched_log_sig_from_path(path.data(), out, 1, n, dim, deg, 1, stream); },
+        [&](const T* derivs, T* out, const T*, bool stream) {
+            return branched_log_sig_from_path_backprop(derivs, out, path.data(), 1, len, dim, deg, 1, stream);
+        });
+}
+
 } // namespace
 
 TEST(cAbiCoverageCpuTest, LinearSigAndJoinFloat) { check_linear_sig_and_join<float>(); }
@@ -458,3 +523,5 @@ TEST(cAbiCoverageCpuTest, KernelsAndBranchedFloat) { check_kernels_and_branched<
 TEST(cAbiCoverageCpuTest, KernelsAndBranchedDouble) { check_kernels_and_branched<double>(); }
 TEST(cAbiCoverageCpuTest, BranchedPolyKernelsFloat) { check_branched_poly_kernels<float>(); }
 TEST(cAbiCoverageCpuTest, BranchedPolyKernelsDouble) { check_branched_poly_kernels<double>(); }
+TEST(cAbiCoverageCpuTest, StreamFloat) { check_stream<float>(); }
+TEST(cAbiCoverageCpuTest, StreamDouble) { check_stream<double>(); }

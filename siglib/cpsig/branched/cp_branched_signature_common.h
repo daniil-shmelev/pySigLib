@@ -24,6 +24,7 @@
 #include "common/cppch.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "common/cp_path.h"
+#include "signature_rows.h"
 #include "common/cp_simd-inl.h"
 #include "common/multithreading.h"
 #include "common/macros.h"

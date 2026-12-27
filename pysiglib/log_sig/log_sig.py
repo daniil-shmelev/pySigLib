@@ -341,6 +341,7 @@ def log_sig(
         end_time : float = 1.,
         method : int = 1,
         scalar_term : bool = False,
+        stream : bool = False,
         correction = None,
         sig_method = "auto",
         ps_split = None,
@@ -375,6 +376,9 @@ def log_sig(
         Only affects method ``0`` (expanded) output; methods ``1`` and ``2`` produce
         log-sig-shaped output with no scalar term.
     :type scalar_term: bool
+    :param stream: If True, returns the log signature of every prefix of the path, as in :func:`sig`, with shape
+        ``(*batch_shape, length - 1, log_sig_length)``.
+    :type stream: bool
     :param correction: Optional per-segment correction of level
         :math:`\\geq 2` added locally before exponentiating each path segment.
         See :func:`sig` for the accepted constant, shared per-segment, and
@@ -396,7 +400,7 @@ def log_sig(
         are used. For n_jobs below -1, (max_threads + 1 + n_jobs) threads are used. For example
         if n_jobs = -2, all threads but one are used.
     :type n_jobs: int
-    :return: Log signature or a batch of log signatures.
+    :return: Log signature or a batch of log signatures. With ``stream=True``, one log signature per segment.
     :rtype: numpy.ndarray | torch.Tensor
 
     Example usage:
@@ -440,6 +444,7 @@ def log_sig(
             path, N, correction=correction, end_time=T, method=0)
         print(ito_log_sig)
     """
+    check_type(stream, "stream", bool)
     if method == 3:
         if correction is not None:
             correction_data = CorrectionInputHandler(
@@ -451,18 +456,18 @@ def log_sig(
         aug_dim = path.shape[-1]
         ls_len = log_sig_length(aug_dim, degree)
         data = PathInputHandler(path, False, False, 1.0, "path")
-        result = SigOutputHandler(data, ls_len)
-        if data.batch_size == 0:
+        result = SigOutputHandler(data, ls_len, stream)
+        if result.empty:
             return result.data
         if data.device == "cpu":
             err_code = CPSIG_LOG_SIG_FROM_PATH[data.dtype](
                 data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_length, aug_dim, degree, n_jobs)
+                data.data_length, aug_dim, degree, n_jobs, stream)
         else:
             err_code = call_cuda(
                 CUSIG_LOG_SIG_FROM_PATH[data.dtype], data.torch_device,
                 data.data_ptr, result.data_ptr, data.batch_size,
-                data.data_length, aug_dim, degree)
+                data.data_length, aug_dim, degree, stream)
         if err_code:
             raise RuntimeError(
                 "Error in pysiglib.log_sig (method=3): "
@@ -470,7 +475,7 @@ def log_sig(
         return result.data
 
     # Methods 0-2: compute sig then project to log sig.
-    sig_ = sig(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,
+    sig_ = sig(path, degree, scalar_term=scalar_term, stream=stream, time_aug=time_aug, lead_lag=lead_lag,
                end_time=end_time, correction=correction, n_jobs=n_jobs,
                method=sig_method, ps_split=ps_split)
     dimension = path.shape[-1]

@@ -446,6 +446,7 @@ ffi::Error LogSigFromPathImpl(
     std::int64_t dimension,
     std::int64_t degree,
     [[maybe_unused]] std::int64_t n_jobs,
+    bool keep_rows,
     ffi::AnyBuffer& path,
     ffi::Result<ffi::AnyBuffer>& out
 ) {
@@ -463,7 +464,7 @@ ffi::Error LogSigFromPathImpl(
                 BufferData<T>(path), BufferData<T>(out),
                 batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(degree)
+                static_cast<std::uint64_t>(degree), keep_rows
             );
             return err_code ? NativeCallErrorCuda("log_sig_from_path_cuda", err_code)
                             : ffi::Error::Success();
@@ -477,7 +478,7 @@ ffi::Error LogSigFromPathImpl(
                 batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
                 static_cast<std::uint64_t>(degree),
-                static_cast<int>(n_jobs)
+                static_cast<int>(n_jobs), keep_rows
             );
             return err_code ? NativeCallErrorCpu("log_sig_from_path", err_code)
                             : ffi::Error::Success();
@@ -494,6 +495,7 @@ ffi::Error LogSigFromPathBackpropImpl(
     std::int64_t dimension,
     std::int64_t degree,
     [[maybe_unused]] std::int64_t n_jobs,
+    bool keep_rows,
     ffi::AnyBuffer& cotangent,
     ffi::AnyBuffer& path,
     ffi::Result<ffi::AnyBuffer>& out
@@ -512,7 +514,7 @@ ffi::Error LogSigFromPathBackpropImpl(
                 BufferData<T>(cotangent), BufferData<T>(out), BufferData<T>(path),
                 batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(degree)
+                static_cast<std::uint64_t>(degree), keep_rows
             );
             return err_code ? NativeCallErrorCuda("log_sig_from_path_backprop_cuda", err_code)
                             : ffi::Error::Success();
@@ -526,7 +528,7 @@ ffi::Error LogSigFromPathBackpropImpl(
                 batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
                 static_cast<std::uint64_t>(degree),
-                static_cast<int>(n_jobs)
+                static_cast<int>(n_jobs), keep_rows
             );
             return err_code ? NativeCallErrorCpu("log_sig_from_path_backprop", err_code)
                             : ffi::Error::Success();
@@ -703,18 +705,18 @@ ffi::Error LogSigJoinBackpropCpu(
 }
 
 ffi::Error LogSigFromPathCpu(
-    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
-    return LogSigFromPathImpl<false>(nullptr, dimension, degree, n_jobs, path, out);
+    return LogSigFromPathImpl<false>(nullptr, dimension, degree, n_jobs, keep_rows, path, out);
 }
 
 ffi::Error LogSigFromPathBackpropCpu(
-    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer cotangent, ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
     return LogSigFromPathBackpropImpl<false>(
-        nullptr, dimension, degree, n_jobs, cotangent, path, out
+        nullptr, dimension, degree, n_jobs, keep_rows, cotangent, path, out
     );
 }
 
@@ -797,19 +799,19 @@ ffi::Error LogSigJoinBackpropCuda(
 
 ffi::Error LogSigFromPathCuda(
     cudaStream_t stream,
-    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
-    return LogSigFromPathImpl<true>(stream, dimension, degree, n_jobs, path, out);
+    return LogSigFromPathImpl<true>(stream, dimension, degree, n_jobs, keep_rows, path, out);
 }
 
 ffi::Error LogSigFromPathBackpropCuda(
     cudaStream_t stream,
-    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t degree, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer cotangent, ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
     return LogSigFromPathBackpropImpl<true>(
-        stream, dimension, degree, n_jobs, cotangent, path, out
+        stream, dimension, degree, n_jobs, keep_rows, cotangent, path, out
     );
 }
 
@@ -921,6 +923,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
 );
@@ -932,6 +935,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
@@ -1055,6 +1059,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
 );
@@ -1067,6 +1072,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("degree")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()

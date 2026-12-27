@@ -75,13 +75,13 @@ sig_to_log_sig.__doc__ = sig_to_log_sig_forward.__doc__
 
 class LogSigFromPath(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, path, degree, time_aug, lead_lag, end_time, n_jobs):
+    def forward(ctx, path, degree, time_aug, lead_lag, end_time, stream, n_jobs):
         if time_aug or lead_lag:
             transformed = transform_path(path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         else:
             transformed = path
 
-        result = log_sig_forward(transformed, degree, scalar_term=True, time_aug=False, lead_lag=False, end_time=1.0, method=3, n_jobs=n_jobs)
+        result = log_sig_forward(transformed, degree, scalar_term=True, time_aug=False, lead_lag=False, end_time=1.0, method=3, stream=stream, n_jobs=n_jobs)
 
         ctx.save_for_backward(transformed)
         ctx.degree = degree
@@ -101,14 +101,14 @@ class LogSigFromPath(torch.autograd.Function):
         if ctx.time_aug or ctx.lead_lag:
             d_path = transform_path_backprop(d_path, time_aug=ctx.time_aug, lead_lag=ctx.lead_lag, end_time=ctx.end_time, n_jobs=ctx.n_jobs)
 
-        return d_path, None, None, None, None, None
+        return d_path, None, None, None, None, None, None
 
 
-def _log_sig_via_combine_torch(path, degree, time_aug, lead_lag, end_time, n_jobs):
+def _log_sig_via_combine_torch(path, degree, time_aug, lead_lag, end_time, stream, n_jobs):
     """Compute log-signature via sequential BCH combination."""
     if isinstance(path, torch.Tensor) and path.requires_grad:
-        return LogSigFromPath.apply(path, degree, time_aug, lead_lag, end_time, n_jobs)
-    return log_sig_forward(path, degree, scalar_term=True, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, method=3, n_jobs=n_jobs)
+        return LogSigFromPath.apply(path, degree, time_aug, lead_lag, end_time, stream, n_jobs)
+    return log_sig_forward(path, degree, scalar_term=True, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, method=3, stream=stream, n_jobs=n_jobs)
 
 
 def log_sig(
@@ -120,6 +120,7 @@ def log_sig(
         end_time: float = 1.,
         method: int = 1,
         scalar_term: bool = False,
+        stream: bool = False,
         correction=None,
         sig_method="auto",
         ps_split=None,
@@ -129,10 +130,10 @@ def log_sig(
         if not isinstance(path, torch.Tensor) or _has_non_empty_correction(correction):
             return log_sig_forward(
                 path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-                method=method, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs)
-        return _log_sig_via_combine_torch(path, degree, time_aug, lead_lag, end_time, n_jobs)
+                method=method, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs)
+        return _log_sig_via_combine_torch(path, degree, time_aug, lead_lag, end_time, stream, n_jobs)
 
-    sig_ = sig(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,
+    sig_ = sig(path, degree, scalar_term=scalar_term, stream=stream, time_aug=time_aug, lead_lag=lead_lag,
                end_time=end_time, correction=correction, n_jobs=n_jobs,
                method=sig_method, ps_split=ps_split)
     dimension = path.shape[-1]

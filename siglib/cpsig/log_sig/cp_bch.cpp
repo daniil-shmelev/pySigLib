@@ -45,23 +45,23 @@ extern "C" {
 	}
 
 	CPSIG_API int log_sig_from_path_f(const float* path, float* out,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_f)(path, out, batch_size, length, dimension, degree, n_jobs));
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_f)(path, out, batch_size, length, dimension, degree, n_jobs, stream));
 	}
 
 	CPSIG_API int log_sig_from_path_d(const double* path, double* out,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_d)(path, out, batch_size, length, dimension, degree, n_jobs));
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_d)(path, out, batch_size, length, dimension, degree, n_jobs, stream));
 	}
 
 	CPSIG_API int log_sig_from_path_backprop_f(const float* d_out, float* d_path, const float* path,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_backprop_f)(d_out, d_path, path, batch_size, length, dimension, degree, n_jobs));
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_backprop_f)(d_out, d_path, path, batch_size, length, dimension, degree, n_jobs, stream));
 	}
 
 	CPSIG_API int log_sig_from_path_backprop_d(const double* d_out, double* d_path, const double* path,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs) noexcept {
-		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_backprop_d)(d_out, d_path, path, batch_size, length, dimension, degree, n_jobs));
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream) noexcept {
+		SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(log_sig_from_path_backprop_d)(d_out, d_path, path, batch_size, length, dimension, degree, n_jobs, stream));
 	}
 
 	CPSIG_API int log_sig_combine_backprop_f(const float* d_out, float* d_ls1, float* d_ls2,

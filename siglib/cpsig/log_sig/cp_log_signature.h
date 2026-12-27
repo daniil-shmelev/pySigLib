@@ -341,22 +341,24 @@ template<std::floating_point T>
 void batch_log_sig_from_path_(
 	const T* path, T* out,
 	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree,
-	int n_jobs = 1
+	int n_jobs = 1, bool stream = false
 ) {
 	if (dimension == 0) throw std::invalid_argument("log_sig_from_path received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_from_path received degree 0");
+	if (length < 2 && stream) return;
 	if (length < 2) throw std::invalid_argument("log_sig_from_path received length < 2");
 
 	const auto cache_ptr = get_bch_cache(dimension, degree);
 	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
+	const auto rows = SignatureRows::make(length, false, m, true, stream);
 
 	if (degree < 2) {
 		for (uint64_t i = 0; i < batch_size; ++i) {
 			const T* first = path + i * length * dimension;
-			const T* last = first + (length - 1) * dimension;
-			for (uint64_t k = 0; k < m; ++k)
-				out[i * m + k] = last[k] - first[k];
+			for (uint64_t step = rows.first(); step < rows.steps; ++step)
+				for (uint64_t k = 0; k < m; ++k)
+					*out++ = first[(step + 1) * dimension + k] - first[k];
 		}
 		return;
 	}
@@ -364,10 +366,11 @@ void batch_log_sig_from_path_(
 	const auto& schedule = cache.linear_schedule;
 	auto work = [&](uint64_t begin, uint64_t end) {
 		thread_local std::vector<T> scratch;
-		scratch.assign((schedule.bch_memo_size + m) * bch_tile, T(0));
+		scratch.assign((schedule.bch_memo_size + m) * bch_tile + m, T(0));
 		T* increments = scratch.data() + schedule.bch_memo_size * bch_tile;
+		T* result = increments + m * bch_tile;
 		for (uint64_t b = begin; b < end; ++b) {
-			T* result = out + b * m;
+			T* const out_rows = out + b * rows.stride();
 			std::fill_n(result, m, T(0));
 			for (uint64_t start = 0; start < length - 1; start += bch_tile) {
 				const uint64_t count = std::min(bch_tile, length - 1 - start);
@@ -377,8 +380,9 @@ void batch_log_sig_from_path_(
 						increments[k * bch_tile + lane] = path[i + dimension] - path[i];
 					}
 				bch_combine_batch_<T, true>(nullptr, increments, result, schedule,
-					scratch.data(), count, bch_tile);
+					scratch.data(), count, bch_tile, 0, stream ? out_rows + start * m : nullptr);
 			}
+			if (!stream) std::copy_n(result, m, out_rows);
 		}
 	};
 	if (n_jobs == 1 || batch_size < 2) work(0, batch_size);
@@ -395,24 +399,31 @@ void batch_log_sig_from_path_backprop_(
 	const T* d_out, T* d_path,
 	const T* path,
 	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree,
-	int n_jobs = 1
+	int n_jobs = 1, bool stream = false
 ) {
 	if (dimension == 0) throw std::invalid_argument("log_sig_from_path_backprop received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_from_path_backprop received degree 0");
+	if (length < 2 && stream) {
+		std::memset(d_path, 0, batch_size * length * dimension * sizeof(T));
+		return;
+	}
 	if (length < 2) throw std::invalid_argument("log_sig_from_path_backprop received length < 2");
 
 	const auto cache_ptr = get_bch_cache(dimension, degree);
 	const BchCache& cache = *cache_ptr;
 	uint64_t m = cache.m;
+	const auto rows = SignatureRows::make(length, false, m, true, stream);
 
 	if (degree < 2) {
 		// Forward was: out = path[last] - path[first]. Gradient: d_path[last] += d_out, d_path[first] -= d_out
 		std::memset(d_path, 0, batch_size * length * dimension * sizeof(T));
 		for (uint64_t i = 0; i < batch_size; ++i) {
-			for (uint64_t k = 0; k < m; ++k) {
-				d_path[i * length * dimension + (length - 1) * dimension + k] += d_out[i * m + k];
-				d_path[i * length * dimension + k] -= d_out[i * m + k];
-			}
+			T* first = d_path + i * length * dimension;
+			for (uint64_t step = rows.first(); step < rows.steps; ++step)
+				for (uint64_t k = 0; k < m; ++k, ++d_out) {
+					first[(step + 1) * dimension + k] += *d_out;
+					first[k] -= *d_out;
+				}
 		}
 		return;
 	}
@@ -425,9 +436,9 @@ void batch_log_sig_from_path_backprop_(
 	};
 	auto work = [&](uint64_t begin, uint64_t end) {
 		for (uint64_t b = begin; b < end; ++b)
-			bch_path_backprop_(d_out + b * m, d_path + b * length * dimension,
+			bch_path_backprop_(d_out + b * rows.stride(), d_path + b * length * dimension,
 				path + b * length * dimension, length, dimension, cache.linear_schedule,
-				dimension, lift, pullback);
+				dimension, lift, pullback, stream);
 	};
 	if (n_jobs == 1 || batch_size < 2) work(0, batch_size);
 	else spawn_batch_threads(batch_size, n_jobs, work);
