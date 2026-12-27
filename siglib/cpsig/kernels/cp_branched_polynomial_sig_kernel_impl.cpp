@@ -19,184 +19,188 @@
 #define HWY_TARGET_INCLUDE "kernels/cp_branched_polynomial_sig_kernel_impl.cpp"
 #include "hwy/foreach_target.h"
 #include "hwy/highway.h"
-#include "cpsig.h"
-#include "log_sig_method.h"
-#include "branched_log_sig_method.h"
-#include "common/macros.h"
 #include "common/multithreading.h"
-#include "../../shared/branched_polynomial.h"
-#include "../../shared/preparation/polynomial_sig_kernel/branched_polynomial_tables.h"
-#include "cache_lifecycle/cp_poly_cache.h"
-#include "common/cp_simd_math-inl.h"
+#include "kernels/cp_branched_polynomial_paths.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace cpsig {
 namespace HWY_NAMESPACE {
-#include "common/cp_kernel_api.h"
 
-namespace {
-template<typename T> struct CpuPolyOps {
-    T* prefix_buffer;
-    static uint64_t index() { return 0; }
-    static uint64_t stride() { return 1; }
-    static void sync() {}
-    static T sum(T x) { return x; }
-    static void exp(T* values, uint64_t count) { vec_exp(values, count); }
-    static void exp_grid(const T* cells, T* out, uint64_t nx, uint64_t ny) {
-        std::fill_n(out, ny + 1, T(1));
-        for (uint64_t i = 0; i < nx; ++i) {
-            T* row = out + (i + 1) * (ny + 1);
-            row[0] = T(1);
-            if constexpr (std::is_same_v<T, double>) {
-                for (uint64_t j = 0; j < ny; ++j) row[j + 1] = std::exp(cells[i * ny + j]);
+// Accumulate in double even for float inputs: each vertex is reused by all
+// subsequent cells. Stored states retain the caller's dtype.
+template<class Input, class T>
+void poly_pair(Input input, T* out, T* state, const BranchedPolyDims& d,
+                bool grid, double* row) {
+    const bool transpose = d.rows < d.cols;
+    const uint64_t rows = transpose ? d.cols : d.rows;
+    const uint64_t cols = transpose ? d.rows : d.cols;
+    double* rbf = row+cols;
+    auto similarity = [&](uint64_t i, uint64_t j) {
+        return transpose ? input.similarity(j,i) : input.similarity(i,j);
+    };
+    if constexpr (Input::rbf)
+        for (uint64_t j = 0; j < cols; ++j) rbf[j] = similarity(0,j);
+    std::fill_n(row, cols, 1.);
+    auto index = [&](uint64_t i, uint64_t j) {
+        return transpose ? j*d.cols+i : i*d.cols+j;
+    };
+    if (state) {
+        for (uint64_t i = 0; i < d.rows; ++i) state[i*d.cols] = T(1);
+        for (uint64_t j = 0; j < d.cols; ++j) state[j] = T(1);
+    }
+    if (out && grid) {
+        for (uint64_t i = 0; i < d.rows; ++i) out[i*d.cols] = T(1);
+        for (uint64_t j = 0; j < d.cols; ++j) out[j] = T(1);
+    }
+    for (uint64_t i = 1; i < rows; ++i) {
+        double a = 1., previous = 0.;
+        if constexpr (Input::rbf) {
+            previous = rbf[0];
+            rbf[0] = similarity(i,0);
+        }
+        for (uint64_t j = 1; j < cols; ++j) {
+            const double c = row[j];
+            double delta;
+            if constexpr (Input::rbf) {
+                const double value = similarity(i,j);
+                delta = (value-rbf[j]) - (rbf[j-1]-previous);
+                previous = rbf[j];
+                rbf[j] = value;
             } else {
-                std::copy_n(cells + i * ny, ny, row + 1);
-                vec_exp(row + 1, ny);
+                delta = transpose ? input.increment(j,i,d.cols) : input.increment(i,j,d.cols);
             }
+            if (!std::isfinite(delta)) branched_poly_check_status(1);
+            row[j] = std::fma(row[j-1], c, -.5*input.factor()*delta)/a;
+            if (!(row[j] > 0.) || !std::isfinite(row[j])) branched_poly_check_status(4);
+            if (state) state[index(i,j)] = T(row[j]);
+            if (out && grid) {
+                out[index(i,j)] = T(1./row[j]/row[j]);
+                if (!std::isfinite(out[index(i,j)])) branched_poly_check_status(8);
+            }
+            a = c;
         }
     }
-    static void exp_grid_backprop(T* cells, const T* derivs, uint64_t nx, uint64_t ny) {
-        if constexpr (std::is_same_v<T, double>) {
-            for (uint64_t i = 0; i < nx; ++i)
-                for (uint64_t j = 0; j < ny; ++j)
-                    cells[i * ny + j] = std::exp(cells[i * ny + j]) * derivs[(i + 1) * (ny + 1) + j + 1];
-            return;
-        }
-        vec_exp(cells, nx * ny);
-        const Simd<T> d;
-        constexpr uint64_t lanes = vec_batch_lanes<T>;
-        for (uint64_t i = 0; i < nx; ++i) {
-            T* row = cells + i * ny;
-            const T* grad = derivs + (i + 1) * (ny + 1) + 1;
-            uint64_t j = 0;
-            for (; j + lanes <= ny; j += lanes)
-                hn::StoreU(hn::Mul(hn::LoadU(d, row + j), hn::LoadU(d, grad + j)), d, row + j);
-            for (; j < ny; ++j) row[j] *= grad[j];
-        }
+    if (out && !grid) {
+        out[0] = T(1./row[cols-1]/row[cols-1]);
+        if (!std::isfinite(out[0])) branched_poly_check_status(8);
     }
-    void prefix(T* values, uint64_t nx, uint64_t ny, bool reverse) {
-        for (uint64_t j = 0; j < ny; ++j) {
-            T val = 0;
-            for (uint64_t k = 0; k < nx; ++k) {
-                const auto i = reverse ? nx-1-k : k;
-                val += values[i*ny+j]; values[i*ny+j] = val;
-            }
-        }
-        for (uint64_t i = 0; i < nx; ++i) {
-            T val = 0;
-            for (uint64_t k = 0; k < ny; ++k) {
-                const auto j = reverse ? ny-1-k : k;
-                val += values[i*ny+j]; values[i*ny+j] = val;
-            }
-        }
-    }
-    void integrate_x(const T* src, T* dst, size_t nx, size_t width,
-                     size_t q, const T* A, const T* w, bool transpose) {
-        std::fill_n(prefix_buffer, width, T(0));
-        for (size_t step = 0; step < nx; ++step) {
-            const size_t i = transpose ? nx - 1 - step : step;
-            for (size_t a = 0; a < q; ++a) {
-                T* out = dst + (i * q + a) * width;
-                const T factor = transpose ? w[a] : 1.0;
-                for (size_t j = 0; j < width; ++j) out[j] = factor * prefix_buffer[j];
-                for (size_t b = 0; b < q; ++b) {
-                    const T coeff = transpose ? A[b * q + a] : A[a * q + b];
-                    const T* in = src + (i * q + b) * width;
-                    for (size_t j = 0; j < width; ++j) out[j] += coeff * in[j];
+}
+
+template<class Input, class T>
+void poly_forward(Input input, T* out, T* state, uint64_t batch,
+                   const BranchedPolyDims& d, bool grid, int jobs) {
+    if (!jobs) throw std::invalid_argument("n_jobs cannot be 0");
+    if (!batch) return;
+    if (!out || (d.cells && !input.x)) throw std::invalid_argument("null branched polynomial kernel buffer");
+    auto worker = [&](uint64_t begin, uint64_t end) {
+        std::vector<double> row((Input::rbf ? 2 : 1)*std::min(d.rows,d.cols));
+        for (uint64_t b = begin; b < end; ++b)
+            poly_pair(input.pair(b,d), out+b*d.output, state ? state+b*d.vertices : nullptr,
+                       d, grid, row.data());
+    };
+    if (jobs == 1 || batch == 1) worker(0, batch);
+    else spawn_batch_threads(batch, jobs, worker);
+}
+
+template<class Input, class T>
+void poly_backward(Input input, const T* derivs, const T* state, T* grad, T* dx, T* dy,
+                    uint64_t batch, const BranchedPolyDims& d, bool grid, int jobs) {
+    if (!jobs) throw std::invalid_argument("n_jobs cannot be 0");
+    if (!batch || (!Input::paths && !d.cells)) return;
+    if (!input.x || !derivs || (Input::paths ? !dx && !dy : !grad))
+        throw std::invalid_argument("null branched polynomial kernel backward buffer");
+    auto worker = [&](uint64_t begin, uint64_t end) {
+        std::vector<T> recomputed(state ? 0 : d.vertices);
+        const uint64_t width = (Input::rbf ? 2 : 1)*std::min(d.rows,d.cols);
+        std::vector<double> row(state ? d.cols : std::max(d.cols, width));
+        for (uint64_t b = begin; b < end; ++b) {
+            const auto pair = input.pair(b,d);
+            T* gx = dx ? dx+b*d.rows*input.dim : nullptr;
+            T* gy = dy ? dy+b*d.cols*input.dim : nullptr;
+            if (gx) std::fill_n(gx, d.rows*input.dim, T(0));
+            if (gy) std::fill_n(gy, d.cols*input.dim, T(0));
+            if (pair.pullback) *pair.pullback = T(0);
+            if (!d.cells) continue;
+            double pull = 0.;
+            const T* w = state ? state+b*d.vertices : recomputed.data();
+            if (!state)
+                poly_pair(pair, static_cast<T*>(nullptr), recomputed.data(), d, false, row.data());
+            for (uint64_t j = 0; j < d.cols; ++j)
+                if (w[j] != T(1)) branched_poly_check_status(16);
+            const T* seed = derivs+b*d.output;
+            // Include the two leading boundaries for the path chain rule.
+            constexpr uint64_t first = Input::paths ? 0 : 1;
+            std::fill_n(row.data(), d.cols, 0.);
+            for (uint64_t i = d.rows; i-- > first;) {
+                if (w[i*d.cols] != T(1)) branched_poly_check_status(16);
+                double right = 0., diagonal = 0.;
+                for (uint64_t j = d.cols; j-- > first;) {
+                    const uint64_t k = i*d.cols+j;
+                    if (!(w[k] > 0) || !std::isfinite(w[k])) branched_poly_check_status(16);
+                    const double v = grid ? seed[k] : (k == d.vertices-1 ? seed[0] : 0.);
+                    const double down = row[j];
+                    const double g = i && j ? branched_poly_gradient(
+                        w, v, down, right, diagonal, i, j, d.rows, d.cols) : 0.;
+                    if constexpr (Input::paths)
+                        pull += pair.accumulate(gx, gy, i, j, g, down, right, diagonal);
+                    else
+                        grad[b*d.cells+(i-1)*(d.cols-1)+j-1] = T(g);
+                    diagonal = down;
+                    row[j] = right = g;
                 }
             }
-            for (size_t b = 0; b < q; ++b) {
-                const T* in = src + (i * q + b) * width;
-                const T factor = transpose ? 1.0 : w[b];
-                for (size_t j = 0; j < width; ++j) prefix_buffer[j] += factor * in[j];
-            }
+            if (pair.pullback) *pair.pullback = T(pull);
         }
-    }
-
-    void integrate_y(const T* src, T* dst, size_t height, size_t ny,
-                     size_t q, const T* A, const T* w, bool transpose) {
-        const size_t width = ny * q;
-        for (size_t i = 0; i < height; ++i) {
-            T prefix = 0.0;
-            for (size_t step = 0; step < ny; ++step) {
-                const size_t j = transpose ? ny - 1 - step : step;
-                const T* in = src + i * width + j * q;
-                T* out = dst + i * width + j * q;
-                for (size_t a = 0; a < q; ++a) {
-                    T val = (transpose ? w[a] : 1.0) * prefix;
-                    for (size_t b = 0; b < q; ++b)
-                        val += (transpose ? A[b * q + a] : A[a * q + b]) * in[b];
-                    out[a] = val;
-                }
-                for (size_t b = 0; b < q; ++b) prefix += (transpose ? 1.0 : w[b]) * in[b];
-            }
-        }
-    }
-
-};
+    };
+    if (jobs == 1 || batch == 1) worker(0, batch);
+    else spawn_batch_threads(batch, jobs, worker);
 }
 
 template<std::floating_point T>
-void branched_sig_kernel_poly_(const T* gram, T* out, T* state,
-         uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2,
-         uint64_t depth, uint64_t order, bool grid, int jobs) {
-    const BranchedPolyDims d(l1, l2, depth, order, grid, batch, dim);
-    if (jobs == 0) throw std::invalid_argument("n_jobs cannot be 0");
-    if (batch == 0) return;
-    if (!out) throw std::invalid_argument("branched polynomial kernel output pointer must not be null");
-    if (d.cells && !gram) throw std::invalid_argument("branched polynomial kernel gram pointer must not be null");
-    if (depth <= 1 || !d.cells) {
-        branched_sig_kernel_<T>(gram, out, batch, dim, l1, l2, depth, 0, 0, grid, jobs);
-        return;
-    }
-    const auto tables = get_branched_poly_tables<T>(order);
-    spawn_batch_threads(batch, jobs, [&](uint64_t begin, uint64_t end) {
-        thread_local std::vector<T> storage;
-        storage.resize(d.scratch);
-        BranchedPolyWorkspace<T> work(storage.data(), d);
-        CpuPolyOps<T> ops{work.column_prefix};
-        for (uint64_t b = begin; b < end; ++b)
-            branched_poly_forward_pair(gram+b*d.cells, out+b*d.output,
-                state ? state+b*d.state : nullptr, work, d, depth, tables->data.data(), grid, ops);
+void branched_sig_kernel_polynomial_(const T* gram, T* out, T* state, uint64_t batch, uint64_t dim,
+                                uint64_t l1, uint64_t l2, bool grid, int jobs) {
+    const BranchedPolyDims d(l1, l2, grid, batch, dim);
+    poly_forward(PolyInput<T, PolySource::Gram>{gram}, out, state, batch, d, grid, jobs);
+}
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_backprop_(const T* gram, T* grad, const T* derivs, const T* state,
+                                         uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2,
+                                         bool grid, int jobs) {
+    const BranchedPolyDims d(l1, l2, grid, batch, dim);
+    poly_backward<PolyInput<T, PolySource::Gram>, T>({gram}, derivs, state, grad, nullptr, nullptr,
+                                                       batch, d, grid, jobs);
+}
+
+template<std::floating_point T>
+void branched_sig_kernel_polynomial_paths_(const T* x, const T* y, T* out, T* state,
+                                      uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2,
+                                      bool grid, int kernel_type, T param, const T* gain, int jobs) {
+    const BranchedPolyDims d(l1, l2, grid, batch, dim);
+    with_poly_paths(x, y, batch, dim, d, kernel_type, param, gain, static_cast<T*>(nullptr), [&](auto input) {
+        poly_forward(input, out, state, batch, d, grid, jobs);
     });
 }
 
 template<std::floating_point T>
-void branched_sig_kernel_poly_backprop_(const T* gram, T* grad, const T* derivs, const T* state,
-              uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2,
-              uint64_t depth, uint64_t order, bool grid, int jobs) {
-    const BranchedPolyDims d(l1, l2, depth, order, grid, batch, dim);
-    if (jobs == 0) throw std::invalid_argument("n_jobs cannot be 0");
-    if (batch == 0 || !d.cells) return;
-    if (!gram) throw std::invalid_argument("branched polynomial kernel gram pointer must not be null");
-    if (!grad) throw std::invalid_argument("branched polynomial kernel gram derivative pointer must not be null");
-    if (!derivs) throw std::invalid_argument("branched polynomial kernel output derivative pointer must not be null");
-    if (depth <= 1) {
-        batch_branched_sig_kernel_backprop_<T>(gram, grad, derivs, nullptr, batch, dim, l1, l2, depth, 0, 0, grid, jobs);
-        return;
-    }
-    const auto tables = get_branched_poly_tables<T>(order);
-    const auto elements = branched_poly_add(d.scratch, state ? 0 : d.state);
-    branched_poly_mul(elements, sizeof(T));
-    spawn_batch_threads(batch, jobs, [&](uint64_t begin, uint64_t end) {
-        thread_local std::vector<T> storage;
-        storage.resize(elements);
-        BranchedPolyWorkspace<T> work(storage.data(), d);
-        CpuPolyOps<T> ops{work.column_prefix};
-        for (uint64_t b = begin; b < end; ++b)
-            branched_poly_backprop_pair(gram+b*d.cells, grad+b*d.cells, derivs+b*d.output,
-                state ? state+b*d.state : nullptr, work, d, depth, tables->data.data(), grid, ops);
+void branched_sig_kernel_polynomial_paths_backprop_(const T* x, const T* y, const T* derivs, const T* state,
+                                               T* dx, T* dy, uint64_t batch, uint64_t dim,
+                                               uint64_t l1, uint64_t l2, bool grid,
+                                               int kernel_type, T param, const T* gain, T* pullback, int jobs) {
+    const BranchedPolyDims d(l1, l2, grid, batch, dim);
+    with_poly_paths(x, y, batch, dim, d, kernel_type, param, gain, pullback, [&](auto input) {
+        poly_backward(input, derivs, state, static_cast<T*>(nullptr), dx, dy, batch, d, grid, jobs);
     });
 }
 
-template void branched_sig_kernel_poly_<float>(const float* gram, float* out, float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid, int jobs);
-
-template void branched_sig_kernel_poly_backprop_<float>(const float* gram, float* grad, const float* derivs, const float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid, int jobs);
-
-template void branched_sig_kernel_poly_<double>(const double* gram, double* out, double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid, int jobs);
-
-template void branched_sig_kernel_poly_backprop_<double>(const double* gram, double* grad, const double* derivs, const double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, uint64_t depth, uint64_t order, bool grid, int jobs);
-
+template void branched_sig_kernel_polynomial_paths_<float>(const float* x, const float* y, float* out, float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int kernel_type, float param, const float* gain, int jobs);
+template void branched_sig_kernel_polynomial_paths_<double>(const double* x, const double* y, double* out, double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int kernel_type, double param, const double* gain, int jobs);
+template void branched_sig_kernel_polynomial_paths_backprop_<float>(const float* x, const float* y, const float* derivs, const float* state, float* dx, float* dy, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int kernel_type, float param, const float* gain, float* pullback, int jobs);
+template void branched_sig_kernel_polynomial_paths_backprop_<double>(const double* x, const double* y, const double* derivs, const double* state, double* dx, double* dy, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int kernel_type, double param, const double* gain, double* pullback, int jobs);
+template void branched_sig_kernel_polynomial_<float>(const float* gram, float* out, float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int jobs);
+template void branched_sig_kernel_polynomial_<double>(const double* gram, double* out, double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int jobs);
+template void branched_sig_kernel_polynomial_backprop_<float>(const float* gram, float* grad, const float* derivs, const float* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int jobs);
+template void branched_sig_kernel_polynomial_backprop_<double>(const double* gram, double* grad, const double* derivs, const double* state, uint64_t batch, uint64_t dim, uint64_t l1, uint64_t l2, bool grid, int jobs);
 }
 }
 HWY_AFTER_NAMESPACE();

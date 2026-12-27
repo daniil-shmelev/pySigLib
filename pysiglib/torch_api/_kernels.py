@@ -255,20 +255,30 @@ def sig_kernel_gram(
 sig_kernel_gram.__doc__ = sig_kernel_gram_forward.__doc__
 
 
+def _diagonal_corrections(path, corrections, method):
+    """Give an uncorrected path a zero correction if the other one is corrected, so that both self-kernels use the same solver."""
+    given = [c for c in corrections if c is not None and c.numel()]
+    if method != "polynomial" or len(given) != 1:
+        return corrections
+    zero = path.new_zeros(given[0].shape[-1])
+    return [c if c is given[0] else zero for c in corrections]
+
+
 class BranchedSigKernel(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, return_grid):
+    def forward(ctx, path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction2, n_jobs, return_grid):
+        fits = []
         result = branched_sig_kernel_forward(
             path1, path2, depth, dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug,
-            lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
-            return_grid=return_grid, _return_state=method == "polynomial")
+            lead_lag=lead_lag, end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs,
+            return_grid=return_grid, _save_fits=fits, _return_state=method == "polynomial")
         if method == "polynomial":
             result, solver_state = result
         else:
             solver_state = path1.new_empty(0)
 
-        ctx.save_for_backward(path1, path2, solver_state)
+        ctx.save_for_backward(path1, path2, solver_state, *fits)
         ctx.depth = depth
         ctx.dyadic_order = dyadic_order
         ctx.method = method
@@ -277,6 +287,7 @@ class BranchedSigKernel(torch.autograd.Function):
         ctx.time_aug = time_aug
         ctx.lead_lag = lead_lag
         ctx.end_time = end_time
+        ctx.corrections = [c if c is None else c.detach().clone() for c in (correction1, correction2)]
         ctx.return_grid = return_grid
         ctx.n_jobs = n_jobs
 
@@ -288,21 +299,22 @@ class BranchedSigKernel(torch.autograd.Function):
         left_deriv = ctx.needs_input_grad[0]
         right_deriv = ctx.needs_input_grad[1]
 
-        path1, path2, solver_state = ctx.saved_tensors
+        path1, path2, solver_state, *fits = ctx.saved_tensors
         new_derivs = branched_sig_kernel_backprop(
             grad_output, path1, path2, ctx.depth, ctx.dyadic_order, method=ctx.method, order=ctx.order,
             static_kernel=ctx.static_kernel,
             time_aug=ctx.time_aug, lead_lag=ctx.lead_lag, end_time=ctx.end_time,
+            correction1=ctx.corrections[0], correction2=ctx.corrections[1],
             left_deriv=left_deriv, right_deriv=right_deriv,
-            _state=solver_state if ctx.method == "polynomial" else None, k_stack=None, n_jobs=ctx.n_jobs, return_grid=ctx.return_grid)
+            _fits=fits, _state=solver_state if ctx.method == "polynomial" else None, k_stack=None, n_jobs=ctx.n_jobs, return_grid=ctx.return_grid)
 
-        return (new_derivs[0], new_derivs[1]) + (None,) * 10
+        return (new_derivs[0], new_derivs[1]) + (None,) * 12
 
 
 def branched_sig_kernel(
         path1: Union[np.ndarray, torch.Tensor],
         path2: Union[np.ndarray, torch.Tensor],
-        depth: int,
+        depth: Optional[int] = None,
         dyadic_order: Optional[Union[int, tuple]] = None,
         *,
         method: str = "finite_difference",
@@ -311,21 +323,26 @@ def branched_sig_kernel(
         time_aug: bool = False,
         lead_lag: bool = False,
         end_time: float = 1.,
+        correction1: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        correction2: Optional[Union[np.ndarray, torch.Tensor]] = None,
         n_jobs: int = 1,
         return_grid: bool = False,
         normalize: bool = False
 ) -> Union[np.ndarray, torch.Tensor]:
-    if not isinstance(path1, torch.Tensor) or not isinstance(path2, torch.Tensor):
+    if (not isinstance(path1, torch.Tensor) or not isinstance(path2, torch.Tensor)
+            or not torch.is_grad_enabled() or not (path1.requires_grad or path2.requires_grad)):
         return branched_sig_kernel_forward(
             path1, path2, depth, dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, return_grid=return_grid, normalize=normalize)
+            end_time=end_time, correction1=correction1, correction2=correction2,
+            n_jobs=n_jobs, return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
-    k = BranchedSigKernel.apply(path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, return_grid)
+    k = BranchedSigKernel.apply(path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction2, n_jobs, return_grid)
     if normalize:
-        k1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, False)
-        k2 = BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, False)
+        c1, c2 = _diagonal_corrections(path1, (correction1, correction2), method)
+        k1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c1, c1, n_jobs, False)
+        k2 = BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c2, c2, n_jobs, False)
         k = _safe_normalize(k, k1, k2, "branched_sig_kernel(normalize=True)")
     return k
 
@@ -335,14 +352,15 @@ branched_sig_kernel.__doc__ = branched_sig_kernel_forward.__doc__
 
 class BranchedSigKernelGram(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid):
+    def forward(ctx, path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, correction1, correction2, n_jobs, max_batch, return_grid):
+        fits = []
         result = branched_sig_kernel_gram_forward(
             path1, path2, depth, dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug,
-            lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
-            max_batch=max_batch, return_grid=return_grid)
+            lead_lag=lead_lag, end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs,
+            max_batch=max_batch, return_grid=return_grid, _save_fits=fits)
 
-        ctx.save_for_backward(path1, path2)
+        ctx.save_for_backward(path1, path2, *fits)
         ctx.symmetric = path1 is path2
         ctx.depth = depth
         ctx.dyadic_order = dyadic_order
@@ -352,6 +370,7 @@ class BranchedSigKernelGram(torch.autograd.Function):
         ctx.time_aug = time_aug
         ctx.lead_lag = lead_lag
         ctx.end_time = end_time
+        ctx.corrections = [c if c is None else c.detach().clone() for c in (correction1, correction2)]
         ctx.n_jobs = n_jobs
         ctx.max_batch = max_batch
         ctx.return_grid = return_grid
@@ -364,7 +383,7 @@ class BranchedSigKernelGram(torch.autograd.Function):
         left_deriv = ctx.needs_input_grad[0]
         right_deriv = ctx.needs_input_grad[1]
 
-        path1, path2 = ctx.saved_tensors
+        path1, path2, *fits = ctx.saved_tensors
         if ctx.symmetric:
             path2 = path1
 
@@ -372,17 +391,18 @@ class BranchedSigKernelGram(torch.autograd.Function):
             grad_output, path1, path2, ctx.depth, ctx.dyadic_order, method=ctx.method, order=ctx.order,
             static_kernel=ctx.static_kernel,
             time_aug=ctx.time_aug, lead_lag=ctx.lead_lag, end_time=ctx.end_time,
+            correction1=ctx.corrections[0], correction2=ctx.corrections[1],
             left_deriv=left_deriv, right_deriv=right_deriv,
             k_stack=None, n_jobs=ctx.n_jobs, return_grid=ctx.return_grid,
-            max_batch=ctx.max_batch)
+            max_batch=ctx.max_batch, _fits=fits)
 
-        return (new_derivs[0], new_derivs[1]) + (None,) * 11
+        return (new_derivs[0], new_derivs[1]) + (None,) * 13
 
 
 def branched_sig_kernel_gram(
         path1: Union[np.ndarray, torch.Tensor],
         path2: Union[np.ndarray, torch.Tensor],
-        depth: int,
+        depth: Optional[int] = None,
         dyadic_order: Optional[Union[int, tuple]] = None,
         *,
         method: str = "finite_difference",
@@ -391,6 +411,8 @@ def branched_sig_kernel_gram(
         time_aug: bool = False,
         lead_lag: bool = False,
         end_time: float = 1.,
+        correction1: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        correction2: Optional[Union[np.ndarray, torch.Tensor]] = None,
         n_jobs: int = 1,
         max_batch: int = -1,
         return_grid: bool = False,
@@ -400,16 +422,17 @@ def branched_sig_kernel_gram(
         return branched_sig_kernel_gram_forward(
             path1, path2, depth, dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
-            return_grid=return_grid, normalize=normalize)
+            end_time=end_time, correction1=correction1, correction2=correction2,
+            n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid, normalize=normalize)
     if normalize and return_grid:
         raise ValueError("normalize=True cannot be used with return_grid=True")
     gram = BranchedSigKernelGram.apply(
         path1, path2, depth, dyadic_order, method, order, static_kernel, time_aug,
-        lead_lag, end_time, n_jobs, max_batch, return_grid)
+        lead_lag, end_time, correction1, correction2, n_jobs, max_batch, return_grid)
     if normalize:
-        d1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, False)
-        d2 = d1 if path1 is path2 else BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, n_jobs, False)
+        c1, c2 = _diagonal_corrections(path1, (correction1, correction2), method)
+        d1 = BranchedSigKernel.apply(path1, path1, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c1, c1, n_jobs, False)
+        d2 = d1 if path1 is path2 and c1 is c2 else BranchedSigKernel.apply(path2, path2, depth, dyadic_order, method, order, static_kernel, time_aug, lead_lag, end_time, c2, c2, n_jobs, False)
         d1 = d1.reshape(tuple(path1.shape[:-2]) + (1,) * len(path2.shape[:-2]))
         d2 = d2.reshape((1,) * len(path1.shape[:-2]) + tuple(path2.shape[:-2]))
         gram = _safe_normalize(gram, d1, d2, "branched_sig_kernel_gram(normalize=True)")

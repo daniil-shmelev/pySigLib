@@ -16,7 +16,6 @@
 #pragma once
 #include "common/cppch.h"
 #include "preparation/polynomial_sig_kernel/polynomial_sig_kernel_tables.h"
-#include "preparation/polynomial_sig_kernel/branched_polynomial_tables.h"
 
 template<std::floating_point T>
 using sig_poly_tables = PolynomialSigKernelTables<T>;
@@ -24,7 +23,3 @@ using sig_poly_tables = PolynomialSigKernelTables<T>;
 template<std::floating_point T>
 std::shared_ptr<const sig_poly_tables<T>> get_sig_poly_tables_(uint64_t order);
 void clear_sig_poly_table_cache();
-
-template<typename T>
-std::shared_ptr<const BranchedPolynomialTables<T>> get_branched_poly_tables(uint64_t order);
-void clear_branched_poly_table_cache();

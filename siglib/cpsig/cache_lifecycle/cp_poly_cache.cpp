@@ -56,23 +56,3 @@ void clear_sig_poly_table_cache() {
 
 template std::shared_ptr<const sig_poly_tables<float>> get_sig_poly_tables_<float>(uint64_t);
 template std::shared_ptr<const sig_poly_tables<double>> get_sig_poly_tables_<double>(uint64_t);
-template<typename T> struct TableCache {
-    std::mutex mutex;
-    std::vector<std::shared_ptr<const BranchedPolynomialTables<T>>> entries;
-};
-template<typename T> TableCache<T>& table_cache() { static TableCache<T> c; return c; }
-template<typename T> std::shared_ptr<const BranchedPolynomialTables<T>> get_branched_poly_tables(uint64_t order) {
-    auto& c = table_cache<T>();
-    std::lock_guard<std::mutex> lock(c.mutex);
-    if (c.entries.empty()) c.entries.resize(65);
-    auto& entry = c.entries[order];
-    if (!entry) entry = std::make_shared<const BranchedPolynomialTables<T>>(order);
-    return entry;
-}
-void clear_branched_poly_table_cache() {
-    { auto& c = table_cache<float>(); std::lock_guard<std::mutex> lock(c.mutex); decltype(c.entries)().swap(c.entries); }
-    { auto& c = table_cache<double>(); std::lock_guard<std::mutex> lock(c.mutex); decltype(c.entries)().swap(c.entries); }
-}
-
-template std::shared_ptr<const BranchedPolynomialTables<float>> get_branched_poly_tables<float>(uint64_t);
-template std::shared_ptr<const BranchedPolynomialTables<double>> get_branched_poly_tables<double>(uint64_t);

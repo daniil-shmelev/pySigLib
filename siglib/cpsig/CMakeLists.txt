@@ -7,7 +7,6 @@ endif()
 
 add_library(cpsig SHARED
     common/multithreading.cpp
-    kernels/cp_branched_polynomial_sig_kernel.cpp
     log_sig/cp_bch.cpp
     cache_lifecycle/cp_branched_cache.cpp
     cache_lifecycle/cp_branched_log_cache.cpp
@@ -110,6 +109,7 @@ endif()
 set(_cpsig_kernels
     log_sig/cp_bch_impl.cpp
     branched/cp_branched_log_signature_impl.cpp
+    kernels/cp_branched_polynomial_corrected_sig_kernel_impl.cpp
     kernels/cp_branched_polynomial_sig_kernel_impl.cpp
     branched/cp_branched_sig_coef_impl.cpp
     kernels/cp_branched_sig_kernel_impl.cpp

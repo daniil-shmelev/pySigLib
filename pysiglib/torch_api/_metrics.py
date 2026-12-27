@@ -125,64 +125,64 @@ sig_mmd.__doc__ = sig_mmd_forward.__doc__
 
 
 def branched_sig_score(
-    sample1, sample2, depth, dyadic_order=None, *,
+    sample1, sample2, depth=None, dyadic_order=None, *,
     method="finite_difference", order=None,
     lam=1.0,
     static_kernel=None, time_aug=False, lead_lag=False, end_time=1.0,
-    n_jobs=1, max_batch=-1,
+    correction1=None, correction2=None, n_jobs=1, max_batch=-1,
 ):
     if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
         return branched_sig_score_forward(
             sample1, sample2, depth, dyadic_order=dyadic_order, method=method, order=order,
             lam=lam, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
+            end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch)
     return _branched_sig_score(
         branched_sig_kernel_gram, _as_tensor_safe, sample1, sample2, depth,
         dyadic_order=dyadic_order, method=method, order=order, lam=lam,
         static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-        end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
+        end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch)
 
 
 branched_sig_score.__doc__ = branched_sig_score_forward.__doc__
 
 
 def expected_branched_sig_score(
-    sample1, sample2, depth, dyadic_order=None, *,
+    sample1, sample2, depth=None, dyadic_order=None, *,
     method="finite_difference", order=None,
     lam=1.0,
     static_kernel=None, time_aug=False, lead_lag=False, end_time=1.0,
-    n_jobs=1, max_batch=-1,
+    correction1=None, correction2=None, n_jobs=1, max_batch=-1,
 ):
     if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
         return expected_branched_sig_score_forward(
             sample1, sample2, depth, dyadic_order=dyadic_order, method=method, order=order,
             lam=lam, static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
+            end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch)
     return branched_sig_score(
         sample1, sample2, depth, dyadic_order, method=method, order=order, lam=lam,
         static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-        end_time=end_time, n_jobs=n_jobs, max_batch=max_batch).mean().reshape(1)
+        end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch).mean().reshape(1)
 
 
 expected_branched_sig_score.__doc__ = expected_branched_sig_score_forward.__doc__
 
 
 def branched_sig_mmd(
-    sample1, sample2, depth, dyadic_order=None, *,
+    sample1, sample2, depth=None, dyadic_order=None, *,
     method="finite_difference", order=None,
     static_kernel=None, time_aug=False, lead_lag=False, end_time=1.0,
-    n_jobs=1, max_batch=-1,
+    correction1=None, correction2=None, n_jobs=1, max_batch=-1,
 ):
     if not isinstance(sample1, torch.Tensor) or not isinstance(sample2, torch.Tensor):
         return branched_sig_mmd_forward(
             sample1, sample2, depth, dyadic_order=dyadic_order, method=method, order=order,
             static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
+            end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch)
     return _branched_sig_mmd(
         branched_sig_kernel_gram, _as_tensor_safe, sample1, sample2, depth,
         dyadic_order=dyadic_order, method=method, order=order,
         static_kernel=static_kernel, time_aug=time_aug, lead_lag=lead_lag,
-        end_time=end_time, n_jobs=n_jobs, max_batch=max_batch)
+        end_time=end_time, correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch)
 
 
 branched_sig_mmd.__doc__ = branched_sig_mmd_forward.__doc__

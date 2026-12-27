@@ -19,10 +19,16 @@ sig_kernel_backprop
 .. doxygengroup:: sig_kernel_backprop_functions
    :content-only:
 
-branched_sig_kernel_poly
-------------------------
+branched_sig_kernel_polynomial
+------------------------------
 
-.. doxygengroup:: branched_sig_kernel_poly_functions
+.. doxygengroup:: branched_sig_kernel_polynomial_functions
+   :content-only:
+
+branched_sig_kernel_polynomial_corrected
+----------------------------------------
+
+.. doxygengroup:: branched_sig_kernel_polynomial_corrected_functions
    :content-only:
 
 branched_sig_kernel

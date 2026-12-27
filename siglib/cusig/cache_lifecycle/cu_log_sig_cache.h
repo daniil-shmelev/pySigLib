@@ -451,14 +451,12 @@ void release_log_sig_cache_state();
 void clear_cuda_branched_sig_gpu_cache_();
 void clear_cuda_branched_log_sig_gpu_cache_();
 void release_sig_kernel_poly_state();
-void release_branched_sig_kernel_poly_state();
 
 inline void clear_cache_cuda_(bool use_disk) {
 	release_log_sig_cache_state();
 	clear_cuda_branched_sig_gpu_cache_();
 	clear_cuda_branched_log_sig_gpu_cache_();
 	release_sig_kernel_poly_state();
-	release_branched_sig_kernel_poly_state();
 	if (use_disk) {
 		ensure_cuda_cache_dir_();
 		std::filesystem::remove_all(

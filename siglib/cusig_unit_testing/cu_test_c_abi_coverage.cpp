@@ -16,6 +16,7 @@
 #include "cu_test_helpers.h"
 #include "trees/basis_counts.h"
 
+#include <algorithm>
 #include <cmath>
 #include <type_traits>
 #include <vector>
@@ -203,11 +204,11 @@ void check_cuda_kernels_and_branched() {
     std::vector<T> p2 = { T(0), T(0), T(-0.1), T(0.18), T(0.2), T(0.05) };
     std::vector<T> g = make_gram(p1, p2, dim, len1, len2);
     const uint64_t g_len = (len1 - 1) * (len2 - 1);
-    const uint64_t depth = 2, order = 3;
+    const uint64_t depth = 2;
     const double tol = std::is_same_v<T, float> ? 1e-4 : 1e-10;
 
     DeviceBuffer<T> d_p1(p1), d_p2(p2), d_g(g), d_one(std::vector<T>{ T(1) });
-    DeviceBuffer<T> d_bk_fd(1), d_bk_poly(1), d_bk_grad_fd(g_len), d_bk_grad_poly(g_len);
+    DeviceBuffer<T> d_bk_fd(1), d_bk_grad_fd(g_len);
     if constexpr (std::is_same_v<T, float>) {
         DeviceBuffer<float> d_kf(1), d_kpf(1), d_kgrid(len1 * len2), d_kg(g_len), d_g1(p1.size()), d_g2(p2.size());
         ASSERT_EQ(0, sig_kernel_cuda_f(d_g.data(), d_kf.data(), 1, dim, len1, len2, 0, 0, false));
@@ -224,32 +225,23 @@ void check_cuda_kernels_and_branched() {
 
         ASSERT_EQ(0, branched_sig_kernel_cuda_f(d_g.data(), d_bk_fd.data(), 1, dim, len1, len2, depth, 0, 0, false));
         ASSERT_EQ(0, branched_sig_kernel_backprop_cuda_f(d_g.data(), d_bk_grad_fd.data(), d_one.data(), nullptr, 1, dim, len1, len2, depth, 0, 0, false));
-        ASSERT_EQ(0, branched_sig_kernel_poly_cuda_f(d_g.data(), d_bk_poly.data(), nullptr, 1, dim, len1, len2, depth, order, false));
-        ASSERT_EQ(0, branched_sig_kernel_poly_backprop_cuda_f(d_g.data(), d_bk_grad_poly.data(), d_one.data(), nullptr, 1, dim, len1, len2, depth, order, false));
     } else {
         ASSERT_EQ(0, branched_sig_kernel_cuda_d(d_g.data(), d_bk_fd.data(), 1, dim, len1, len2, depth, 0, 0, false));
         ASSERT_EQ(0, branched_sig_kernel_backprop_cuda_d(d_g.data(), d_bk_grad_fd.data(), d_one.data(), nullptr, 1, dim, len1, len2, depth, 0, 0, false));
-        ASSERT_EQ(0, branched_sig_kernel_poly_cuda_d(d_g.data(), d_bk_poly.data(), nullptr, 1, dim, len1, len2, depth, order, false));
-        ASSERT_EQ(0, branched_sig_kernel_poly_backprop_cuda_d(d_g.data(), d_bk_grad_poly.data(), d_one.data(), nullptr, 1, dim, len1, len2, depth, order, false));
         EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
         auto grad_fd = d_bk_grad_fd.download();
-        auto grad_poly = d_bk_grad_poly.download();
         const double eps = 1e-6;
         for (uint64_t idx = 0; idx < g_len; ++idx) {
             std::vector<double> gp = g, gm = g;
             gp[idx] += eps; gm[idx] -= eps;
-            DeviceBuffer<double> d_gp(gp), d_gm(gm), d_vp(1), d_vm(1), d_pp(1), d_pm(1);
+            DeviceBuffer<double> d_gp(gp), d_gm(gm), d_vp(1), d_vm(1);
             ASSERT_EQ(0, branched_sig_kernel_cuda_d(d_gp.data(), d_vp.data(), 1, dim, len1, len2, depth, 0, 0, false));
             ASSERT_EQ(0, branched_sig_kernel_cuda_d(d_gm.data(), d_vm.data(), 1, dim, len1, len2, depth, 0, 0, false));
             EXPECT_NEAR(grad_fd[idx], (d_vp.download()[0] - d_vm.download()[0]) / (2. * eps), 1e-6);
-            ASSERT_EQ(0, branched_sig_kernel_poly_cuda_d(d_gp.data(), d_pp.data(), nullptr, 1, dim, len1, len2, depth, order, false));
-            ASSERT_EQ(0, branched_sig_kernel_poly_cuda_d(d_gm.data(), d_pm.data(), nullptr, 1, dim, len1, len2, depth, order, false));
-            EXPECT_NEAR(grad_poly[idx], (d_pp.download()[0] - d_pm.download()[0]) / (2. * eps), 1e-6);
         }
     }
     EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
     EXPECT_GT(d_bk_fd.download()[0], T(0));
-    EXPECT_GT(d_bk_poly.download()[0], T(0));
 
     // branched_log_sig_join_cuda & float branched ops
     const uint64_t max_nodes = 2;
@@ -305,6 +297,133 @@ void check_cuda_kernels_and_branched() {
         EXPECT_NEAR(static_cast<double>(bls_join[i]), static_cast<double>(bls_ext[i]), tol);
 }
 
+// Single-pair calls of the infinite-depth kernel functions in dimension 2. Corrected paths have levels 1 and 2.
+template<typename T>
+struct BranchedPoly {
+    using Vec = std::vector<T>;
+
+    static Vec scale(const Vec& gram, uint64_t segments) {
+        DeviceBuffer<T> d_gram(gram), d_fit(2);
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_scale_cuda_f(d_gram.data(), d_fit.data(), 1, segments));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_scale_cuda_d(d_gram.data(), d_fit.data(), 1, segments));
+        return d_fit.download();
+    }
+
+    static Vec scale_linear(const Vec& increments) {
+        DeviceBuffer<T> d_increments(increments), d_fit(2);
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_scale_linear_cuda_f(d_increments.data(), d_fit.data(), 1, increments.size() / 2, 2));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_scale_linear_cuda_d(d_increments.data(), d_fit.data(), 1, increments.size() / 2, 2));
+        return d_fit.download();
+    }
+
+    static Vec kernel(const Vec& gram, uint64_t len1, uint64_t len2, bool grid) {
+        DeviceBuffer<T> d_gram(gram), d_out(grid ? len1 * len2 : 1);
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_cuda_f(d_gram.data(), d_out.data(), nullptr, 1, 2, len1, len2, grid));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_cuda_d(d_gram.data(), d_out.data(), nullptr, 1, 2, len1, len2, grid));
+        return d_out.download();
+    }
+
+    static Vec kernel_grad(const Vec& gram, uint64_t len1, uint64_t len2) {
+        const Vec one = { T(1) };
+        DeviceBuffer<T> d_gram(gram), d_one(one), d_grad(gram.size());
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_backprop_cuda_f(d_gram.data(), d_grad.data(), d_one.data(), nullptr, 1, 2, len1, len2, false));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_backprop_cuda_d(d_gram.data(), d_grad.data(), d_one.data(), nullptr, 1, 2, len1, len2, false));
+        return d_grad.download();
+    }
+
+    static Vec corrected_scale(const Vec& gen, uint64_t order) {
+        DeviceBuffer<T> d_gen(gen), d_fit(2);
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_corrected_scale_cuda_f(d_gen.data(), d_fit.data(), 1, gen.size() / 6, 2, 2, order));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_corrected_scale_cuda_d(d_gen.data(), d_fit.data(), 1, gen.size() / 6, 2, 2, order));
+        return d_fit.download();
+    }
+
+    static Vec corrected(const Vec& gen1, const Vec& gen2, uint64_t order) {
+        DeviceBuffer<T> d_gen1(gen1), d_gen2(gen2), d_out(1);
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_corrected_cuda_f(d_gen1.data(), d_gen2.data(), d_out.data(), 1, 2, 2, gen1.size() / 6, gen2.size() / 6, order, false));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_corrected_cuda_d(d_gen1.data(), d_gen2.data(), d_out.data(), 1, 2, 2, gen1.size() / 6, gen2.size() / 6, order, false));
+        return d_out.download();
+    }
+
+    static std::vector<Vec> corrected_grad(const Vec& gen1, const Vec& gen2, uint64_t order) {
+        const Vec one = { T(1) };
+        DeviceBuffer<T> d_gen1(gen1), d_gen2(gen2), d_one(one), d_grad1(gen1.size() / 3), d_grad2(gen2.size() / 3), d_pull1(1), d_pull2(1);
+        if constexpr (std::is_same_v<T, float>) EXPECT_EQ(0, branched_sig_kernel_polynomial_corrected_backprop_cuda_f(d_gen1.data(), d_gen2.data(), d_one.data(), d_grad1.data(), d_grad2.data(), d_pull1.data(), d_pull2.data(), 1, 2, 2, gen1.size() / 6, gen2.size() / 6, order, false));
+        else EXPECT_EQ(0, branched_sig_kernel_polynomial_corrected_backprop_cuda_d(d_gen1.data(), d_gen2.data(), d_one.data(), d_grad1.data(), d_grad2.data(), d_pull1.data(), d_pull2.data(), 1, 2, 2, gen1.size() / 6, gen2.size() / 6, order, false));
+        return { d_grad1.download(), d_grad2.download(), d_pull1.download(), d_pull2.download() };
+    }
+};
+
+template<typename T>
+void check_cuda_branched_poly_kernels() {
+    using K = BranchedPoly<T>;
+    const uint64_t dim = 2, len1 = 4, len2 = 3;
+    const std::vector<T> p1 = { T(0), T(0), T(0.9), T(-0.6), T(1.4), T(0.7), T(0.5), T(1.3) };
+    const std::vector<T> p2 = { T(0), T(0), T(-0.7), T(1.1), T(1.2), T(0.4) };
+    const double tol = std::is_same_v<T, float> ? 1e-4 : 1e-10;
+
+    // The scale a solves max_s K(a x, a x)(s, s) = 4 - 3 a^2.
+    auto self = make_gram(p1, p1, dim, len1, len1);
+    const auto fit = K::scale(self, len1 - 1);
+    const T a = fit[0];
+    ASSERT_GT(a, T(0));
+    ASSERT_LT(a, T(1));
+    const auto linear_fit = K::scale_linear({ T(0.9), T(-0.6), T(0.5), T(1.3), T(-0.9), T(0.6) });
+    EXPECT_NEAR(linear_fit[0], a, tol);
+    for (T& v : self) v *= a * a;
+    const auto grid = K::kernel(self, len1, len1, true);
+    T largest = T(0);
+    for (uint64_t i = 0; i < len1; ++i) largest = std::max(largest, grid[i * (len1 + 1)]);
+    EXPECT_NEAR(largest, 4. - 3. * a * a, tol);
+    EXPECT_NEAR(grid[static_cast<uint64_t>(fit[1]) * (len1 + 1)], largest, tol);
+
+    // Both solvers agree without corrections.
+    const T gain = T(0.3);
+    auto gram = make_gram(p1, p2, dim, len1, len2);
+    for (T& v : gram) v *= gain;
+    const T value = K::kernel(gram, len1, len2, false)[0];
+    const auto generators = [&](const std::vector<T>& path, T scale, T correction) {
+        std::vector<T> gen;
+        for (uint64_t i = 0; i + dim < path.size(); i += dim) {
+            for (uint64_t c = 0; c < dim; ++c) gen.push_back(scale * (path[i + dim + c] - path[i + c]));
+            for (uint64_t c = 0; c < dim * dim; ++c) gen.push_back(c % (dim + 1) ? T(0) : scale * scale * correction);
+        }
+        return gen;
+    };
+    EXPECT_NEAR(K::corrected(generators(p1, gain, T(0)), generators(p2, T(1), T(0)), 12)[0], value, tol);
+
+    const uint64_t order = 4;
+    const auto gen1 = generators(p1, T(0.5), T(-0.2)), gen2 = generators(p2, T(0.6), T(-0.3));
+    const auto corrected_fit = K::corrected_scale(generators(p1, T(1), T(-0.2)), order);
+    EXPECT_GT(corrected_fit[0], T(0));
+    EXPECT_LT(corrected_fit[0], T(1));
+
+    const auto gram_grad = K::kernel_grad(gram, len1, len2);
+    const auto corrected_grads = K::corrected_grad(gen1, gen2, order);
+    if constexpr (std::is_same_v<T, double>) {
+        const double eps = 1e-6;
+        const auto check = [&](const auto& kernel, const std::vector<double>& point, const std::vector<double>& grad, uint64_t width) {
+            // Differentiate in the first dim entries of every row of the given width.
+            for (uint64_t i = 0; i < grad.size(); ++i) {
+                const uint64_t index = i / dim * width + i % dim;
+                auto plus = point, minus = point;
+                plus[index] += eps; minus[index] -= eps;
+                EXPECT_NEAR(grad[i], (kernel(plus)[0] - kernel(minus)[0]) / (2. * eps), 1e-6);
+            }
+        };
+        check([&](const auto& g) { return K::kernel(g, len1, len2, false); }, gram, gram_grad, dim);
+        check([&](const auto& g) { return K::corrected(g, gen2, order); }, gen1, corrected_grads[0], 6);
+        check([&](const auto& g) { return K::corrected(gen1, g, order); }, gen2, corrected_grads[1], 6);
+
+        // Derivatives with respect to the logarithms of the scales.
+        const double up = std::exp(eps), down = std::exp(-eps);
+        EXPECT_NEAR(corrected_grads[2][0], (K::corrected(generators(p1, 0.5 * up, -0.2), gen2, order)[0]
+            - K::corrected(generators(p1, 0.5 * down, -0.2), gen2, order)[0]) / (2. * eps), 1e-6);
+        EXPECT_NEAR(corrected_grads[3][0], (K::corrected(gen1, generators(p2, 0.6 * up, -0.3), order)[0]
+            - K::corrected(gen1, generators(p2, 0.6 * down, -0.3), order)[0]) / (2. * eps), 1e-6);
+    }
+}
+
 } // namespace
 
 TEST(cAbiCoverageCudaTest, LinearSigAndJoinFloat) { check_cuda_linear_sig_and_join<float>(); }
@@ -313,3 +432,5 @@ TEST(cAbiCoverageCudaTest, LogSigOpsFloat) { check_cuda_log_sig_ops<float>(); }
 TEST(cAbiCoverageCudaTest, LogSigOpsDouble) { check_cuda_log_sig_ops<double>(); }
 TEST(cAbiCoverageCudaTest, KernelsAndBranchedFloat) { check_cuda_kernels_and_branched<float>(); }
 TEST(cAbiCoverageCudaTest, KernelsAndBranchedDouble) { check_cuda_kernels_and_branched<double>(); }
+TEST(cAbiCoverageCudaTest, BranchedPolyKernelsFloat) { check_cuda_branched_poly_kernels<float>(); }
+TEST(cAbiCoverageCudaTest, BranchedPolyKernelsDouble) { check_cuda_branched_poly_kernels<double>(); }
