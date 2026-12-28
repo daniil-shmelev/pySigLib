@@ -15,21 +15,21 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Optional, Sequence
 
 import torch
 
 from ...load_siglib import _pysiglib
 from ...basis.sig_length import aug_dim, sig_length
-from .._common import _reject_forward_ad, _require_first_order
+from .._common import _EagerFunction, _reject_forward_ad, _require_first_order, _snapshot_correction
 
 
 # =========================================================================
 # 1. sig
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::sig", mutates_args=())
-def sig_op(
+def _sig_forward(
     path: torch.Tensor,
     correction: Optional[torch.Tensor],
     degree: int,
@@ -49,6 +49,9 @@ def sig_op(
     )
 
 
+sig_op = torch.library.custom_op("pysiglib::sig", _sig_forward, mutates_args=())
+
+
 @sig_op.register_fake
 def _(path, correction, degree, time_aug, lead_lag, end_time, scalar_term, method, ps_split, n_jobs):
     _reject_forward_ad("Signature computation")
@@ -57,8 +60,7 @@ def _(path, correction, degree, time_aug, lead_lag, end_time, scalar_term, metho
     return path.new_empty((*path.shape[:-2], out_len))
 
 
-@torch.library.custom_op("pysiglib::sig_backward", mutates_args=())
-def sig_backward_op(
+def _sig_backprop(
     path: torch.Tensor,
     sig_val: torch.Tensor,
     grad_output: torch.Tensor,
@@ -78,6 +80,9 @@ def sig_backward_op(
     )
 
 
+sig_backward_op = torch.library.custom_op("pysiglib::sig_backward", _sig_backprop, mutates_args=())
+
+
 @sig_backward_op.register_fake
 def _(path, sig_val, grad_output, correction, degree, time_aug, lead_lag, end_time, method, ps_split, n_jobs):
     return path.new_empty(path.shape)
@@ -85,8 +90,7 @@ def _(path, sig_val, grad_output, correction, degree, time_aug, lead_lag, end_ti
 
 def _sig_setup_context(ctx, inputs, output):
     path, correction, degree, time_aug, lead_lag, end_time, scalar_term, method, ps_split, n_jobs = inputs
-    saved_corr = None if correction is None else correction.detach().clone()
-    ctx.save_for_backward(path, output, saved_corr)
+    ctx.save_for_backward(path, output, _snapshot_correction(correction))
     ctx.degree = degree
     ctx.time_aug = time_aug
     ctx.lead_lag = lead_lag
@@ -96,11 +100,11 @@ def _sig_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _sig_backward(ctx, grad_output):
+def _sig_backward(ctx, grad_output, backprop=sig_backward_op):
     _require_first_order("Signature computation")
     path, sig_val, saved_corr = ctx.saved_tensors
     corr = saved_corr if (saved_corr is not None and saved_corr.numel() != 0) else None
-    grad = sig_backward_op(
+    grad = backprop(
         path, sig_val, grad_output, corr,
         ctx.degree, ctx.time_aug, ctx.lead_lag, ctx.end_time,
         ctx.method, ctx.ps_split, ctx.n_jobs,
@@ -111,12 +115,17 @@ def _sig_backward(ctx, grad_output):
 sig_op.register_autograd(_sig_backward, setup_context=_sig_setup_context)
 
 
+class EagerSig(_EagerFunction):
+    compute = staticmethod(_sig_forward)
+    save_context = staticmethod(_sig_setup_context)
+    backward = staticmethod(partial(_sig_backward, backprop=_sig_backprop))
+
+
 # =========================================================================
 # 2. sig_combine
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::sig_combine", mutates_args=())
-def sig_combine_op(
+def _sig_combine_forward(
     sig1: torch.Tensor,
     sig2: torch.Tensor,
     dimension: int,
@@ -129,14 +138,16 @@ def sig_combine_op(
     return _pysiglib.sig_combine(sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
 
+sig_combine_op = torch.library.custom_op("pysiglib::sig_combine", _sig_combine_forward, mutates_args=())
+
+
 @sig_combine_op.register_fake
 def _(sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs):
     _reject_forward_ad("sig_combine")
     return sig1.new_empty(sig1.shape)
 
 
-@torch.library.custom_op("pysiglib::sig_combine_backward", mutates_args=())
-def sig_combine_backward_op(
+def _sig_combine_backprop(
     grad_output: torch.Tensor,
     sig1: torch.Tensor,
     sig2: torch.Tensor,
@@ -149,6 +160,10 @@ def sig_combine_backward_op(
     return _pysiglib.sig_combine_backprop(
         grad_output, sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs,
     )
+
+
+sig_combine_backward_op = torch.library.custom_op(
+    "pysiglib::sig_combine_backward", _sig_combine_backprop, mutates_args=())
 
 
 @sig_combine_backward_op.register_fake
@@ -166,10 +181,10 @@ def _sig_combine_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _sig_combine_backward(ctx, grad_output):
+def _sig_combine_backward(ctx, grad_output, backprop=sig_combine_backward_op):
     _require_first_order("sig_combine")
     sig1, sig2 = ctx.saved_tensors
-    d1, d2 = sig_combine_backward_op(
+    d1, d2 = backprop(
         grad_output, sig1, sig2, ctx.dimension, ctx.degree,
         ctx.time_aug, ctx.lead_lag, ctx.n_jobs,
     )
@@ -177,6 +192,12 @@ def _sig_combine_backward(ctx, grad_output):
 
 
 sig_combine_op.register_autograd(_sig_combine_backward, setup_context=_sig_combine_setup_context)
+
+
+class EagerSigCombine(_EagerFunction):
+    compute = staticmethod(_sig_combine_forward)
+    save_context = staticmethod(_sig_combine_setup_context)
+    backward = staticmethod(partial(_sig_combine_backward, backprop=_sig_combine_backprop))
 
 
 # =========================================================================
@@ -198,8 +219,7 @@ def _validate_flat_words_meta(flat_words: Sequence[int], word_degrees: Sequence[
     return prefix_len
 
 
-@torch.library.custom_op("pysiglib::sig_coef", mutates_args=())
-def sig_coef_op(
+def _sig_coef_forward(
     path: torch.Tensor,
     flat_words: Sequence[int],
     word_degrees: Sequence[int],
@@ -217,6 +237,9 @@ def sig_coef_op(
     )
 
 
+sig_coef_op = torch.library.custom_op("pysiglib::sig_coef", _sig_coef_forward, mutates_args=())
+
+
 @sig_coef_op.register_fake
 def _(path, flat_words, word_degrees, time_aug, lead_lag, end_time, prefixes, method, n_jobs):
     _reject_forward_ad("Signature coefficient computation")
@@ -225,8 +248,7 @@ def _(path, flat_words, word_degrees, time_aug, lead_lag, end_time, prefixes, me
     return path.new_empty((*path.shape[:-2], out_len))
 
 
-@torch.library.custom_op("pysiglib::sig_coef_backward", mutates_args=())
-def sig_coef_backward_op(
+def _sig_coef_backprop(
     path: torch.Tensor,
     flat_words: Sequence[int],
     word_degrees: Sequence[int],
@@ -242,6 +264,9 @@ def sig_coef_backward_op(
         path, list(flat_words), list(word_degrees), coefs, grad_output,
         time_aug, lead_lag, end_time, method, n_jobs,
     )
+
+
+sig_coef_backward_op = torch.library.custom_op("pysiglib::sig_coef_backward", _sig_coef_backprop, mutates_args=())
 
 
 @sig_coef_backward_op.register_fake
@@ -262,10 +287,10 @@ def _sig_coef_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _sig_coef_backward(ctx, grad_output):
+def _sig_coef_backward(ctx, grad_output, backprop=sig_coef_backward_op):
     _require_first_order("Signature coefficient computation")
     coefs, path = ctx.saved_tensors
-    grad = sig_coef_backward_op(
+    grad = backprop(
         path, ctx.flat_words, ctx.word_degrees, coefs, grad_output,
         ctx.time_aug, ctx.lead_lag, ctx.end_time, ctx.method, ctx.n_jobs,
     )
@@ -275,12 +300,17 @@ def _sig_coef_backward(ctx, grad_output):
 sig_coef_op.register_autograd(_sig_coef_backward, setup_context=_sig_coef_setup_context)
 
 
+class EagerSigCoef(_EagerFunction):
+    compute = staticmethod(_sig_coef_forward)
+    save_context = staticmethod(_sig_coef_setup_context)
+    backward = staticmethod(partial(_sig_coef_backward, backprop=_sig_coef_backprop))
+
+
 # =========================================================================
 # 4. transform_path
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::transform_path", mutates_args=())
-def transform_path_op(
+def _transform_path_forward(
     path: torch.Tensor,
     time_aug: bool,
     lead_lag: bool,
@@ -293,6 +323,9 @@ def transform_path_op(
     return _pysiglib.transform_path(path, time_aug, lead_lag, end_time, n_jobs)
 
 
+transform_path_op = torch.library.custom_op("pysiglib::transform_path", _transform_path_forward, mutates_args=())
+
+
 @transform_path_op.register_fake
 def _(path, time_aug, lead_lag, end_time, n_jobs):
     _reject_forward_ad("transform_path")
@@ -301,8 +334,7 @@ def _(path, time_aug, lead_lag, end_time, n_jobs):
     return path.new_empty((*path.shape[:-2], L, D))
 
 
-@torch.library.custom_op("pysiglib::transform_path_backward", mutates_args=())
-def transform_path_backward_op(
+def _transform_path_backprop(
     grad_output: torch.Tensor,
     time_aug: bool,
     lead_lag: bool,
@@ -312,6 +344,10 @@ def transform_path_backward_op(
     if not time_aug and not lead_lag:
         return grad_output.clone()
     return _pysiglib.transform_path_backprop(grad_output, time_aug, lead_lag, end_time, n_jobs)
+
+
+transform_path_backward_op = torch.library.custom_op(
+    "pysiglib::transform_path_backward", _transform_path_backprop, mutates_args=())
 
 
 @transform_path_backward_op.register_fake
@@ -331,9 +367,9 @@ def _transform_path_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _transform_path_backward(ctx, grad_output):
+def _transform_path_backward(ctx, grad_output, backprop=transform_path_backward_op):
     _require_first_order("transform_path")
-    grad = transform_path_backward_op(
+    grad = backprop(
         grad_output, ctx.time_aug, ctx.lead_lag, ctx.end_time, ctx.n_jobs,
     )
     return grad, None, None, None, None
@@ -342,12 +378,17 @@ def _transform_path_backward(ctx, grad_output):
 transform_path_op.register_autograd(_transform_path_backward, setup_context=_transform_path_setup_context)
 
 
+class EagerTransformPath(_EagerFunction):
+    compute = staticmethod(_transform_path_forward)
+    save_context = staticmethod(_transform_path_setup_context)
+    backward = staticmethod(partial(_transform_path_backward, backprop=_transform_path_backprop))
+
+
 # =========================================================================
 # 5. sig_join
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::sig_join", mutates_args=())
-def sig_join_op(
+def _sig_join_forward(
     sig_val: torch.Tensor,
     displacement: torch.Tensor,
     dimension: int,
@@ -359,14 +400,16 @@ def sig_join_op(
     return _pysiglib.sig_join(sig_val, displacement, dimension, degree, prepend, n_jobs)
 
 
+sig_join_op = torch.library.custom_op("pysiglib::sig_join", _sig_join_forward, mutates_args=())
+
+
 @sig_join_op.register_fake
 def _(sig_val, displacement, dimension, degree, prepend, n_jobs):
     _reject_forward_ad("sig_join")
     return sig_val.new_empty(sig_val.shape)
 
 
-@torch.library.custom_op("pysiglib::sig_join_backward", mutates_args=())
-def sig_join_backward_op(
+def _sig_join_backprop(
     grad_output: torch.Tensor,
     sig_val: torch.Tensor,
     displacement: torch.Tensor,
@@ -378,6 +421,9 @@ def sig_join_backward_op(
     return _pysiglib.sig_join_backprop(
         grad_output, sig_val, displacement, dimension, degree, prepend, n_jobs,
     )
+
+
+sig_join_backward_op = torch.library.custom_op("pysiglib::sig_join_backward", _sig_join_backprop, mutates_args=())
 
 
 @sig_join_backward_op.register_fake
@@ -394,13 +440,19 @@ def _sig_join_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _sig_join_backward(ctx, grad_output):
+def _sig_join_backward(ctx, grad_output, backprop=sig_join_backward_op):
     _require_first_order("sig_join")
     sig_val, displacement = ctx.saved_tensors
-    d_sig, d_disp = sig_join_backward_op(
+    d_sig, d_disp = backprop(
         grad_output, sig_val, displacement, ctx.dimension, ctx.degree, ctx.prepend, ctx.n_jobs,
     )
     return d_sig, d_disp, None, None, None, None
 
 
 sig_join_op.register_autograd(_sig_join_backward, setup_context=_sig_join_setup_context)
+
+
+class EagerSigJoin(_EagerFunction):
+    compute = staticmethod(_sig_join_forward)
+    save_context = staticmethod(_sig_join_setup_context)
+    backward = staticmethod(partial(_sig_join_backward, backprop=_sig_join_backprop))

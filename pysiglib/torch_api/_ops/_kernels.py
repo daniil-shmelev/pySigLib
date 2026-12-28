@@ -47,7 +47,7 @@ from ...kernels.branched_sig_kernel_backprop import (
     branched_sig_kernel_backprop,
     branched_sig_kernel_gram_backprop,
 )
-from .._common import _reject_forward_ad, _require_first_order
+from .._common import _reject_forward_ad, _require_first_order, _snapshot_correction
 
 
 # =========================================================================
@@ -95,6 +95,71 @@ def _decode_static_kernel(kind: str, params: Sequence[float]):
     raise ValueError(f"Unknown built-in static kernel kind: {kind!r}")
 
 
+def _grid_shape(path1, path2, lead_lag, method, do1, do2):
+    l1, l2 = path1.shape[-2], path2.shape[-2]
+    if lead_lag:
+        l1 = 2 * l1 - 1 if l1 > 0 else 0
+        l2 = 2 * l2 - 1 if l2 > 0 else 0
+    if method == "finite_difference":
+        return dyadic_grid_length(l1, do1), dyadic_grid_length(l2, do2)
+    return l1, l2
+
+
+def _sig_kernel_with_state(path1, path2, *, method, return_grid, save_grid, **options):
+    if method == "polynomial":
+        return sig_kernel_forward(path1, path2, method=method, return_grid=return_grid,
+                                  _return_state=True, **options)
+    result = sig_kernel_forward(path1, path2, method=method, return_grid=return_grid or save_grid, **options)
+    if save_grid and not return_grid:
+        return result[..., -1, -1], result
+    return result, None
+
+
+def _saved_solver_state(result, state, method, return_grid):
+    return result if method == "finite_difference" and return_grid else state
+
+
+def _sig_kernel_grads(grad_output, path1, path2, state, *, method, **options):
+    if "max_batch" in options:
+        return sig_kernel_gram_backprop(grad_output, path1, path2, method=method, k_grid=state, **options)
+    return sig_kernel_backprop(
+        grad_output, path1, path2, method=method, k_grid=state if method == "finite_difference" else None,
+        _state=state if method == "polynomial" else None, **options)
+
+
+def _branched_kernel_with_state(path1, path2, *, method, **options):
+    fits = []
+    if "max_batch" in options:
+        result = branched_sig_kernel_gram_forward(path1, path2, method=method, _save_fits=fits, **options)
+        return result, None, fits
+    result = branched_sig_kernel_forward(path1, path2, method=method, _save_fits=fits,
+                                         _return_state=method == "polynomial", **options)
+    if method == "polynomial":
+        result, state = result
+        return result, state, fits
+    return result, None, fits
+
+
+def _branched_kernel_grads(grad_output, path1, path2, state, fits, *, method, **options):
+    if method != "polynomial" or not fits or not all(fit.numel() for fit in fits):
+        fits = None
+    if "max_batch" in options:
+        return branched_sig_kernel_gram_backprop(
+            grad_output, path1, path2, method=method, _fits=fits, **options)
+    if method != "polynomial" or (state is not None and not state.numel()):
+        state = None
+    return branched_sig_kernel_backprop(
+        grad_output, path1, path2, method=method, _fits=fits, _state=state, **options)
+
+
+def _fit_outputs(path, fits):
+    if not fits:
+        return path.new_empty(0), path.new_empty(0)
+    fit1, fit2 = fits
+    # Custom op outputs must not alias each other for symmetric kernels.
+    return fit1, fit2.clone() if fit2 is fit1 else fit2
+
+
 # =========================================================================
 # 17. sig_kernel
 # =========================================================================
@@ -120,34 +185,14 @@ def sig_kernel_op(
     sk = _decode_static_kernel(kernel_kind, kernel_params)
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    if method == "polynomial":
-        result, state = sig_kernel_forward(
-            path1, path2, dyadic_order=dyadic_arg, method=method, order=order_arg,
-            static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, return_grid=return_grid,
-            _return_state=True,
-        )
-        return result, state
-    if return_grid:
-        result = sig_kernel_forward(
-            path1, path2, dyadic_order=dyadic_arg, method=method, order=order_arg,
-            static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, return_grid=True,
-        )
-        return result, path1.new_empty((0,))
-    if save_grid:
-        grid = sig_kernel_forward(
-            path1, path2, dyadic_order=dyadic_arg, method=method, order=order_arg,
-            static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, n_jobs=n_jobs, return_grid=True,
-        )
-        return grid[..., -1, -1].clone(), grid
-    result = sig_kernel_forward(
+    result, state = _sig_kernel_with_state(
         path1, path2, dyadic_order=dyadic_arg, method=method, order=order_arg,
-        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-        end_time=end_time, n_jobs=n_jobs, return_grid=False,
-    )
-    return result, path1.new_empty((0,))
+        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
+        n_jobs=n_jobs, return_grid=return_grid, save_grid=save_grid)
+    if state is None:
+        return result, path1.new_empty(0)
+    # The terminal value is a view of the saved finite-difference grid.
+    return result.clone() if method == "finite_difference" else result, state
 
 
 @sig_kernel_op.register_fake
@@ -155,19 +200,12 @@ def _(path1, path2, do1, do2, method, order, kernel_kind, kernel_params,
       time_aug, lead_lag, end_time, n_jobs, return_grid, save_grid):
     _reject_forward_ad("sig_kernel")
     batch_shape = path1.shape[:-2]
-    l1 = (2 * path1.shape[-2] - 1) if (lead_lag and path1.shape[-2] > 0) else path1.shape[-2]
-    l2 = (2 * path2.shape[-2] - 1) if (lead_lag and path2.shape[-2] > 0) else path2.shape[-2]
+    l1, l2 = _grid_shape(path1, path2, lead_lag, method, do1, do2)
+    res_shape = (*batch_shape, l1, l2) if return_grid else batch_shape
     if method == "polynomial":
-        res_shape = (*batch_shape, l1, l2) if return_grid else batch_shape
-        bsz = math.prod(batch_shape) if batch_shape else 1
-        seg1 = (l1 - 1) if l1 > 0 else 0
-        seg2 = (l2 - 1) if l2 > 0 else 0
-        st_shape = (bsz, seg1, seg2, 2, order + 1)
+        st_shape = (math.prod(batch_shape), max(l1 - 1, 0), max(l2 - 1, 0), 2, order + 1)
     else:
-        gl1 = dyadic_grid_length(l1, do1)
-        gl2 = dyadic_grid_length(l2, do2)
-        res_shape = (*batch_shape, gl1, gl2) if return_grid else batch_shape
-        st_shape = (*batch_shape, gl1, gl2) if (not return_grid and save_grid) else (0,)
+        st_shape = (*batch_shape, l1, l2) if (not return_grid and save_grid) else (0,)
     return path1.new_empty(res_shape), path1.new_empty(st_shape)
 
 
@@ -195,31 +233,13 @@ def sig_kernel_backward_op(
     sk = _decode_static_kernel(kernel_kind, kernel_params)
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    batch_shape = path1.shape[:-2]
-    if len(batch_shape) > 1:
-        flat_path1 = path1.reshape(-1, path1.shape[-2], path1.shape[-1])
-        flat_path2 = path2.reshape(-1, path2.shape[-2], path2.shape[-1])
-        if method == "polynomial":
-            flat_k_grid = None
-            flat_state = solver_state.reshape(-1, *solver_state.shape[-4:])
-        else:
-            flat_k_grid = solver_state.reshape(-1, solver_state.shape[-2], solver_state.shape[-1]) if has_saved_grid else None
-            flat_state = None
-        flat_grad = grad_output.reshape(-1, grad_output.shape[-2], grad_output.shape[-1]) if return_grid else grad_output.reshape(-1)
-    else:
-        flat_path1, flat_path2, flat_grad = path1, path2, grad_output
-        flat_k_grid = solver_state if (method != "polynomial" and has_saved_grid) else None
-        flat_state = solver_state if method == "polynomial" else None
-
-    d0, d1 = sig_kernel_backprop(
-        flat_grad, flat_path1, flat_path2, dyadic_order=dyadic_arg,
-        method=method, order=order_arg, static_kernel=sk,
-        time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        left_deriv=left_deriv, right_deriv=right_deriv, k_grid=flat_k_grid,
-        n_jobs=n_jobs, return_grid=return_grid, _state=flat_state,
-    )
-    out0 = d0.reshape(path1.shape) if d0 is not None else path1.new_empty((0,))
-    out1 = d1.reshape(path2.shape) if d1 is not None else path2.new_empty((0,))
+    state = solver_state if method == "polynomial" or has_saved_grid else None
+    d0, d1 = _sig_kernel_grads(
+        grad_output, path1, path2, state, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
+        left_deriv=left_deriv, right_deriv=right_deriv, n_jobs=n_jobs, return_grid=return_grid)
+    out0 = d0 if d0 is not None else path1.new_empty((0,))
+    out1 = d1 if d1 is not None else path2.new_empty((0,))
     return out0, out1
 
 
@@ -238,15 +258,7 @@ def _sig_kernel_setup_context(ctx, inputs, output):
     result, state = output
     ctx.mark_non_differentiable(state)
     ctx.set_materialize_grads(False)
-    if method == "finite_difference" and return_grid:
-        saved_state = result
-        has_saved_grid = True
-    elif method == "finite_difference" and save_grid:
-        saved_state = state
-        has_saved_grid = True
-    else:
-        saved_state = state
-        has_saved_grid = False
+    saved_state = _saved_solver_state(result, state, method, return_grid)
     ctx.save_for_backward(saved_state, path1, path2)
     ctx.do1 = do1
     ctx.do2 = do2
@@ -259,7 +271,7 @@ def _sig_kernel_setup_context(ctx, inputs, output):
     ctx.end_time = end_time
     ctx.n_jobs = n_jobs
     ctx.return_grid = return_grid
-    ctx.has_saved_grid = has_saved_grid
+    ctx.has_saved_grid = method == "finite_difference" and (return_grid or save_grid)
 
 
 def _sig_kernel_backward(ctx, grad_output, _grad_state):
@@ -323,11 +335,7 @@ def _(path1, path2, symmetric, do1, do2, method, order, kernel_kind, kernel_para
     _reject_forward_ad("sig_kernel_gram")
     out_shape = tuple(path1.shape[:-2]) + tuple(path2.shape[:-2])
     if return_grid:
-        l1 = (2 * path1.shape[-2] - 1) if (lead_lag and path1.shape[-2] > 0) else path1.shape[-2]
-        l2 = (2 * path2.shape[-2] - 1) if (lead_lag and path2.shape[-2] > 0) else path2.shape[-2]
-        gl1 = dyadic_grid_length(l1, do1) if method == "finite_difference" else l1
-        gl2 = dyadic_grid_length(l2, do2) if method == "finite_difference" else l2
-        out_shape = out_shape + (gl1, gl2)
+        out_shape += _grid_shape(path1, path2, lead_lag, method, do1, do2)
     return path1.new_empty(out_shape)
 
 
@@ -357,14 +365,11 @@ def sig_kernel_gram_backward_op(
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
     p2 = path1 if (symmetric and path1 is path2) else path2
-    d0, d1 = sig_kernel_gram_backprop(
-        grad_output, path1, p2, dyadic_order=dyadic_arg,
-        method=method, order=order_arg, static_kernel=sk,
-        time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        left_deriv=left_deriv, right_deriv=right_deriv,
-        k_grid=solver_grid, n_jobs=n_jobs, return_grid=return_grid,
-        max_batch=max_batch,
-    )
+    d0, d1 = _sig_kernel_grads(
+        grad_output, path1, p2, solver_grid, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
+        left_deriv=left_deriv, right_deriv=right_deriv, n_jobs=n_jobs,
+        return_grid=return_grid, max_batch=max_batch)
     out0 = d0 if d0 is not None else path1.new_empty((0,))
     out1 = d1 if d1 is not None else path2.new_empty((0,))
     return out0, out1
@@ -382,7 +387,7 @@ def _(grad_output, path1, path2, solver_grid, symmetric, do1, do2, method, order
 def _sig_kernel_gram_setup_context(ctx, inputs, output):
     (path1, path2, symmetric, do1, do2, method, order, kernel_kind, kernel_params,
      time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid) = inputs
-    solver_grid = output if (return_grid and method == "finite_difference") else None
+    solver_grid = _saved_solver_state(output, None, method, return_grid)
     ctx.save_for_backward(solver_grid, path1, path2)
     ctx.symmetric = symmetric
     ctx.do1 = do1
@@ -449,30 +454,11 @@ def branched_sig_kernel_op(
     depth_arg = None if depth < 0 else depth
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    fits = []
-    if method == "polynomial":
-        result, state = branched_sig_kernel_forward(
-            path1, path2, depth_arg, dyadic_arg, method=method, order=order_arg,
-            static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-            end_time=end_time, correction1=correction1, correction2=correction2,
-            n_jobs=n_jobs, return_grid=return_grid,
-            _return_state=True, _save_fits=fits,
-        )
-        state_t = state if state is not None else path1.new_empty((0,))
-        fit1 = fits[0] if len(fits) == 2 else path1.new_empty((0,))
-        if len(fits) == 2:
-            fit2 = fits[1].clone() if fits[1] is fits[0] else fits[1]
-        else:
-            fit2 = path1.new_empty((0,))
-        return result, state_t, fit1, fit2
-    result = branched_sig_kernel_forward(
-        path1, path2, depth_arg, dyadic_arg, method=method, order=order_arg,
-        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-        end_time=end_time, correction1=correction1, correction2=correction2,
-        n_jobs=n_jobs, return_grid=return_grid,
-        _return_state=False,
-    )
-    return result, path1.new_empty((0,)), path1.new_empty((0,)), path1.new_empty((0,))
+    result, state, fits = _branched_kernel_with_state(
+        path1, path2, depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
+        correction1=correction1, correction2=correction2, n_jobs=n_jobs, return_grid=return_grid)
+    return result, state if state is not None else path1.new_empty(0), *_fit_outputs(path1, fits)
 
 
 @branched_sig_kernel_op.register_fake
@@ -480,15 +466,14 @@ def _(path1, path2, correction1, correction2, depth, do1, do2, method, order,
       kernel_kind, kernel_params, time_aug, lead_lag, end_time, n_jobs, return_grid):
     _reject_forward_ad("branched_sig_kernel")
     batch_shape = path1.shape[:-2]
-    l1 = (2 * path1.shape[-2] - 1) if (lead_lag and path1.shape[-2] > 0) else path1.shape[-2]
-    l2 = (2 * path2.shape[-2] - 1) if (lead_lag and path2.shape[-2] > 0) else path2.shape[-2]
+    l1, l2 = _grid_shape(path1, path2, lead_lag, method, do1, do2)
+    res_shape = (*batch_shape, l1, l2) if return_grid else batch_shape
     has_corr = (
         (correction1 is not None and correction1.numel() > 0)
         or (correction2 is not None and correction2.numel() > 0)
     )
     if method == "polynomial":
-        res_shape = (*batch_shape, l1, l2) if return_grid else batch_shape
-        bsz = math.prod(batch_shape) if batch_shape else 1
+        bsz = math.prod(batch_shape)
         st_shape = (bsz, l1, l2) if not has_corr else (0,)
         fit_dtype = torch.float64 if (has_corr and bsz > 0) else path1.dtype
         fit_shape = (bsz, 2) if bsz > 0 else (0,)
@@ -498,9 +483,6 @@ def _(path1, path2, correction1, correction2, depth, do1, do2, method, order,
             path1.new_empty(fit_shape, dtype=fit_dtype),
             path1.new_empty(fit_shape, dtype=fit_dtype),
         )
-    gl1 = dyadic_grid_length(l1, do1)
-    gl2 = dyadic_grid_length(l2, do2)
-    res_shape = (*batch_shape, gl1, gl2) if return_grid else batch_shape
     return (
         path1.new_empty(res_shape),
         path1.new_empty((0,)),
@@ -538,16 +520,12 @@ def branched_sig_kernel_backward_op(
     depth_arg = None if depth < 0 else depth
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    fits_arg = [fit1, fit2] if (method == "polynomial" and fit1.numel() > 0 and fit2.numel() > 0) else None
-    state_arg = solver_state if (method == "polynomial" and solver_state.numel() > 0) else None
-    d0, d1 = branched_sig_kernel_backprop(
-        grad_output, path1, path2, depth_arg, dyadic_arg, method=method, order=order_arg,
+    d0, d1 = _branched_kernel_grads(
+        grad_output, path1, path2, solver_state, [fit1, fit2],
+        depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
         static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        correction1=correction1, correction2=correction2,
-        left_deriv=left_deriv, right_deriv=right_deriv,
-        _fits=fits_arg, _state=state_arg,
-        k_stack=None, n_jobs=n_jobs, return_grid=return_grid,
-    )
+        correction1=correction1, correction2=correction2, left_deriv=left_deriv,
+        right_deriv=right_deriv, n_jobs=n_jobs, return_grid=return_grid)
     out0 = d0 if d0 is not None else path1.new_empty((0,))
     out1 = d1 if d1 is not None else path2.new_empty((0,))
     return out0, out1
@@ -568,8 +546,8 @@ def _branched_sig_kernel_setup_context(ctx, inputs, output):
     _, solver_state, fit1, fit2 = output
     ctx.mark_non_differentiable(solver_state, fit1, fit2)
     ctx.set_materialize_grads(False)
-    saved_c1 = None if correction1 is None else correction1.detach().clone()
-    saved_c2 = None if correction2 is None else correction2.detach().clone()
+    saved_c1 = _snapshot_correction(correction1)
+    saved_c2 = _snapshot_correction(correction2)
     ctx.save_for_backward(path1, path2, saved_c1, saved_c2, solver_state, fit1, fit2)
     ctx.depth = depth
     ctx.do1 = do1
@@ -639,20 +617,11 @@ def branched_sig_kernel_gram_op(
     order_arg = order if method == "polynomial" else None
     p2 = path1 if symmetric else path2
     c2 = correction1 if symmetric else correction2
-    fits = []
-    result = branched_sig_kernel_gram_forward(
-        path1, p2, depth_arg, dyadic_arg, method=method, order=order_arg,
-        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
-        end_time=end_time, correction1=correction1, correction2=c2,
-        n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid,
-        _save_fits=fits,
-    )
-    fit1 = fits[0] if len(fits) == 2 else path1.new_empty((0,))
-    if len(fits) == 2:
-        fit2 = fits[1].clone() if fits[1] is fits[0] else fits[1]
-    else:
-        fit2 = path1.new_empty((0,))
-    return result, fit1, fit2
+    result, _, fits = _branched_kernel_with_state(
+        path1, p2, depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
+        correction1=correction1, correction2=c2, n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid)
+    return result, *_fit_outputs(path1, fits)
 
 
 @branched_sig_kernel_gram_op.register_fake
@@ -663,11 +632,7 @@ def _(path1, path2, correction1, correction2, symmetric, depth, do1, do2, method
     b2 = tuple(path2.shape[:-2])
     out_shape = b1 + b2
     if return_grid:
-        l1 = (2 * path1.shape[-2] - 1) if (lead_lag and path1.shape[-2] > 0) else path1.shape[-2]
-        l2 = (2 * path2.shape[-2] - 1) if (lead_lag and path2.shape[-2] > 0) else path2.shape[-2]
-        gl1 = dyadic_grid_length(l1, do1) if method == "finite_difference" else l1
-        gl2 = dyadic_grid_length(l2, do2) if method == "finite_difference" else l2
-        out_shape = out_shape + (gl1, gl2)
+        out_shape += _grid_shape(path1, path2, lead_lag, method, do1, do2)
     bsz1 = math.prod(b1) if b1 else 1
     bsz2 = math.prod(b2) if b2 else 1
     if method == "polynomial" and bsz1 > 0 and bsz2 > 0:
@@ -716,15 +681,12 @@ def branched_sig_kernel_gram_backward_op(
     order_arg = order if method == "polynomial" else None
     p2 = path1 if symmetric else path2
     c2 = correction1 if symmetric else correction2
-    fits_arg = [fit1, fit2] if (method == "polynomial" and fit1.numel() > 0 and fit2.numel() > 0) else None
-    d0, d1 = branched_sig_kernel_gram_backprop(
-        grad_output, path1, p2, depth_arg, dyadic_arg, method=method, order=order_arg,
+    d0, d1 = _branched_kernel_grads(
+        grad_output, path1, p2, None, [fit1, fit2],
+        depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
         static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        correction1=correction1, correction2=c2,
-        left_deriv=left_deriv, right_deriv=right_deriv,
-        k_stack=None, n_jobs=n_jobs, return_grid=return_grid,
-        max_batch=max_batch, _fits=fits_arg,
-    )
+        correction1=correction1, correction2=c2, left_deriv=left_deriv, right_deriv=right_deriv,
+        n_jobs=n_jobs, return_grid=return_grid, max_batch=max_batch)
     out0 = d0 if d0 is not None else path1.new_empty((0,))
     out1 = d1 if d1 is not None else path2.new_empty((0,))
     return out0, out1
@@ -746,8 +708,8 @@ def _branched_sig_kernel_gram_setup_context(ctx, inputs, output):
     _, fit1, fit2 = output
     ctx.mark_non_differentiable(fit1, fit2)
     ctx.set_materialize_grads(False)
-    saved_c1 = None if correction1 is None else correction1.detach().clone()
-    saved_c2 = None if correction2 is None else correction2.detach().clone()
+    saved_c1 = _snapshot_correction(correction1)
+    saved_c2 = _snapshot_correction(correction2)
     ctx.save_for_backward(path1, path2, saved_c1, saved_c2, fit1, fit2)
     ctx.symmetric = symmetric
     ctx.depth = depth

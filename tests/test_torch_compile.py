@@ -109,11 +109,12 @@ def test_compile_sig_join(device, prepend):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("prefixes", [False, True])
-def test_compile_sig_coef(device, prefixes):
+@pytest.mark.parametrize("method", ["ps", "horner"])
+def test_compile_sig_coef(device, prefixes, method):
     path = make_brownian_paths(6, (3, 8, 3), torch.float64, device=device).requires_grad_(True)
-    words = [(0,), (1, 2), (2, 0, 1)]
+    words = [(0,), (), (1, 2), (2, 0, 1)]
     _assert_compile_matches_eager(
-        lambda x: pt.sig_coef(x, words, prefixes=prefixes, time_aug=True),
+        lambda x: pt.sig_coef(x, words, prefixes=prefixes, time_aug=True, method=method),
         [path],
     )
 
@@ -314,6 +315,25 @@ def test_compile_sig_kernel(device, kernel_mode):
         fn = lambda a, b: pt.sig_kernel(a, b, dyadic_order=1, return_grid=True)
 
     _assert_compile_matches_eager(fn, [x1, x2])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("method", ["finite_difference", "polynomial"])
+def test_kernel_multidimensional_batch_grad(device, method):
+    x = make_brownian_paths(36, (2, 3, 5, 2), torch.float64, device=device).requires_grad_(True)
+    y = make_brownian_paths(37, (2, 3, 4, 2), torch.float64, device=device)
+    options = dict(dyadic_order=(1, 0)) if method == "finite_difference" else dict(order=2)
+
+    def kernel(a, b):
+        return pt.sig_kernel(a, b, method=method, return_grid=True, lead_lag=True, **options)
+
+    _assert_compile_matches_eager(kernel, [x, y])
+    grid = kernel(x, y)
+    weights = torch.randn_like(grid)
+    grad, = torch.autograd.grad(grid, x, weights)
+    flat_grid = kernel(x.flatten(0, 1), y.flatten(0, 1))
+    flat_grad, = torch.autograd.grad(flat_grid, x, weights.flatten(0, 1))
+    torch.testing.assert_close(grad, flat_grad)
 
 
 @pytest.mark.parametrize("device", DEVICES)

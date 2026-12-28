@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Optional, Sequence
 
 import torch
@@ -23,7 +24,7 @@ from ...load_siglib import _pysiglib
 from ...basis.sig_length import aug_dim
 from ...branched.branched_sig import branched_sig_length
 from ...branched.branched_log_sig import branched_log_sig_length
-from .._common import _reject_forward_ad, _require_first_order
+from .._common import _EagerFunction, _reject_forward_ad, _require_first_order, _snapshot_correction
 
 
 def _tree_data_num_trees(tree_data: Sequence[int]) -> int:
@@ -36,8 +37,7 @@ def _tree_data_num_trees(tree_data: Sequence[int]) -> int:
 # 11. branched_sig
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::branched_sig", mutates_args=())
-def branched_sig_op(
+def _branched_sig_forward(
     path: torch.Tensor,
     correction: Optional[torch.Tensor],
     degree: int,
@@ -54,6 +54,9 @@ def branched_sig_op(
     )
 
 
+branched_sig_op = torch.library.custom_op("pysiglib::branched_sig", _branched_sig_forward, mutates_args=())
+
+
 @branched_sig_op.register_fake
 def _(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, n_jobs):
     _reject_forward_ad("branched_sig")
@@ -62,8 +65,7 @@ def _(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_ter
     return path.new_empty((*path.shape[:-2], out_len))
 
 
-@torch.library.custom_op("pysiglib::branched_sig_backward", mutates_args=())
-def branched_sig_backward_op(
+def _branched_sig_backprop(
     path: torch.Tensor,
     bsig: torch.Tensor,
     grad_output: torch.Tensor,
@@ -80,6 +82,10 @@ def branched_sig_backward_op(
     )
 
 
+branched_sig_backward_op = torch.library.custom_op(
+    "pysiglib::branched_sig_backward", _branched_sig_backprop, mutates_args=())
+
+
 @branched_sig_backward_op.register_fake
 def _(path, bsig, grad_output, correction, degree, time_aug, lead_lag, end_time, planar, n_jobs):
     return path.new_empty(path.shape)
@@ -87,8 +93,7 @@ def _(path, bsig, grad_output, correction, degree, time_aug, lead_lag, end_time,
 
 def _branched_sig_setup_context(ctx, inputs, output):
     path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, n_jobs = inputs
-    saved_corr = None if correction is None else correction.detach().clone()
-    ctx.save_for_backward(path, output, saved_corr)
+    ctx.save_for_backward(path, output, _snapshot_correction(correction))
     ctx.degree = degree
     ctx.time_aug = time_aug
     ctx.lead_lag = lead_lag
@@ -97,11 +102,11 @@ def _branched_sig_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _branched_sig_backward(ctx, grad_output):
+def _branched_sig_backward(ctx, grad_output, backprop=branched_sig_backward_op):
     _require_first_order("branched_sig")
     path, bsig, saved_corr = ctx.saved_tensors
     corr = saved_corr if (saved_corr is not None and saved_corr.numel() != 0) else None
-    grad = branched_sig_backward_op(
+    grad = backprop(
         path, bsig, grad_output, corr,
         ctx.degree, ctx.time_aug, ctx.lead_lag, ctx.end_time, ctx.planar, ctx.n_jobs,
     )
@@ -111,12 +116,17 @@ def _branched_sig_backward(ctx, grad_output):
 branched_sig_op.register_autograd(_branched_sig_backward, setup_context=_branched_sig_setup_context)
 
 
+class EagerBranchedSig(_EagerFunction):
+    compute = staticmethod(_branched_sig_forward)
+    save_context = staticmethod(_branched_sig_setup_context)
+    backward = staticmethod(partial(_branched_sig_backward, backprop=_branched_sig_backprop))
+
+
 # =========================================================================
 # 12. branched_sig_coef
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::branched_sig_coef", mutates_args=())
-def branched_sig_coef_op(
+def _branched_sig_coef_forward(
     path: torch.Tensor,
     correction: Optional[torch.Tensor],
     tree_data: Sequence[int],
@@ -133,6 +143,10 @@ def branched_sig_coef_op(
     )
 
 
+branched_sig_coef_op = torch.library.custom_op(
+    "pysiglib::branched_sig_coef", _branched_sig_coef_forward, mutates_args=())
+
+
 @branched_sig_coef_op.register_fake
 def _(path, correction, tree_data, time_aug, lead_lag, end_time, planar, n_jobs):
     _reject_forward_ad("branched_sig_coef")
@@ -140,8 +154,7 @@ def _(path, correction, tree_data, time_aug, lead_lag, end_time, planar, n_jobs)
     return path.new_empty((*path.shape[:-2], num_trees))
 
 
-@torch.library.custom_op("pysiglib::branched_sig_coef_backward", mutates_args=())
-def branched_sig_coef_backward_op(
+def _branched_sig_coef_backprop(
     path: torch.Tensor,
     coefs: torch.Tensor,
     grad_output: torch.Tensor,
@@ -159,6 +172,10 @@ def branched_sig_coef_backward_op(
     )
 
 
+branched_sig_coef_backward_op = torch.library.custom_op(
+    "pysiglib::branched_sig_coef_backward", _branched_sig_coef_backprop, mutates_args=())
+
+
 @branched_sig_coef_backward_op.register_fake
 def _(path, coefs, grad_output, correction, tree_data, time_aug, lead_lag, end_time, planar, n_jobs):
     _tree_data_num_trees(tree_data)
@@ -167,8 +184,7 @@ def _(path, coefs, grad_output, correction, tree_data, time_aug, lead_lag, end_t
 
 def _branched_sig_coef_setup_context(ctx, inputs, output):
     path, correction, tree_data, time_aug, lead_lag, end_time, planar, n_jobs = inputs
-    saved_corr = None if correction is None else correction.detach().clone()
-    ctx.save_for_backward(path, output, saved_corr)
+    ctx.save_for_backward(path, output, _snapshot_correction(correction))
     ctx.tree_data = list(tree_data)
     ctx.time_aug = time_aug
     ctx.lead_lag = lead_lag
@@ -177,11 +193,11 @@ def _branched_sig_coef_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _branched_sig_coef_backward(ctx, grad_output):
+def _branched_sig_coef_backward(ctx, grad_output, backprop=branched_sig_coef_backward_op):
     _require_first_order("branched_sig_coef")
     path, coefs, saved_corr = ctx.saved_tensors
     corr = saved_corr if (saved_corr is not None and saved_corr.numel() != 0) else None
-    grad = branched_sig_coef_backward_op(
+    grad = backprop(
         path, coefs, grad_output, corr,
         ctx.tree_data, ctx.time_aug, ctx.lead_lag, ctx.end_time, ctx.planar, ctx.n_jobs,
     )
@@ -191,12 +207,17 @@ def _branched_sig_coef_backward(ctx, grad_output):
 branched_sig_coef_op.register_autograd(_branched_sig_coef_backward, setup_context=_branched_sig_coef_setup_context)
 
 
+class EagerBranchedSigCoef(_EagerFunction):
+    compute = staticmethod(_branched_sig_coef_forward)
+    save_context = staticmethod(_branched_sig_coef_setup_context)
+    backward = staticmethod(partial(_branched_sig_coef_backward, backprop=_branched_sig_coef_backprop))
+
+
 # =========================================================================
 # 13. branched_sig_combine
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::branched_sig_combine", mutates_args=())
-def branched_sig_combine_op(
+def _branched_sig_combine_forward(
     bsig1: torch.Tensor,
     bsig2: torch.Tensor,
     dimension: int,
@@ -208,14 +229,17 @@ def branched_sig_combine_op(
     return _pysiglib.branched_sig_combine(bsig1, bsig2, dimension, degree, planar, n_jobs)
 
 
+branched_sig_combine_op = torch.library.custom_op(
+    "pysiglib::branched_sig_combine", _branched_sig_combine_forward, mutates_args=())
+
+
 @branched_sig_combine_op.register_fake
 def _(bsig1, bsig2, dimension, degree, planar, n_jobs):
     _reject_forward_ad("branched_sig_combine")
     return bsig1.new_empty(bsig1.shape)
 
 
-@torch.library.custom_op("pysiglib::branched_sig_combine_backward", mutates_args=())
-def branched_sig_combine_backward_op(
+def _branched_sig_combine_backprop(
     grad_output: torch.Tensor,
     bsig1: torch.Tensor,
     bsig2: torch.Tensor,
@@ -227,6 +251,10 @@ def branched_sig_combine_backward_op(
     return _pysiglib.branched_sig_combine_backprop(
         grad_output, bsig1, bsig2, dimension, degree, planar, n_jobs,
     )
+
+
+branched_sig_combine_backward_op = torch.library.custom_op(
+    "pysiglib::branched_sig_combine_backward", _branched_sig_combine_backprop, mutates_args=())
 
 
 @branched_sig_combine_backward_op.register_fake
@@ -243,10 +271,10 @@ def _branched_sig_combine_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _branched_sig_combine_backward(ctx, grad_output):
+def _branched_sig_combine_backward(ctx, grad_output, backprop=branched_sig_combine_backward_op):
     _require_first_order("branched_sig_combine")
     bsig1, bsig2 = ctx.saved_tensors
-    d1, d2 = branched_sig_combine_backward_op(
+    d1, d2 = backprop(
         grad_output, bsig1, bsig2, ctx.dimension, ctx.degree, ctx.planar, ctx.n_jobs,
     )
     return d1, d2, None, None, None, None
@@ -257,12 +285,17 @@ branched_sig_combine_op.register_autograd(
 )
 
 
+class EagerBranchedSigCombine(_EagerFunction):
+    compute = staticmethod(_branched_sig_combine_forward)
+    save_context = staticmethod(_branched_sig_combine_setup_context)
+    backward = staticmethod(partial(_branched_sig_combine_backward, backprop=_branched_sig_combine_backprop))
+
+
 # =========================================================================
 # 14. branched_sig_to_log_sig
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::branched_sig_to_log_sig", mutates_args=())
-def branched_sig_to_log_sig_op(
+def _branched_sig_to_log_sig_forward(
     bsig: torch.Tensor,
     dimension: int,
     degree: int,
@@ -278,6 +311,10 @@ def branched_sig_to_log_sig_op(
     )
 
 
+branched_sig_to_log_sig_op = torch.library.custom_op(
+    "pysiglib::branched_sig_to_log_sig", _branched_sig_to_log_sig_forward, mutates_args=())
+
+
 @branched_sig_to_log_sig_op.register_fake
 def _(bsig, dimension, degree, time_aug, lead_lag, planar, method, n_jobs):
     _reject_forward_ad("branched_sig_to_log_sig")
@@ -286,8 +323,7 @@ def _(bsig, dimension, degree, time_aug, lead_lag, planar, method, n_jobs):
     return bsig.new_empty((*bsig.shape[:-1], out_len))
 
 
-@torch.library.custom_op("pysiglib::branched_sig_to_log_sig_backward", mutates_args=())
-def branched_sig_to_log_sig_backward_op(
+def _branched_sig_to_log_sig_backprop(
     bsig: torch.Tensor,
     grad_output: torch.Tensor,
     dimension: int,
@@ -301,6 +337,10 @@ def branched_sig_to_log_sig_backward_op(
     return _pysiglib.branched_sig_to_log_sig_backprop(
         bsig, grad_output, dimension, degree, time_aug, lead_lag, planar, method, n_jobs,
     )
+
+
+branched_sig_to_log_sig_backward_op = torch.library.custom_op(
+    "pysiglib::branched_sig_to_log_sig_backward", _branched_sig_to_log_sig_backprop, mutates_args=())
 
 
 @branched_sig_to_log_sig_backward_op.register_fake
@@ -320,10 +360,10 @@ def _branched_sig_to_log_sig_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _branched_sig_to_log_sig_backward(ctx, grad_output):
+def _branched_sig_to_log_sig_backward(ctx, grad_output, backprop=branched_sig_to_log_sig_backward_op):
     _require_first_order("branched_sig_to_log_sig")
     bsig, = ctx.saved_tensors
-    grad = branched_sig_to_log_sig_backward_op(
+    grad = backprop(
         bsig, grad_output, ctx.dimension, ctx.degree,
         ctx.time_aug, ctx.lead_lag, ctx.planar, ctx.method, ctx.n_jobs,
     )
@@ -335,18 +375,27 @@ branched_sig_to_log_sig_op.register_autograd(
 )
 
 
+class EagerBranchedSigToLogSig(_EagerFunction):
+    compute = staticmethod(_branched_sig_to_log_sig_forward)
+    save_context = staticmethod(_branched_sig_to_log_sig_setup_context)
+    backward = staticmethod(partial(_branched_sig_to_log_sig_backward, backprop=_branched_sig_to_log_sig_backprop))
+
+
 # =========================================================================
 # 15. branched_log_sig_from_path (method=3)
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::branched_log_sig_from_path", mutates_args=())
-def branched_log_sig_from_path_op(
+def _branched_log_sig_from_path_forward(
     path: torch.Tensor,
     degree: int,
     n_jobs: int,
 ) -> torch.Tensor:
     _reject_forward_ad("branched_log_sig")
     return _pysiglib.branched_log_sig_from_path(path, degree, n_jobs)
+
+
+branched_log_sig_from_path_op = torch.library.custom_op(
+    "pysiglib::branched_log_sig_from_path", _branched_log_sig_from_path_forward, mutates_args=())
 
 
 @branched_log_sig_from_path_op.register_fake
@@ -356,14 +405,17 @@ def _(path, degree, n_jobs):
     return path.new_empty((*path.shape[:-2], out_len))
 
 
-@torch.library.custom_op("pysiglib::branched_log_sig_from_path_backward", mutates_args=())
-def branched_log_sig_from_path_backward_op(
+def _branched_log_sig_from_path_backprop(
     grad_output: torch.Tensor,
     path: torch.Tensor,
     degree: int,
     n_jobs: int,
 ) -> torch.Tensor:
     return _pysiglib.branched_log_sig_from_path_backprop(grad_output, path, degree, n_jobs)
+
+
+branched_log_sig_from_path_backward_op = torch.library.custom_op(
+    "pysiglib::branched_log_sig_from_path_backward", _branched_log_sig_from_path_backprop, mutates_args=())
 
 
 @branched_log_sig_from_path_backward_op.register_fake
@@ -378,10 +430,10 @@ def _branched_log_sig_from_path_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _branched_log_sig_from_path_backward(ctx, grad_output):
+def _branched_log_sig_from_path_backward(ctx, grad_output, backprop=branched_log_sig_from_path_backward_op):
     _require_first_order("branched_log_sig")
     path, = ctx.saved_tensors
-    grad = branched_log_sig_from_path_backward_op(grad_output, path, ctx.degree, ctx.n_jobs)
+    grad = backprop(grad_output, path, ctx.degree, ctx.n_jobs)
     return grad, None, None
 
 
@@ -390,12 +442,18 @@ branched_log_sig_from_path_op.register_autograd(
 )
 
 
+class EagerBranchedLogSigFromPath(_EagerFunction):
+    compute = staticmethod(_branched_log_sig_from_path_forward)
+    save_context = staticmethod(_branched_log_sig_from_path_setup_context)
+    backward = staticmethod(partial(
+        _branched_log_sig_from_path_backward, backprop=_branched_log_sig_from_path_backprop))
+
+
 # =========================================================================
 # 16. branched_log_sig_join
 # =========================================================================
 
-@torch.library.custom_op("pysiglib::branched_log_sig_join", mutates_args=())
-def branched_log_sig_join_op(
+def _branched_log_sig_join_forward(
     blogsig: torch.Tensor,
     displacement: torch.Tensor,
     dimension: int,
@@ -409,14 +467,17 @@ def branched_log_sig_join_op(
     )
 
 
+branched_log_sig_join_op = torch.library.custom_op(
+    "pysiglib::branched_log_sig_join", _branched_log_sig_join_forward, mutates_args=())
+
+
 @branched_log_sig_join_op.register_fake
 def _(blogsig, displacement, dimension, degree, prepend, n_jobs):
     _reject_forward_ad("branched_log_sig_join")
     return blogsig.new_empty(blogsig.shape)
 
 
-@torch.library.custom_op("pysiglib::branched_log_sig_join_backward", mutates_args=())
-def branched_log_sig_join_backward_op(
+def _branched_log_sig_join_backprop(
     grad_output: torch.Tensor,
     blogsig: torch.Tensor,
     displacement: torch.Tensor,
@@ -428,6 +489,10 @@ def branched_log_sig_join_backward_op(
     return _pysiglib.branched_log_sig_join_backprop(
         grad_output, blogsig, displacement, dimension, degree, prepend, n_jobs,
     )
+
+
+branched_log_sig_join_backward_op = torch.library.custom_op(
+    "pysiglib::branched_log_sig_join_backward", _branched_log_sig_join_backprop, mutates_args=())
 
 
 @branched_log_sig_join_backward_op.register_fake
@@ -444,10 +509,10 @@ def _branched_log_sig_join_setup_context(ctx, inputs, output):
     ctx.n_jobs = n_jobs
 
 
-def _branched_log_sig_join_backward(ctx, grad_output):
+def _branched_log_sig_join_backward(ctx, grad_output, backprop=branched_log_sig_join_backward_op):
     _require_first_order("branched_log_sig_join")
     blogsig, displacement = ctx.saved_tensors
-    d_ls, d_disp = branched_log_sig_join_backward_op(
+    d_ls, d_disp = backprop(
         grad_output, blogsig, displacement, ctx.dimension, ctx.degree, ctx.prepend, ctx.n_jobs,
     )
     return d_ls, d_disp, None, None, None, None
@@ -456,3 +521,9 @@ def _branched_log_sig_join_backward(ctx, grad_output):
 branched_log_sig_join_op.register_autograd(
     _branched_log_sig_join_backward, setup_context=_branched_log_sig_join_setup_context,
 )
+
+
+class EagerBranchedLogSigJoin(_EagerFunction):
+    compute = staticmethod(_branched_log_sig_join_forward)
+    save_context = staticmethod(_branched_log_sig_join_setup_context)
+    backward = staticmethod(partial(_branched_log_sig_join_backward, backprop=_branched_log_sig_join_backprop))

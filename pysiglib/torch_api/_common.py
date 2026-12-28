@@ -31,6 +31,14 @@ def _has_non_empty_correction(correction):
     return np.asarray(correction).size != 0
 
 
+def _snapshot_correction(correction):
+    if correction is None:
+        return None
+    if isinstance(correction, torch.Tensor):
+        return correction.detach().clone()
+    return correction.copy()
+
+
 def _has_jvp_interpreter() -> bool:
     if _MAYBE_CURRENT_LEVEL is None or _MAYBE_CURRENT_LEVEL() is None:
         return False
@@ -62,6 +70,23 @@ def _use_custom_op(*tensors) -> bool:
         if t is not None and type(t) is not torch.Tensor:
             return True
     return False
+
+
+class _EagerFunction(torch.autograd.Function):
+    # Reuse the registered setup function without inspecting the forward signature on every apply.
+    @classmethod
+    def forward(cls, ctx, *inputs):
+        output = cls.compute(*inputs)
+        cls.save_context(ctx, inputs, output)
+        return output
+
+
+def _select_op(op, eager, *inputs, correction=None):
+    if _use_custom_op(*inputs, correction):
+        return op
+    if torch.is_grad_enabled() and any(t.requires_grad for t in inputs):
+        return eager.apply
+    return eager.compute
 
 
 def _require_first_order(op_name: str) -> None:
