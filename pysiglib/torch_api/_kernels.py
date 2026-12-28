@@ -67,7 +67,9 @@ class _EagerBranchedSigKernel(torch.autograd.Function):
         ctx.options = options
         ctx.gram = "max_batch" in options
         ctx.symmetric = ctx.gram and path1 is path2
-        ctx.corrections = _snapshot_correction(correction1), _snapshot_correction(correction2)
+        saved_c1 = _snapshot_correction(correction1)
+        saved_c2 = saved_c1 if correction2 is correction1 else _snapshot_correction(correction2)
+        ctx.corrections = saved_c1, saved_c2
         ctx.save_for_backward(path1, path2, state, *fits)
         return result
 
@@ -188,7 +190,7 @@ def sig_kernel_gram(
         order_int = 0 if order is None else order
         k_kind, k_params = encoded
         gram = ops.sig_kernel_gram_op(
-            path1, path2, path1 is path2, do1, do2, method, order_int, k_kind, k_params,
+            path1, path2, do1, do2, method, order_int, k_kind, k_params,
             time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid)
     if normalize:
         d1 = _call_sig_kernel(
@@ -338,7 +340,6 @@ def branched_sig_kernel_gram(
         k_kind, k_params = encoded
         gram = ops.branched_sig_kernel_gram_op(
             path1, path2, correction1, correction2,
-            path1 is path2 and correction1 is correction2,
             depth_int, do1, do2, method, order_int, k_kind, k_params,
             time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid,
         )[0]

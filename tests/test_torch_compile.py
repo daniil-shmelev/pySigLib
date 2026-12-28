@@ -371,10 +371,18 @@ def test_compile_branched_sig_kernel(device, method):
         lambda a, b: pt.branched_sig_kernel_gram(a, b, **kwargs),
         [x1, x2],
     )
+    _assert_compile_matches_eager(
+        lambda a: pt.branched_sig_kernel_gram(a, a, normalize=True, **kwargs),
+        [x1],
+    )
     c1 = torch.randn(2, 4, 4, dtype=torch.float64, device=device) * 0.05
     _assert_compile_matches_eager(
         lambda a, b, c: pt.branched_sig_kernel(a, b, correction1=c, normalize=True, **kwargs),
         [x1, x2, c1],
+    )
+    _assert_compile_matches_eager(
+        lambda a, c: pt.branched_sig_kernel_gram(a, a, correction1=c, correction2=c, **kwargs),
+        [x1, c1],
     )
 
 
@@ -561,7 +569,7 @@ def test_opcheck_all_ops(device):
     )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_kernel_gram,
-        (p1, p2, False, 1, 1, "finite_difference", 0, "linear", [], False, False, 1.0, 1, -1, False),
+        (p1, p2, 1, 1, "finite_difference", 0, "linear", [], False, False, 1.0, 1, -1, False),
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel,
@@ -573,11 +581,11 @@ def test_opcheck_all_ops(device):
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel_gram,
-        (p1, p2, None, None, False, 2, 0, 0, "finite_difference", 0, "linear", [], False, False, 1.0, 1, -1, False),
+        (p1, p2, None, None, 2, 0, 0, "finite_difference", 0, "linear", [], False, False, 1.0, 1, -1, False),
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_kernel_gram,
-        (p1, p2, None, None, False, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, -1, False),
+        (p1, p2, None, None, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, -1, False),
     )
 
 
@@ -743,7 +751,7 @@ def test_kernel_aux_state_grad_not_materialized(device, monkeypatch):
     # branched_sig_kernel_gram_op (polynomial): fit1, fit2 must not materialize grads
     x.grad = y.grad = None
     bg, gf1, gf2 = ops_kernels.branched_sig_kernel_gram_op(
-        x, y, None, None, False, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, -1, False,
+        x, y, None, None, -1, 0, 0, "polynomial", 2, "linear", [], False, False, 1.0, 1, -1, False,
     )
     assert not gf1.requires_grad and not gf2.requires_grad
     bg.sum().backward()

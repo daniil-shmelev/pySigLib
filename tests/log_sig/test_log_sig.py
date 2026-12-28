@@ -42,6 +42,14 @@ def test_prepare_memory():
     pysiglib.clear_cache()
 
 
+@pytest.mark.parametrize("method", [0, 1, 2, 3])
+def test_prepare_log_sig_rejects_negative_args(method):
+    with pytest.raises(ValueError, match="dimension"):
+        pysiglib.prepare_log_sig(-1, 2, method)
+    with pytest.raises(ValueError, match="degree"):
+        pysiglib.prepare_log_sig(2, -1, method)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_bch_requires_preparation(device):
     X = torch.zeros((3, 2), dtype=torch.float64, device=device)

@@ -302,7 +302,6 @@ sig_kernel_op.register_autograd(_sig_kernel_backward, setup_context=_sig_kernel_
 def sig_kernel_gram_op(
     path1: torch.Tensor,
     path2: torch.Tensor,
-    symmetric: bool,
     do1: int,
     do2: int,
     method: str,
@@ -320,9 +319,8 @@ def sig_kernel_gram_op(
     sk = _decode_static_kernel(kernel_kind, kernel_params)
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    p2 = path1 if (symmetric and path1 is path2) else path2
     return sig_kernel_gram_forward(
-        path1, p2, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        path1, path2, dyadic_order=dyadic_arg, method=method, order=order_arg,
         static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag,
         end_time=end_time, n_jobs=n_jobs, max_batch=max_batch,
         return_grid=return_grid,
@@ -330,7 +328,7 @@ def sig_kernel_gram_op(
 
 
 @sig_kernel_gram_op.register_fake
-def _(path1, path2, symmetric, do1, do2, method, order, kernel_kind, kernel_params,
+def _(path1, path2, do1, do2, method, order, kernel_kind, kernel_params,
       time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid):
     _reject_forward_ad("sig_kernel_gram")
     out_shape = tuple(path1.shape[:-2]) + tuple(path2.shape[:-2])
@@ -345,7 +343,6 @@ def sig_kernel_gram_backward_op(
     path1: torch.Tensor,
     path2: torch.Tensor,
     solver_grid: Optional[torch.Tensor],
-    symmetric: bool,
     do1: int,
     do2: int,
     method: str,
@@ -364,9 +361,8 @@ def sig_kernel_gram_backward_op(
     sk = _decode_static_kernel(kernel_kind, kernel_params)
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    p2 = path1 if (symmetric and path1 is path2) else path2
     d0, d1 = _sig_kernel_grads(
-        grad_output, path1, p2, solver_grid, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        grad_output, path1, path2, solver_grid, dyadic_order=dyadic_arg, method=method, order=order_arg,
         static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
         left_deriv=left_deriv, right_deriv=right_deriv, n_jobs=n_jobs,
         return_grid=return_grid, max_batch=max_batch)
@@ -376,7 +372,7 @@ def sig_kernel_gram_backward_op(
 
 
 @sig_kernel_gram_backward_op.register_fake
-def _(grad_output, path1, path2, solver_grid, symmetric, do1, do2, method, order,
+def _(grad_output, path1, path2, solver_grid, do1, do2, method, order,
       kernel_kind, kernel_params, time_aug, lead_lag, end_time, n_jobs,
       max_batch, return_grid, left_deriv, right_deriv):
     out0 = path1.new_empty(path1.shape) if left_deriv else path1.new_empty((0,))
@@ -385,11 +381,10 @@ def _(grad_output, path1, path2, solver_grid, symmetric, do1, do2, method, order
 
 
 def _sig_kernel_gram_setup_context(ctx, inputs, output):
-    (path1, path2, symmetric, do1, do2, method, order, kernel_kind, kernel_params,
+    (path1, path2, do1, do2, method, order, kernel_kind, kernel_params,
      time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid) = inputs
     solver_grid = _saved_solver_state(output, None, method, return_grid)
     ctx.save_for_backward(solver_grid, path1, path2)
-    ctx.symmetric = symmetric
     ctx.do1 = do1
     ctx.do2 = do2
     ctx.method = method
@@ -409,16 +404,16 @@ def _sig_kernel_gram_backward(ctx, grad_output):
     left_deriv = ctx.needs_input_grad[0]
     right_deriv = ctx.needs_input_grad[1]
     if not (left_deriv or right_deriv):
-        return (None,) * 15
+        return (None,) * 14
     solver_grid, path1, path2 = ctx.saved_tensors
     d0, d1 = sig_kernel_gram_backward_op(
-        grad_output, path1, path2, solver_grid, ctx.symmetric,
+        grad_output, path1, path2, solver_grid,
         ctx.do1, ctx.do2, ctx.method, ctx.order,
         ctx.kernel_kind, ctx.kernel_params,
         ctx.time_aug, ctx.lead_lag, ctx.end_time, ctx.n_jobs,
         ctx.max_batch, ctx.return_grid, left_deriv, right_deriv,
     )
-    return (d0 if left_deriv else None), (d1 if right_deriv else None), *(None,) * 13
+    return (d0 if left_deriv else None), (d1 if right_deriv else None), *(None,) * 12
 
 
 sig_kernel_gram_op.register_autograd(
@@ -595,7 +590,6 @@ def branched_sig_kernel_gram_op(
     path2: torch.Tensor,
     correction1: Optional[torch.Tensor],
     correction2: Optional[torch.Tensor],
-    symmetric: bool,
     depth: int,
     do1: int,
     do2: int,
@@ -615,17 +609,15 @@ def branched_sig_kernel_gram_op(
     depth_arg = None if depth < 0 else depth
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    p2 = path1 if symmetric else path2
-    c2 = correction1 if symmetric else correction2
     result, _, fits = _branched_kernel_with_state(
-        path1, p2, depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
+        path1, path2, depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
         static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        correction1=correction1, correction2=c2, n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid)
+        correction1=correction1, correction2=correction2, n_jobs=n_jobs, max_batch=max_batch, return_grid=return_grid)
     return result, *_fit_outputs(path1, fits)
 
 
 @branched_sig_kernel_gram_op.register_fake
-def _(path1, path2, correction1, correction2, symmetric, depth, do1, do2, method, order,
+def _(path1, path2, correction1, correction2, depth, do1, do2, method, order,
       kernel_kind, kernel_params, time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid):
     _reject_forward_ad("branched_sig_kernel_gram")
     b1 = tuple(path1.shape[:-2])
@@ -658,7 +650,6 @@ def branched_sig_kernel_gram_backward_op(
     correction2: Optional[torch.Tensor],
     fit1: torch.Tensor,
     fit2: torch.Tensor,
-    symmetric: bool,
     depth: int,
     do1: int,
     do2: int,
@@ -679,13 +670,11 @@ def branched_sig_kernel_gram_backward_op(
     depth_arg = None if depth < 0 else depth
     dyadic_arg = (do1, do2) if method == "finite_difference" else None
     order_arg = order if method == "polynomial" else None
-    p2 = path1 if symmetric else path2
-    c2 = correction1 if symmetric else correction2
     d0, d1 = _branched_kernel_grads(
-        grad_output, path1, p2, None, [fit1, fit2],
+        grad_output, path1, path2, None, [fit1, fit2],
         depth=depth_arg, dyadic_order=dyadic_arg, method=method, order=order_arg,
         static_kernel=sk, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        correction1=correction1, correction2=c2, left_deriv=left_deriv, right_deriv=right_deriv,
+        correction1=correction1, correction2=correction2, left_deriv=left_deriv, right_deriv=right_deriv,
         n_jobs=n_jobs, return_grid=return_grid, max_batch=max_batch)
     out0 = d0 if d0 is not None else path1.new_empty((0,))
     out1 = d1 if d1 is not None else path2.new_empty((0,))
@@ -693,7 +682,7 @@ def branched_sig_kernel_gram_backward_op(
 
 
 @branched_sig_kernel_gram_backward_op.register_fake
-def _(grad_output, path1, path2, correction1, correction2, fit1, fit2, symmetric,
+def _(grad_output, path1, path2, correction1, correction2, fit1, fit2,
       depth, do1, do2, method, order, kernel_kind, kernel_params,
       time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid,
       left_deriv, right_deriv):
@@ -703,15 +692,14 @@ def _(grad_output, path1, path2, correction1, correction2, fit1, fit2, symmetric
 
 
 def _branched_sig_kernel_gram_setup_context(ctx, inputs, output):
-    (path1, path2, correction1, correction2, symmetric, depth, do1, do2, method, order,
+    (path1, path2, correction1, correction2, depth, do1, do2, method, order,
      kernel_kind, kernel_params, time_aug, lead_lag, end_time, n_jobs, max_batch, return_grid) = inputs
     _, fit1, fit2 = output
     ctx.mark_non_differentiable(fit1, fit2)
     ctx.set_materialize_grads(False)
     saved_c1 = _snapshot_correction(correction1)
-    saved_c2 = _snapshot_correction(correction2)
+    saved_c2 = saved_c1 if correction2 is correction1 else _snapshot_correction(correction2)
     ctx.save_for_backward(path1, path2, saved_c1, saved_c2, fit1, fit2)
-    ctx.symmetric = symmetric
     ctx.depth = depth
     ctx.do1 = do1
     ctx.do2 = do2
@@ -732,16 +720,16 @@ def _branched_sig_kernel_gram_backward(ctx, grad_output, _grad_fit1, _grad_fit2)
     left_deriv = ctx.needs_input_grad[0]
     right_deriv = ctx.needs_input_grad[1]
     if grad_output is None or not (left_deriv or right_deriv):
-        return (None,) * 18
+        return (None,) * 17
     path1, path2, saved_c1, saved_c2, fit1, fit2 = ctx.saved_tensors
     d0, d1 = branched_sig_kernel_gram_backward_op(
-        grad_output, path1, path2, saved_c1, saved_c2, fit1, fit2, ctx.symmetric,
+        grad_output, path1, path2, saved_c1, saved_c2, fit1, fit2,
         ctx.depth, ctx.do1, ctx.do2, ctx.method, ctx.order,
         ctx.kernel_kind, ctx.kernel_params,
         ctx.time_aug, ctx.lead_lag, ctx.end_time, ctx.n_jobs,
         ctx.max_batch, ctx.return_grid, left_deriv, right_deriv,
     )
-    return (d0 if left_deriv else None), (d1 if right_deriv else None), *(None,) * 16
+    return (d0 if left_deriv else None), (d1 if right_deriv else None), *(None,) * 15
 
 
 branched_sig_kernel_gram_op.register_autograd(

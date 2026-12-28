@@ -37,12 +37,12 @@ void bind_log_sig(nb::module_& m) {
     m.def("prepare_log_sig", [](int64_t dimension, int64_t degree, int method,
                                 bool time_aug, bool lead_lag, bool use_disk,
                                 const std::string& device) {
+        uint64_t dim = check_non_neg(dimension, "dimension");
+        uint64_t deg = check_non_neg(degree, "degree");
         const auto parsed_method = parse_log_sig_method(method);
         check_device_str(device);
         if (parsed_method == LogSigMethod::Expanded) return;
 
-        uint64_t dim = static_cast<uint64_t>(dimension);
-        uint64_t deg = static_cast<uint64_t>(degree);
         uint64_t ad = aug_dim(dim, time_aug, lead_lag);
 
         if (device == "cpu" || device == "both") {

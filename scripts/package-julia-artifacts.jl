@@ -35,7 +35,7 @@ mktempdir() do runtime
             library = replace(library_pattern, "%s" => cuda ? "cusig" : "cpsig")
             isfile(joinpath(root, package, library)) || error("Missing $library in $wheel")
             for (directory, _, files) in walkdir(root), file in files
-                native = occursin(r"\.(so(\..*)?|dylib|dll)$", file) && !occursin("jax_ffi", file)
+                native = occursin(r"\.(so(\..*)?|dylib|dll)$", file) && !occursin("jax_ffi", file) && !startswith(file, "_pysiglib.")
                 native || "licenses" in splitpath(directory) || rm(joinpath(directory, file))
             end
             if cuda
