@@ -278,5 +278,6 @@ void bind_signature(nb::module_& m);
 void bind_log_sig(nb::module_& m);
 void bind_branched(nb::module_& m);
 void bind_kernels(nb::module_& m);
+void bind_lasso(nb::module_& m);
 
 } // namespace pysiglib_nb

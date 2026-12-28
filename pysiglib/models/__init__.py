@@ -15,4 +15,6 @@
 
 """Machine learning models built on pySigLib."""
 
-__all__: list[str] = []
+from .sig_lasso import SigLasso, SigLassoCV, sig_lasso_path
+
+__all__ = ["SigLasso", "SigLassoCV", "sig_lasso_path"]

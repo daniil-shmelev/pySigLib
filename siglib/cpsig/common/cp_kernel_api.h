@@ -15,6 +15,19 @@
 
 // Included inside each target namespace.
 
+void log_polynomial_(const double*, const double*, double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+void log_child_integrals_(const double*, const double*, double*, double*, size_t, size_t, size_t, size_t, size_t, size_t);
+void log_terminal_integrals_(const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+void log_terminal_products_(const double*, const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+void log_terminal_values_(const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+template<typename T>
+void sig_working_set_(const T*, const T*, const double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, void*);
+template<typename T>
+void sig_working_set_grid_(const T*, const T*, const double*, uint64_t, uint32_t, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, SigLassoGridVisitor, void*);
+template<typename T>
+void sig_working_set_predict_(const T*, const T*, const T*, T*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*);
+
 template<std::floating_point T>
 void log_sig_combine_(const T* log_sig1, const T* log_sig2, T* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
 

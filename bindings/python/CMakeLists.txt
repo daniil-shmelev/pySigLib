@@ -22,6 +22,7 @@ nanobind_add_module(_pysiglib
     log_sig.cpp
     branched.cpp
     kernels.cpp
+    lasso.cpp
 )
 
 set_target_properties(_pysiglib PROPERTIES

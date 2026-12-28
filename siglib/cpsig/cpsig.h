@@ -15,6 +15,7 @@
 
 #pragma once
 #include <cstdint>
+#include "../shared/sig_lasso_types.h"
 
 #if defined(CPSIG_EXPORTS)
 	#if defined (_MSC_VER)
@@ -35,6 +36,21 @@
 #endif
 
 extern "C" {
+
+	CPSIG_API int sig_working_set_version() noexcept;
+	// Fit modes: 0 prefix/norm, 1 tensor log, 2 Lyndon/projected,
+	// 3 prefix/projected, 4 Lyndon/norm. Extended ordinary-signature modes
+	// are 16 + 4*order + bound (SignatureOrder, TerminalBound in sig_lasso_core.h).
+	// Prediction takes dictionary 0 or 5.
+	CPSIG_API int sig_working_set_f(const float*, const float*, const double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, void*) noexcept;
+	CPSIG_API int sig_working_set_d(const double*, const double*, const double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, void*) noexcept;
+	// The grid has steps x targets entries. Relative entries use the common maximum null correlation.
+	// Bit L indicates support for SigLassoOptions::loss == L.
+	CPSIG_API uint32_t sig_working_set_grid_loss_mask() noexcept;
+	CPSIG_API int sig_working_set_grid_f(const float*, const float*, const double*, uint64_t, uint32_t, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, SigLassoGridVisitor, void*) noexcept;
+	CPSIG_API int sig_working_set_grid_d(const double*, const double*, const double*, uint64_t, uint32_t, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, SigLassoGridVisitor, void*) noexcept;
+	CPSIG_API int sig_working_set_predict_f(const float*, const float*, const float*, float*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*) noexcept;
+	CPSIG_API int sig_working_set_predict_d(const double*, const double*, const double*, double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*) noexcept;
 
 	/**
 	* @brief Returns the CPU error message for the current thread.

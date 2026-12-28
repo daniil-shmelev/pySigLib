@@ -118,6 +118,13 @@ The high-performance toolkit for rough path computation.
 
 .. toctree::
    :maxdepth: 2
+   :caption: Models
+   :hidden:
+
+   /pages/models
+
+.. toctree::
+   :maxdepth: 2
    :caption: Utilities
    :hidden:
 

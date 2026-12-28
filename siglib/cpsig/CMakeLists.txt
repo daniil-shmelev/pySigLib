@@ -19,6 +19,9 @@ add_library(cpsig SHARED
     common/cp_path_transforms.cpp
     kernels/cp_polynomial_sig_kernel.cpp
     signature/cp_sig_coef.cpp
+    lasso/cp_sig_lasso.cpp
+    lasso/cp_lasso_features.cpp
+    lasso/cp_lyndon_products.cpp
     kernels/cp_sig_kernel.cpp
     signature/cp_signature.cpp
     common/cp_utils.cpp
@@ -30,6 +33,30 @@ add_library(cpsig SHARED
 
 include(FetchContent)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/BLAS.cmake")
+
+FetchContent_Declare(pysiglib_eigen
+    URL https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz
+    URL_HASH SHA256=e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR pysiglib_headers_only
+)
+FetchContent_MakeAvailable(pysiglib_eigen)
+target_include_directories(cpsig PRIVATE "${pysiglib_eigen_SOURCE_DIR}")
+add_library(pysiglib_lasso_cpu OBJECT
+    lasso/cp_working_set.cpp
+    lasso/cp_lasso_acceleration.cpp
+)
+target_include_directories(pysiglib_lasso_cpu PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
+    "${pysiglib_eigen_SOURCE_DIR}"
+)
+target_compile_features(pysiglib_lasso_cpu PRIVATE cxx_std_20)
+set_target_properties(pysiglib_lasso_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    target_compile_options(pysiglib_lasso_cpu PRIVATE /Zi)
+endif()
+target_sources(cpsig PRIVATE $<TARGET_OBJECTS:pysiglib_lasso_cpu>)
 
 set(TBB_TEST OFF CACHE BOOL "" FORCE)
 set(TBB_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -116,10 +143,12 @@ set(_cpsig_kernels
     branched/cp_branched_signature_impl.cpp
     branched/cp_branched_signature_backprop_impl.cpp
     log_sig/cp_log_signatures_impl.cpp
+    lasso/cp_lasso_features_impl.cpp
     common/cp_path_transforms_impl.cpp
     kernels/cp_polynomial_sig_kernel_impl.cpp
     signature/cp_sig_coef_impl.cpp
     signature/cp_word_coef_impl.cpp
+    lasso/cp_sig_lasso_impl.cpp
     signature/cp_sig_combine_impl.cpp
     signature/cp_sig_join_impl.cpp
     kernels/cp_sig_kernel_impl.cpp
@@ -163,6 +192,10 @@ install(TARGETS cpsig tbb
 install(FILES "${highway_SOURCE_DIR}/LICENSE"
     DESTINATION pysiglib/licenses
     RENAME Highway-LICENSE.txt
+)
+install(FILES "${pysiglib_eigen_SOURCE_DIR}/COPYING.MPL2"
+    DESTINATION pysiglib/licenses
+    RENAME Eigen-MPL2.txt
 )
 install(FILES "${onetbb_SOURCE_DIR}/LICENSE.txt"
     DESTINATION pysiglib/licenses
