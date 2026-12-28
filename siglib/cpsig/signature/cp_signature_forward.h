@@ -41,10 +41,10 @@ void signature_correction_(
 	const uint64_t data_dimension = path.data_dimension();
 	const uint64_t dimension = path.dimension();
 
-	auto buffer = std::make_unique<T[]>(3 * rows.size);
-	T* sig = buffer.get();
-	T* local_log = sig + rows.size;
+	auto buffer = std::make_unique<T[]>((2 + rows.skip) * rows.size);
+	T* local_log = buffer.get();
 	T* local_sig = local_log + rows.size;
+	T* sig = rows.state(out, local_sig + rows.size);
 
 	for (uint64_t step = 0; step < rows.steps; ++step) {
 		apply_segment_correction_(local_log, correction + step * segment_stride, correction_len, data_dimension, dimension, degree, level_index);

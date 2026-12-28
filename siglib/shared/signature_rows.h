@@ -47,10 +47,15 @@ struct SignatureRows {
 	SIGNATURE_ROWS_FN bool keeps(uint64_t step) const { return step >= first(); }
 	SIGNATURE_ROWS_FN uint64_t offset(uint64_t step) const { return (step - first()) * width(); }
 
+	// Where to build up the state. With the scalar term the last row has room for it, otherwise use `buffer`.
+	template<typename T>
+	SIGNATURE_ROWS_FN T* state(T* out, T* buffer) const { return skip == 0 ? out + offset(steps - 1) : buffer; }
+
 	template<typename T>
 	SIGNATURE_ROWS_FN void store(const T* state, T* out, uint64_t step, uint64_t thread = 0, uint64_t threads = 1) const {
 		if (!keeps(step)) return;
 		T* const row = out + offset(step);
+		if (row == state) return;
 		for (uint64_t i = thread; i < width(); i += threads) row[i] = state[skip + i];
 	}
 

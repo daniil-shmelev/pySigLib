@@ -842,22 +842,22 @@ void branched_log_sig_from_path_(
 	const auto log_cache_ptr = get_branched_log_sig_cache_(branched_cache, BranchedLogSigMethod::DirectBCH);
 	const BranchedBchCache& branched_bch = log_cache_ptr->bch_cache();
 	const BchCache& bch = branched_bch.bch;
-	if (bch.m == 0)
+	const auto rows = SignatureRows::make(length, false, bch.m, true, stream);
+	if (rows.stride() == 0)
 		return;
 	const uint64_t path_stride = length * dimension;
 	const auto& schedule = bch.linear_schedule;
 	const uint64_t input_stride = std::min(bch_tile, length - 1);
-	const uint64_t out_stride = SignatureRows::make(length, false, bch.m, true, stream).stride();
 
 	auto work_range = [&](uint64_t start, uint64_t end) {
 		thread_local std::vector<T> scratch;
-		scratch.resize(schedule.bch_memo_size * bch_tile + bch.m * input_stride + dimension + bch.m);
+		scratch.resize(schedule.bch_memo_size * bch_tile + bch.m * input_stride + dimension);
 		T* segments = scratch.data() + schedule.bch_memo_size * bch_tile;
 		T* increment = segments + bch.m * input_stride;
-		T* result = increment + dimension;
 		for (uint64_t row = start; row < end; ++row) {
 			const T* path_row = path + row * path_stride;
-			T* out_rows = out + row * out_stride;
+			T* out_rows = out + row * rows.stride();
+			T* result = rows.state<T>(out_rows, nullptr);
 			std::fill_n(result, bch.m, T(0));
 			for (uint64_t first = 0; first < length - 1; first += bch_tile) {
 				const uint64_t count = std::min(bch_tile, length - 1 - first);
@@ -868,11 +868,13 @@ void branched_log_sig_from_path_(
 					linear_mkw_log_sig_(increment, segments + lane,
 						branched_cache, branched_bch, input_stride);
 				}
-				bch_combine_batch_<T, true>(nullptr, segments, result,
-					schedule, scratch.data(), count, input_stride, 0,
-					stream ? out_rows + first * bch.m : nullptr);
+				if (stream)
+					bch_combine_batch_<T, true, true>(nullptr, segments, result,
+						schedule, scratch.data(), count, input_stride, 0, out_rows + first * bch.m);
+				else
+					bch_combine_batch_<T, true>(nullptr, segments, result,
+						schedule, scratch.data(), count, input_stride);
 			}
-			if (!stream) std::copy_n(result, bch.m, out_rows);
 		}
 	};
 	if (batch_size == 0 || n_jobs == 1 || batch_size == 1) {

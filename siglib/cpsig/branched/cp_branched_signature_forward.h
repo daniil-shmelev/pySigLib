@@ -151,7 +151,6 @@ void branched_signature_with_buffers_(
 
 template<std::floating_point T>
 struct BranchedSigForwardWorkspace_ {
-	std::unique_ptr<T[]> bsig;
 	std::unique_ptr<T[]> increment;
 	std::unique_ptr<T[]> local_log;
 	std::unique_ptr<T[]> local_sig;
@@ -159,6 +158,7 @@ struct BranchedSigForwardWorkspace_ {
 	std::unique_ptr<T[]> horner_current;
 	std::unique_ptr<T[]> horner_next;
 	std::unique_ptr<T[]> correction_nodes;
+	std::unique_ptr<T[]> full_output;
 
 	BranchedSigForwardWorkspace_(
 		uint64_t dimension,
@@ -167,9 +167,9 @@ struct BranchedSigForwardWorkspace_ {
 		uint64_t planar_monomial_count,
 		uint64_t correction_node_count,
 		bool has_correction,
-		bool planar
-	) : bsig(std::make_unique<T[]>(total_length)),
-		increment(std::make_unique<T[]>(dimension)) {
+		bool planar,
+		bool scalar_term
+	) : increment(std::make_unique<T[]>(dimension)) {
 		if (has_correction) {
 			local_log = std::make_unique<T[]>(total_length);
 			local_sig = std::make_unique<T[]>(total_length);
@@ -188,6 +188,8 @@ struct BranchedSigForwardWorkspace_ {
 			horner_current = std::make_unique<T[]>(product_count);
 			horner_next = std::make_unique<T[]>(product_count);
 		}
+		if (!scalar_term)
+			full_output = std::make_unique<T[]>(total_length);
 	}
 };
 
@@ -237,7 +239,7 @@ void branched_signature_(
 		const T* correction_ptr) {
 		Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
 		branched_signature_with_buffers_(path_obj, out_ptr,
-			workspace.bsig.get(),
+			rows.state(out_ptr, workspace.full_output.get()),
 			workspace.increment.get(), workspace.local_log.get(),
 			workspace.local_sig.get(), workspace.horner_base.get(),
 			workspace.horner_current.get(),
@@ -254,7 +256,7 @@ void branched_signature_(
 			aug_dim, total_len, cache.horner.product_count,
 			cache.horner.planar_log_monomial_parent.size(),
 			cache.horner.correction_horner_constants.size(),
-			has_correction, cache.planar);
+			has_correction, cache.planar, scalar_term);
 		for (uint64_t b = start; b < end; ++b) {
 			const T* correction_ptr = has_correction
 				? correction + b * correction_batch_stride

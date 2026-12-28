@@ -366,11 +366,11 @@ void batch_log_sig_from_path_(
 	const auto& schedule = cache.linear_schedule;
 	auto work = [&](uint64_t begin, uint64_t end) {
 		thread_local std::vector<T> scratch;
-		scratch.assign((schedule.bch_memo_size + m) * bch_tile + m, T(0));
+		scratch.assign((schedule.bch_memo_size + m) * bch_tile, T(0));
 		T* increments = scratch.data() + schedule.bch_memo_size * bch_tile;
-		T* result = increments + m * bch_tile;
 		for (uint64_t b = begin; b < end; ++b) {
 			T* const out_rows = out + b * rows.stride();
+			T* result = rows.state<T>(out_rows, nullptr);
 			std::fill_n(result, m, T(0));
 			for (uint64_t start = 0; start < length - 1; start += bch_tile) {
 				const uint64_t count = std::min(bch_tile, length - 1 - start);
@@ -379,10 +379,13 @@ void batch_log_sig_from_path_(
 						const uint64_t i = (b * length + start + lane) * dimension + k;
 						increments[k * bch_tile + lane] = path[i + dimension] - path[i];
 					}
-				bch_combine_batch_<T, true>(nullptr, increments, result, schedule,
-					scratch.data(), count, bch_tile, 0, stream ? out_rows + start * m : nullptr);
+				if (stream)
+					bch_combine_batch_<T, true, true>(nullptr, increments, result, schedule,
+						scratch.data(), count, bch_tile, 0, out_rows + start * m);
+				else
+					bch_combine_batch_<T, true>(nullptr, increments, result, schedule,
+						scratch.data(), count, bch_tile);
 			}
-			if (!stream) std::copy_n(result, m, out_rows);
 		}
 	};
 	if (n_jobs == 1 || batch_size < 2) work(0, batch_size);

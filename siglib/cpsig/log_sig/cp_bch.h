@@ -35,9 +35,9 @@ namespace cpsig {
 namespace HWY_NAMESPACE {
 
 // One prepared arithmetic schedule for all dimensions and degrees.
-// A scan folds `count` segments into `out`, and writes the state after each to `rows` if given.
+// A scan folds `count` segments into `out`. With `stream`, it also writes the state after each to `rows`.
 inline constexpr uint64_t bch_tile = 16;
-template<std::floating_point T, bool scan = false>
+template<std::floating_point T, bool scan = false, bool stream = false>
 void bch_combine_batch_(
 	const T* ls1, const T* ls2, T* out, const BchSchedule& cache, T* memo, uint64_t count, uint64_t input_stride = 0, uint64_t right_width = 0,
 	T* rows = nullptr
@@ -76,7 +76,7 @@ void bch_combine_batch_(
 			if (block * lanes < count) hn::StoreU(totals[block], d, destination + block * lanes);
 		if (row.destination != UINT64_MAX) continue;
 		if constexpr (scan) {
-			if (row.coordinate >= stride && !rows) {
+			if (!stream && row.coordinate >= stride) {
 				if (row.coordinate < right_width)
 					for (uint64_t lane = 0; lane < count; ++lane) sum[lane] += ls2[row.coordinate * input_stride + lane];
 				std::fill(sum + count, sum + active_lanes, T(0));
@@ -89,7 +89,7 @@ void bch_combine_batch_(
 			for (uint64_t lane = 0; lane < count; ++lane) {
 				if (row.coordinate < stride) memo[row.coordinate * bch_tile + lane] = prefix;
 				prefix += (row.coordinate < right_width ? ls2[row.coordinate * input_stride + lane] : T(0)) + sum[lane];
-				if (rows) rows[lane * m + row.coordinate] = prefix;
+				if constexpr (stream) rows[lane * m + row.coordinate] = prefix;
 			}
 			out[row.coordinate] = prefix;
 		}
