@@ -16,6 +16,7 @@
 #include "cusig.h"
 #include "common/cu_runtime_utils.h"
 #include "common/cu_path_transforms.h"
+#include "path_validation.h"
 
 #include <cstdint>
 
@@ -88,7 +89,7 @@ __global__ void transform_path_internal_(
 	}
 
 	if (p.time_aug) {
-		const T scale = end_time / (p.transformed_length - 1);
+		const T scale = p.transformed_length > 1 ? end_time / (p.transformed_length - 1) : T(0);
 
 		for (uint64_t i = thread_id; i < p.transformed_length; i += blockDim.x) {
 			data_out_[(i + 1) * p.transformed_dimension - 1] = i * scale;
@@ -107,10 +108,10 @@ void cu_transform_path_(
 	bool lead_lag_,
 	T end_time
 ) {
-	const TransformPathParams p = make_params(dimension_, length_, time_aug_, lead_lag_);
-	if (batch_size_ == 0)
+	if (batch_size_ == 0 || length_ == 0)
 		return;
 
+	const TransformPathParams p = make_params(dimension_, length_, time_aug_, lead_lag_);
 	const cudaStream_t stream = cusig_active_stream();
 	transform_path_internal_<<<static_cast<unsigned int>(batch_size_), 32U, 0, stream>>>(data_in, data_out, p, end_time);
 
@@ -168,6 +169,7 @@ void cu_transform_path_backprop_(
 	bool lead_lag_,
 	T end_time
 ) {
+	validate_path_transform_backprop(dimension_, length_, lead_lag_);
 	if (batch_size_ == 0)
 		return;
 
@@ -194,11 +196,17 @@ extern "C" {
 
 
 	CUSIG_API int transform_path_cuda_f(const float* const data_in, float* const data_out, const uint64_t batch_size, const uint64_t dimension, const uint64_t length, const bool time_aug, const bool lead_lag, const float end_time) noexcept {
-		CUDA_SAFE_CALL(cu_transform_path_<float>(data_in, data_out, batch_size, dimension, length, time_aug, lead_lag, end_time));
+		CUDA_SAFE_CALL({
+			validate_path_transform(dimension, length, time_aug, lead_lag);
+			cu_transform_path_<float>(data_in, data_out, batch_size, dimension, length, time_aug, lead_lag, end_time);
+		});
 	}
 
 	CUSIG_API int transform_path_cuda_d(const double* const data_in, double* const data_out, const uint64_t batch_size, const uint64_t dimension, const uint64_t length, const bool time_aug, const bool lead_lag, const double end_time) noexcept {
-		CUDA_SAFE_CALL(cu_transform_path_<double>(data_in, data_out, batch_size, dimension, length, time_aug, lead_lag, end_time));
+		CUDA_SAFE_CALL({
+			validate_path_transform(dimension, length, time_aug, lead_lag);
+			cu_transform_path_<double>(data_in, data_out, batch_size, dimension, length, time_aug, lead_lag, end_time);
+		});
 	}
 
 

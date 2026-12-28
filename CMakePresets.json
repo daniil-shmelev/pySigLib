@@ -13,6 +13,7 @@
       "cacheVariables": {
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
         "PYSIGLIB_BENCHMARKS": "OFF",
+        "PYSIGLIB_PYTHON_BINDINGS": "OFF",
         "PYSIGLIB_JAX_FFI": "OFF",
         "PYSIGLIB_TESTS": "ON",
         "PYSIGLIB_CUDA": "OFF",

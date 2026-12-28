@@ -13,7 +13,7 @@
  * limitations under the License.
  * ========================================================================= */
 
-#include "ffi_common.h"
+#include "common.h"
 
 namespace {
 

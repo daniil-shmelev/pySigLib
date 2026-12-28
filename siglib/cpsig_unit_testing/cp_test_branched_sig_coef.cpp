@@ -84,6 +84,15 @@ TEST(BranchedSigCoef, RequiresPreparation) {
 		path, &out, tree_data, std::size(tree_data), 1, 2, 2, 1), 0);
 }
 
+TEST(BranchedSigCoef, RejectsMalformedTreeData) {
+	constexpr uint64_t missing_child[] = { 1, 1, 0, 1 };
+	constexpr uint64_t bad_label[] = { 1, 1, 2, 0 };
+	constexpr uint64_t trailing[] = { 1, 1, 0, 0, 1 };
+	EXPECT_EQ(prepare_branched_sig_coef(missing_child, std::size(missing_child), 2, 2, 2), 2);
+	EXPECT_EQ(prepare_branched_sig_coef(bad_label, std::size(bad_label), 2, 2, 2), 2);
+	EXPECT_EQ(prepare_branched_sig_coef(trailing, std::size(trailing), 2, 2, 2), 2);
+}
+
 TEST(BranchedSigCoef, RejectsEmptyLeadLagPath) {
 	constexpr uint64_t tree_data[] = { 1, 0 };
 	constexpr double coef = 1.0;

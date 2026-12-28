@@ -1127,11 +1127,11 @@ void sig_backprop_(
 	uint64_t ps_split = 0
 )
 {
+	if (dimension == 0) throw std::invalid_argument("sig_backprop received path of dimension 0");
+	validate_signature_correction(correction, correction_len, dimension, degree, lead_lag);
 	if (signature_method::use_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
 		time_aug, lead_lag, correction_len, false, true, n_jobs)) {
 		if (correction_len) {
-			if (!dimension) throw std::invalid_argument("sig_backprop received path of dimension 0");
-			validate_signature_correction_args_(correction, correction_len, dimension, degree, lead_lag);
 			signature_prefix_suffix_correction_<true, T>(path, out, sig_derivs, batch_size, dimension, length, degree, time_aug,
 				end_time, scalar_term, n_jobs, ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
 			return;
@@ -1139,9 +1139,6 @@ void sig_backprop_(
 		signature_prefix_suffix_backprop_(path, out, sig_derivs, sig, batch_size, dimension, length, degree, time_aug, lead_lag, end_time, scalar_term, n_jobs, ps_split);
 		return;
 	}
-	//Deal with trivial cases
-	if (dimension == 0) { throw std::invalid_argument("sig_backprop received path of dimension 0"); }
-	validate_signature_correction_args_(correction, correction_len, dimension, degree, lead_lag);
 
 	Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
 

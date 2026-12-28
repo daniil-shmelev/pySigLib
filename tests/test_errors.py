@@ -13,6 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
+import ctypes as ct
 import pytest
 import numpy as np
 import torch
@@ -34,26 +35,41 @@ EPSILON = 1e-10
 def test_native_log_conversion_rejects_invalid_method(device, suffix, operation, method):
     library = CPSIG if device == "cpu" else CUSIG
     name = operation + ("_cuda" if device == "cuda" else "") + "_" + suffix
-    pointers = [None] * (3 if operation.endswith("backprop") else 2)
+    fn = getattr(library, name)
+    T = ct.c_float if suffix == "f" else ct.c_double
+    n_ptrs = 3 if operation.endswith("backprop") else 2
+    argtypes = [ct.POINTER(T)] * n_ptrs + [ct.c_uint64, ct.c_uint64, ct.c_uint64]
+    if device == "cpu":
+        argtypes += [ct.c_bool, ct.c_bool]
+    argtypes += [ct.c_int, ct.c_bool]
+    if device == "cpu":
+        argtypes += [ct.c_int]
+    fn.argtypes = argtypes
+    fn.restype = ct.c_int
+    pointers = [None] * n_ptrs
     args = pointers + [0, 2, 3]
     if device == "cpu":
         args += [False, False]
     args += [method, True]
     if device == "cpu":
         args += [1]
-    assert getattr(library, name)(*args) == 2
+    assert fn(*args) == 2
 
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("method", [-1, 4])
 def test_native_log_preparation_rejects_invalid_method(device, method):
     prepare = CPSIG.prepare_log_sig if device == "cpu" else CUSIG.prepare_log_sig_cuda
+    prepare.argtypes = (ct.c_uint64, ct.c_uint64, ct.c_int, ct.c_bool)
+    prepare.restype = ct.c_int
     assert prepare(2, 3, method, False) == 2
 
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_native_expanded_log_preparation(device):
     prepare = CPSIG.prepare_log_sig if device == "cpu" else CUSIG.prepare_log_sig_cuda
+    prepare.argtypes = (ct.c_uint64, ct.c_uint64, ct.c_int, ct.c_bool)
+    prepare.restype = ct.c_int
     assert prepare(2, 3, 0, False) == 0
 
 

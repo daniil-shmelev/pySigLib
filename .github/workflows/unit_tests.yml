@@ -17,20 +17,32 @@ permissions:
 
 jobs:
   test:
-    name: Test on ${{ matrix.os }} with Python ${{ matrix.python-version }}
+    name: Test on ${{ matrix.os }} with Python ${{ matrix.python-version }}${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            python-version: "3.11"
+            python-version: "3.12"
+            torch-spec: "torch"
+            label: ""
+          - os: ubuntu-latest
+            python-version: "3.12"
+            torch-spec: "torch>=2.5,<2.6"
+            label: " (torch 2.5)"
           - os: ubuntu-latest
             python-version: "3.14"
+            torch-spec: "torch"
+            label: ""
           - os: windows-latest
-            python-version: "3.11"
+            python-version: "3.12"
+            torch-spec: "torch"
+            label: ""
           - os: windows-latest
             python-version: "3.14"
+            torch-spec: "torch"
+            label: ""
 
     steps:
       - name: Checkout code
@@ -46,7 +58,7 @@ jobs:
 
       - name: Install CPU PyTorch (Linux)
         if: runner.os == 'Linux'
-        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch-spec }}"
 
       - name: Install dependencies
         run: python -m pip install 'jax>=0.9.1'

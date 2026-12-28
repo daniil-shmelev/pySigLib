@@ -1,13 +1,10 @@
-# CPU-only JAX FFI shared library. Built from the shared ffi_*.cc sources
-# with PYSIGLIB_JAX_WITH_CPU defined (and PYSIGLIB_JAX_WITH_CUDA undefined) so
-# only CPU handlers are compiled and exported. The CUDA counterpart is built by
-# plugins/cuda/CMakeLists.txt with PYSIGLIB_JAX_WITH_CUDA defined instead.
+# plugins/cuda builds the same sources with PYSIGLIB_JAX_WITH_CUDA.
 add_library(pysiglib_jax_ffi_cpu SHARED
-    ffi_signature.cc
-    ffi_log_sig.cc
-    ffi_kernels.cc
-    ffi_branched.cc
-    ffi_branched_polynomial.cc
+    signature.cc
+    log_sig.cc
+    kernels.cc
+    branched.cc
+    branched_polynomial.cc
 )
 target_compile_definitions(pysiglib_jax_ffi_cpu PRIVATE PYSIGLIB_JAX_WITH_CPU)
 
@@ -28,8 +25,8 @@ endif()
 
 target_include_directories(pysiglib_jax_ffi_cpu PRIVATE
     "${JAXLIB_INCLUDE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../cpsig"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
+    "${PROJECT_SOURCE_DIR}/siglib/cpsig"
+    "${PROJECT_SOURCE_DIR}/siglib/shared"
 )
 
 target_link_libraries(pysiglib_jax_ffi_cpu PRIVATE cpsig)

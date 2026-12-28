@@ -14,10 +14,13 @@
 # =========================================================================
 
 import os
+from math import prod
+
 import numpy as np
 import torch
 
 from .dtypes import SUPPORTED_DTYPES, SUPPORTED_DTYPES_STR
+from ..load_siglib import BUILT_WITH_CUDA
 
 def get_type_str(type_):
     try:
@@ -64,6 +67,69 @@ def check_dtype(arr, arr_name):
     if arr.dtype not in SUPPORTED_DTYPES:
         raise TypeError(arr_name + ".dtype must be " + SUPPORTED_DTYPES_STR + ", got " + str(arr.dtype) + " instead")
 
+def check_array(arr, name):
+    check_type_multiple(arr, name, (np.ndarray, torch.Tensor))
+    check_dtype(arr, name)
+    if isinstance(arr, torch.Tensor):
+        if arr.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"Unsupported torch device '{arr.device.type}'. pySigLib only supports 'cpu' and 'cuda' tensors."
+            )
+        if arr.is_cuda and not BUILT_WITH_CUDA:
+            raise RuntimeError(
+                "pySigLib was built without CUDA support but received a GPU tensor. "
+                "Either move your tensor to CPU with .cpu(), or install CUDA support "
+                "with `pip install pysiglib[cuda]`."
+            )
+
+def validate_sig_array(sig_, param_name):
+    check_array(sig_, param_name)
+    if sig_.ndim < 1:
+        raise ValueError(param_name + " must have at least rank 1, got rank 0.")
+
+def check_kernel_input(arr, name, path, shape, *, check_size_only=False):
+    check_array(arr, name)
+    if isinstance(arr, np.ndarray) != isinstance(path, np.ndarray):
+        raise ValueError(f"{name}, path1 and path2 must have the same array type (all numpy arrays or all torch tensors)")
+    if arr.dtype != path.dtype:
+        raise ValueError(f"{name}, path1 and path2 must have the same dtype")
+    if isinstance(arr, torch.Tensor) and arr.device != path.device:
+        raise ValueError(f"{name}, path1 and path2 must be on the same device")
+    if check_size_only:
+        if prod(arr.shape) != prod(shape):
+            raise ValueError("batch size for derivs does not match batch size of paths")
+    elif tuple(arr.shape) != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {tuple(arr.shape)}")
+    return ensure_contiguous_storage(arr)
+
+def displacement_to_path(displacement, dimension):
+    check_type(dimension, "dimension", int)
+    check_non_neg(dimension, "dimension")
+    check_type_multiple(displacement, "displacement", (np.ndarray, torch.Tensor))
+    check_dtype(displacement, "displacement")
+    if displacement.ndim < 1 or displacement.shape[-1] != dimension:
+        raise ValueError("displacement must have shape (..., dimension)")
+    if isinstance(displacement, torch.Tensor):
+        return torch.stack([torch.zeros_like(displacement), displacement], dim=-2)
+    return np.stack([np.zeros_like(displacement), displacement], axis=-2)
+
+def _infer_correction_degree(dimension, degree, length):
+    if length == 0:
+        return 1
+    if degree < 2:
+        raise ValueError("correction must be empty when degree < 2")
+
+    offset = 0
+    level_size = dimension
+    for level in range(2, degree + 1):
+        level_size *= dimension
+        offset += level_size
+        if offset == length:
+            return level
+        if offset > length:
+            break
+    raise ValueError("correction length must be a prefix of tensor levels 2..degree")
+
 def ensure_contiguous_storage(arr):
     if isinstance(arr, torch.Tensor):
         return arr.contiguous()
@@ -102,7 +168,7 @@ def parse_dyadic_order(dyadic_order):
     return do1, do2
 
 def dyadic_grid_length(path_length, dyadic_order):
-    return ((path_length - 1) << dyadic_order) + 1
+    return ((path_length - 1) * (1 << dyadic_order)) + 1
 
 def check_log_sig_method(method):
     if method < 0 or method > 3:

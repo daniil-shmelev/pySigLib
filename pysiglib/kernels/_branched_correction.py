@@ -39,7 +39,7 @@ The solver only uses functions common to ``torch`` and ``jax.numpy``.
 import numpy as np
 import torch
 
-from .._core.data_handlers import CorrectionInputHandler, PathInputHandler
+from ..load_siglib import _pysiglib
 from .sig_kernel import _AUTO_GRAM_BUDGET_BYTES, _builtin_static_kernel_spec
 
 
@@ -67,16 +67,15 @@ def check_corrections(corrections, paths, depth, method, static_kernel, lead_lag
         if 0 not in getattr(correction, "shape", ()):
             check_correction_method(method, static_kernel)
         try:
-            path_data = PathInputHandler(path, False, lead_lag, 0., "path")
             # Every level is allowed at infinite depth.
             limit = (np.shape(correction) or (0,))[-1] + 1 if method == "polynomial" else depth
-            handler = CorrectionInputHandler(correction, path_data, limit)
+            correction = _pysiglib.check_correction(path, correction, limit, lead_lag)
         except (TypeError, ValueError) as error:
             raise type(error)(f"{name}: {str(error).replace('degree', 'depth')}") from None
-        if not handler.length:
+        if correction is None:
             result.append(None)
             continue
-        value = torch.as_tensor(handler.correction)
+        value = torch.as_tensor(correction)
         result.append(value.reshape(-1, *value.shape[-2:]) if value.ndim > 3 else value)
     return None if all(c is None for c in result) else tuple(result)
 

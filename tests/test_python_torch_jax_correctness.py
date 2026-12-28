@@ -21,24 +21,19 @@ import torch
 
 import pysiglib
 import pysiglib.torch_api as torch_api
-from pysiglib._core.data_handlers import (
-    PathInputHandler,
-    ScalarInputHandler,
-    SigInputHandler,
-    SigOutputHandler,
-)
 from pysiglib._core.error_codes import err_msg
 from pysiglib._core.param_checks import ensure_contiguous_storage, should_check_cuda_warnings
+from pysiglib.load_siglib import _pysiglib
 from pysiglib.log_sig.log_sig_backprop import _log_sig_from_path_backprop
 from conftest import DEVICES, CUDA_AVAILABLE, check_close, skip_no_cuda
 
 
 # =========================================================================
-# data_handlers & error_codes
+# Array validation and error codes
 # =========================================================================
 
 def test_non_sig_inputs_reject_plus_one_width():
-    """SigInputHandler must not strip +1 width on non-signature inputs."""
+    """Only signatures can have an extra scalar term."""
     d, deg = 2, 3
     pysiglib.prepare_log_sig(d, deg, method=2)
     pysiglib.prepare_log_sig(d, deg, method=3)
@@ -77,10 +72,13 @@ def test_non_sig_inputs_reject_plus_one_width():
         pysiglib.branched_sig_coef_backprop(path, trees, bad_bcoefs, bad_bcoefs)
 
 
-def test_scalar_input_handler_rejects_unsupported_device():
+def test_kernel_derivs_reject_unsupported_device():
+    path = torch.zeros((2, 5, 2), dtype=torch.float64)
     meta_scalar = torch.empty((2,), dtype=torch.float64, device="meta")
     with pytest.raises(ValueError, match="Unsupported torch device"):
-        ScalarInputHandler(meta_scalar, is_batch=True, data_name="derivs")
+        pysiglib.sig_kernel_backprop(meta_scalar, path, path, dyadic_order=0)
+    with pytest.raises(ValueError, match="Unsupported torch device"):
+        pysiglib.branched_sig_kernel_backprop(meta_scalar, path, path, depth=2, dyadic_order=0)
 
 
 def test_error_codes_handles_cuda_index_string_and_unknown_code():
@@ -100,20 +98,15 @@ def test_error_codes_handles_cuda_index_string_and_unknown_code():
 
 
 @skip_no_cuda
-def test_handlers_preserve_torch_device_and_non_default_stream():
+def test_bindings_preserve_torch_device_and_non_default_stream():
     rng = np.random.default_rng(7)
     x_np = rng.normal(size=(4, 8, 2))
     y_np = rng.normal(size=(4, 8, 2))
     dev = torch.device("cuda", 0)
 
-    # Handler device preservation
     p = torch.tensor(x_np, dtype=torch.float64, device=dev)
-    ph = PathInputHandler(p, False, False, 1.0, "path")
-    assert ph.device == "cuda"
-    assert ph.torch_device == dev
-    out_h = SigOutputHandler(ph, 6)
-    assert out_h.data.device == dev
-    assert out_h.torch_device == dev
+    assert pysiglib.sig_kernel(p, p, dyadic_order=0).device == dev
+    assert pysiglib.sig(p, 2).device == dev
 
     # Non-default CUDA stream synchronization across CUSIG callers
     stream = torch.cuda.Stream(device=dev)
@@ -258,6 +251,62 @@ def test_backprop_rejects_cpu_cuda_mismatch():
         _log_sig_from_path_backprop(ls_cpu.cuda(), path_cpu, deg)
     with pytest.raises(ValueError):
         pysiglib.branched_sig_backprop(path_cpu, bsig_cpu.cuda(), bsig_cpu.cuda(), deg)
+    with pytest.raises(ValueError, match="same device"):
+        pysiglib.sig_kernel_backprop(torch.ones(2, dtype=path_cpu.dtype, device="cuda"),
+                                     path_cpu, path_cpu, dyadic_order=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernel_backprop_validates_paths_and_derivs(device):
+    x = torch.zeros((2, 3, 4, 2), device=device)
+    derivs = x.new_ones((2, 3))
+    with pytest.raises(ValueError, match="different dimensions"):
+        pysiglib.sig_kernel_backprop(derivs, x, x[..., :1], dyadic_order=0)
+    with pytest.raises(ValueError, match="same dtype"):
+        pysiglib.sig_kernel_backprop(derivs, x, x.double(), dyadic_order=0)
+    with pytest.raises(ValueError, match="batch shape"):
+        pysiglib.sig_kernel_backprop(derivs, x, x.transpose(0, 1), dyadic_order=0)
+    with pytest.raises(ValueError, match="batch shape"):
+        pysiglib.sig_kernel_backprop(derivs.T, x, x, dyadic_order=0)
+    with pytest.raises(ValueError, match="batch size"):
+        pysiglib.sig_kernel_gram_backprop(derivs, x, x, dyadic_order=0)
+
+
+@pytest.mark.parametrize("device", ["numpy", *DEVICES])
+@pytest.mark.parametrize("branched", [False, True])
+def test_grid_backprop_preserves_leading_dims(device, branched):
+    rng = np.random.default_rng(94)
+    x = rng.normal(scale=.1, size=(2, 3, 4, 2))
+    y = rng.normal(scale=.1, size=(2, 3, 5, 2))
+    derivs = rng.normal(size=(2, 3, 5, 7)).swapaxes(-1, -2)
+    if device != "numpy":
+        x, y, derivs = (torch.as_tensor(a, device=device) for a in (x, y, derivs))
+    backprop = pysiglib.branched_sig_kernel_backprop if branched else pysiglib.sig_kernel_backprop
+    opts = dict(dyadic_order=(1, 0), return_grid=True, right_deriv=True)
+    if branched:
+        opts["depth"] = 2
+    actual = backprop(derivs, x, y, **opts)
+    flat = backprop(derivs.reshape(6, 7, 5), x.reshape(6, 4, 2), y.reshape(6, 5, 2), **opts)
+    for result, ref, path in zip(actual, flat, (x, y)):
+        assert result.shape == path.shape
+        check_close(result, ref.reshape(path.shape))
+
+
+@pytest.mark.parametrize("device", ["numpy", *DEVICES])
+@pytest.mark.parametrize("return_grid", [False, True])
+def test_empty_batch_kernel_outputs(device, return_grid):
+    x = np.empty((2, 0, 5, 2), dtype=np.float32)
+    y = np.empty((2, 0, 6, 2), dtype=np.float32)
+    if device != "numpy":
+        x, y = torch.as_tensor(x, device=device), torch.as_tensor(y, device=device)
+
+    for kernel, options in ((pysiglib.sig_kernel, {}), (pysiglib.branched_sig_kernel, {"depth": 2})):
+        result = kernel(x, y, dyadic_order=1, return_grid=return_grid, **options)
+        assert result.shape == ((2, 0, 9, 11) if return_grid else (2, 0))
+        assert type(result) is type(x)
+        assert result.dtype == x.dtype
+        if device != "numpy":
+            assert result.device == x.device
 
 
 @pytest.mark.parametrize("time_aug", [False, True])
@@ -680,7 +729,7 @@ def test_contiguous_views_are_zero_copy_and_no_warning(device):
         view_x = base_t[2:5]
         view_y = base_t[1:4]
         assert view_x.storage_offset() > 0
-        assert PathInputHandler(view_x, False, False, 1.0, "path").path is view_x
+        assert _pysiglib.check_kernel_paths(view_x, view_y)[0] is view_x
 
         sig_view = pysiglib.sig(view_x, 3)
         sig_copy = pysiglib.sig(view_x.clone(), 3)
@@ -755,7 +804,7 @@ def test_numpy_views_unaligned_and_readonly_no_warning():
         # Offset NumPy view matches owned copy end-to-end
         view_x = base[2:5]
         view_y = base[1:4]
-        assert PathInputHandler(view_x, False, False, 1.0, "path").path is view_x
+        assert _pysiglib.check_kernel_paths(view_x, view_y)[0] is view_x
         check_close(pysiglib.sig(view_x, 3), pysiglib.sig(view_x.copy(), 3))
         check_close(pysiglib.sig_kernel(view_x, view_y, dyadic_order=0), pysiglib.sig_kernel(view_x.copy(), view_y.copy(), dyadic_order=0))
         check_close(pysiglib.sig_score(view_x, view_y[0], dyadic_order=0), pysiglib.sig_score(view_x.copy(), view_y[0].copy(), dyadic_order=0))
@@ -836,24 +885,38 @@ def test_custom_static_kernel_non_contiguous_and_invalid_gram(device):
             pysiglib.sig_kernel(x, y, dyadic_order=0, static_kernel=_BadStaticKernel(lambda g: g.cpu()))
 
 
-def test_scalar_strip_single_copy_and_extract_coef_validation():
-    rng = np.random.default_rng(83)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batched", [False, True])
+def test_sig_combine_backprop_strips_scalar_before_copy(monkeypatch, device, batched):
     sig_len = pysiglib.sig_length(2, 2, scalar_term=False)
+    if batched:
+        sig2 = torch.randn(sig_len + 1, 4, dtype=torch.float64, device=device).T
+    else:
+        sig2 = torch.randn(sig_len + 1, dtype=torch.float64, device=device)
+    stripped = sig2[..., 1:]
+    sig1 = torch.ones(stripped.shape, dtype=sig2.dtype, device=device)
+    deriv = torch.randn_like(sig1)
+    expected = pysiglib.sig_combine_backprop(deriv, sig1, stripped.contiguous(), 2, 2)
 
-    # 1D contiguous scalar-stripped view stays zero-copy
-    s1d = torch.tensor(rng.normal(size=(sig_len + 1,)), dtype=torch.float64)
-    h1d = SigInputHandler(s1d, sig_len, "sig", allow_scalar_strip=True)
-    assert h1d.sig.data_ptr() == s1d.data_ptr() + s1d.element_size()
+    calls = []
+    contiguous = torch.Tensor.contiguous
 
-    # 2D non-contiguous input with allow_scalar_strip produces exact stripped contiguous values
-    s2d_base = torch.tensor(rng.normal(size=(sig_len + 1, 4)), dtype=torch.float64)
-    s2d_nc = s2d_base.transpose(0, 1)
-    assert not s2d_nc.is_contiguous()
-    h2d = SigInputHandler(s2d_nc, sig_len, "sig", allow_scalar_strip=True)
-    assert h2d.sig.is_contiguous()
-    torch.testing.assert_close(h2d.sig, s2d_nc[:, 1:])
+    def record_contiguous(self, *args, **kwargs):
+        calls.append(self)
+        return contiguous(self, *args, **kwargs)
 
-    # extract_sig_coef / extract_branched_sig_coef validate type cleanly and accept non-contiguous inputs
+    monkeypatch.setattr(torch.Tensor, "contiguous", record_contiguous)
+    actual = pysiglib.sig_combine_backprop(deriv, sig1, sig2, 2, 2)
+    if batched:
+        assert len(calls) == 1
+        assert calls[0].data_ptr() == stripped.data_ptr()
+    else:
+        assert not calls
+    torch.testing.assert_close(actual, expected)
+
+
+def test_extract_coef_validation_and_noncontiguous_inputs():
+    rng = np.random.default_rng(83)
     with pytest.raises(TypeError):
         pysiglib.extract_sig_coef([[1.0, 2.0]], [(0,)], dimension=2)
     with pytest.raises(TypeError):

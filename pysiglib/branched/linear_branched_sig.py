@@ -13,7 +13,7 @@
 # limitations under the License.
 # =========================================================================
 
-from .._core.data_handlers import displacement_to_path
+from .._core.param_checks import displacement_to_path
 from .branched_sig import branched_sig
 from .branched_sig_backprop import branched_sig_backprop
 
