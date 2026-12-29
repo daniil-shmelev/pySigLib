@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #include "sig_lasso_core.h"
-#include "lasso/cp_lasso_acceleration.h"
+#include "sig_lasso_math.h"
 #include <map>
 #include <coroutine>
 

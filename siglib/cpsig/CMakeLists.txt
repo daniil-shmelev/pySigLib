@@ -32,22 +32,12 @@ add_library(cpsig SHARED
 include(FetchContent)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/BLAS.cmake")
 
-FetchContent_Declare(pysiglib_eigen
-    URL https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz
-    URL_HASH SHA256=e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    SOURCE_SUBDIR pysiglib_headers_only
-)
-FetchContent_MakeAvailable(pysiglib_eigen)
-target_include_directories(cpsig PRIVATE "${pysiglib_eigen_SOURCE_DIR}")
 add_library(pysiglib_lasso_cpu OBJECT
-    lasso/cp_working_set.cpp
-    lasso/cp_lasso_acceleration.cpp
+    ../shared/sig_lasso_working_set.cpp
 )
 target_include_directories(pysiglib_lasso_cpu PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
-    "${pysiglib_eigen_SOURCE_DIR}"
 )
 target_compile_features(pysiglib_lasso_cpu PRIVATE cxx_std_20)
 set_target_properties(pysiglib_lasso_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -189,10 +179,6 @@ install(TARGETS cpsig tbb
 install(FILES "${highway_SOURCE_DIR}/LICENSE"
     DESTINATION pysiglib/licenses
     RENAME Highway-LICENSE.txt
-)
-install(FILES "${pysiglib_eigen_SOURCE_DIR}/COPYING.MPL2"
-    DESTINATION pysiglib/licenses
-    RENAME Eigen-MPL2.txt
 )
 install(FILES "${onetbb_SOURCE_DIR}/LICENSE.txt"
     DESTINATION pysiglib/licenses

@@ -53,9 +53,11 @@ def _check_fit_options(loss, max_words):
         raise ValueError("max_words must be a nonnegative integer or None")
 
 
-def _validate_cpu_path(path, name="X"):
-    if isinstance(path, torch.Tensor) and path.device.type != "cpu":
-        raise ValueError("SigLasso requires CPU inputs")
+def _validate_path(path, name="X"):
+    if isinstance(path, torch.Tensor) and path.device.type not in ("cpu", "cuda"):
+        raise ValueError(
+            f"Unsupported torch device '{path.device.type}'. pySigLib only supports 'cpu' and 'cuda' tensors."
+        )
     check_array(path, name)
     if path.ndim < 2:
         raise ValueError(f"{name} must have at least rank 2, got rank {path.ndim}.")
@@ -87,7 +89,7 @@ def _response_shape(path, y, batch_shape, batch_size):
 
 def _to_numpy_float64(value):
     if isinstance(value, torch.Tensor):
-        return value.detach().numpy().astype(np.float64, copy=False)
+        return value.detach().cpu().numpy().astype(np.float64, copy=False)
     return np.asarray(value, dtype=np.float64)
 
 
@@ -134,17 +136,15 @@ def _fit_lasso(
     check_n_jobs(n_jobs)
     if not np.isfinite(end_time):
         raise ValueError("end_time must be finite")
-    if any(isinstance(value, torch.Tensor) and value.device.type != "cpu" for value in (path, y, alpha)):
-        raise ValueError("SigLasso requires CPU inputs")
 
-    batch_shape, batch_size, length, dimension = _validate_cpu_path(path, "X")
+    batch_shape, batch_size, length, dimension = _validate_path(path, "X")
     if not batch_size or length < 1:
         raise ValueError("SigLasso requires at least one sample and one path point")
     single, targets = _response_shape(path, y, batch_shape, batch_size)
     aug_dim = dimension * (2 if lead_lag else 1) + int(time_aug)
 
     if isinstance(alpha, torch.Tensor):
-        alpha = alpha.detach().numpy()
+        alpha = alpha.detach().cpu().numpy()
     alphas = np.asarray(alpha, dtype=np.float64)
     if visit is None:
         if alphas.ndim == 0:
@@ -187,7 +187,7 @@ def _fit_lasso(
             )
         stats = raw["stats"]
         if stats["engine"] != 3 or stats["full_transform_calls"]:
-            raise RuntimeError("The CPU library did not use branch and bound")
+            raise RuntimeError("The native library did not use branch and bound")
         stats["engine"] = "tree"
         stats["dictionary_size"] = dictionary_size
         if isinstance(path, torch.Tensor):
@@ -295,12 +295,15 @@ def _predict_linear(
         or not 0 < memory_limit < 2**64
     ):
         raise ValueError("memory_limit must be a positive integer or None")
-    if any(isinstance(value, torch.Tensor) and value.device.type != "cpu" for value in (path, coef, intercept)):
-        raise ValueError("SigLasso prediction supports CPU arrays only")
 
-    batch_shape, batch_size, length, path_dim = _validate_cpu_path(path, "X")
+    batch_shape, batch_size, length, path_dim = _validate_path(path, "X")
     if type(path) is not type(coef) or path.dtype != coef.dtype or path_dim != dimension:
         raise ValueError("Paths must match the model array type, dtype and channel dimension")
+    if isinstance(path, torch.Tensor):
+        if coef.device != path.device:
+            raise ValueError("Paths and model coefficients must be on the same device")
+        if isinstance(intercept, torch.Tensor) and intercept.device != path.device:
+            raise ValueError("Paths and model intercept must be on the same device")
     if isinstance(degree, (bool, np.bool_)) or not isinstance(degree, (int, np.integer)) or not 1 <= degree <= 170:
         raise ValueError("Invalid model degree")
     if coef.ndim not in (1, 2) or coef.shape[0] != len(words) or (coef.ndim == 2 and coef.shape[1] == 0):
@@ -318,13 +321,15 @@ def _predict_linear(
     intercept_shape = tuple(np.shape(intercept))
     if intercept_shape != (targets,) and (targets != 1 or intercept_shape != ()):
         raise ValueError("Invalid model intercept shape")
-    finite_intercept = (
-        bool(torch.isfinite(intercept).all())
-        if isinstance(intercept, torch.Tensor)
-        else bool(np.isfinite(intercept).all())
-    )
-    if not finite_intercept:
-        raise ValueError("Model intercept must be finite")
+    is_cuda = isinstance(path, torch.Tensor) and path.is_cuda
+    if not (is_cuda and batch_size and words):
+        finite_intercept = (
+            bool(torch.isfinite(intercept).all())
+            if isinstance(intercept, torch.Tensor)
+            else bool(np.isfinite(intercept).all())
+        )
+        if not finite_intercept:
+            raise ValueError("Model intercept must be finite")
 
     if not batch_size or not words:
         finite_path = (
@@ -341,9 +346,9 @@ def _predict_linear(
                 b = np.asarray(intercept, dtype=path.dtype)
                 output[...] = b.reshape(()) if single else b
         else:
-            output = torch.empty(out_shape, dtype=path.dtype, device="cpu")
+            output = torch.empty(out_shape, dtype=path.dtype, device=path.device)
             if batch_size:
-                b = torch.as_tensor(intercept, dtype=path.dtype, device="cpu").detach()
+                b = torch.as_tensor(intercept, dtype=path.dtype, device=path.device).detach()
                 output.copy_(b.reshape(()) if single else b)
         return output
 
@@ -358,7 +363,7 @@ def _predict_linear(
         if isinstance(path, np.ndarray):
             intercept_arr = np.ascontiguousarray(np.atleast_1d(np.asarray(intercept, dtype=path.dtype)))
         else:
-            intercept_arr = torch.as_tensor(intercept, dtype=path.dtype, device="cpu").detach().reshape(-1).contiguous()
+            intercept_arr = torch.as_tensor(intercept, dtype=path.dtype, device=path.device).detach().reshape(-1).contiguous()
         return _pysiglib._sig_lasso_predict(
             transformed,
             coef,
@@ -410,11 +415,11 @@ class _BaseSigLasso(_BaseEstimator):
         self._end_time_ = result["end_time"]
 
     def decision_function(self, X, *, n_jobs=None, memory_limit=None):
-        """Evaluate the linear predictor ``intercept_ + Phi(X) @ coef_`` on CPU paths.
+        """Evaluate the linear predictor ``intercept_ + Phi(X) @ coef_`` on paths.
 
-        Preserves the input array type (NumPy or CPU Torch), dtype, and leading batch
-        dimensions. Computation uses only the selected words and is independent of any
-        autograd graph.
+        Preserves the input array type (NumPy or Torch), dtype, device (CPU or CUDA),
+        and leading batch dimensions. Computation uses only the selected words and is
+        independent of any autograd graph.
 
         :param X: Input paths of shape ``(*batch, length, dimension)``.
         :type X: numpy.ndarray | torch.Tensor
@@ -442,7 +447,7 @@ class _BaseSigLasso(_BaseEstimator):
         )
 
     def predict(self, X, *, n_jobs=None, memory_limit=None):
-        """Predict on CPU paths on the response scale.
+        """Predict on paths on the response scale.
 
         Returns the linear predictor for ``"squared"`` and ``"huber"`` losses,
         ``exp(eta)`` for ``"poisson"``, and binary ``{0, 1}`` class predictions
@@ -496,7 +501,7 @@ class _BaseSigLasso(_BaseEstimator):
         return p
 
     def transform(self, X, *, n_jobs=None, memory_limit=None):
-        """Evaluate the selected uncentred normalized features on CPU paths.
+        """Evaluate the selected uncentred normalized features on paths.
 
         Computes only the words in :attr:`words_` using the fitted feature convention
         and path transforms.
@@ -519,9 +524,11 @@ class _BaseSigLasso(_BaseEstimator):
             or not 0 < memory_limit < 2**64
         ):
             raise ValueError("memory_limit must be a positive integer or None")
-        batch_shape, _, length, path_dim = _validate_cpu_path(X, "X")
+        batch_shape, _, length, path_dim = _validate_path(X, "X")
         if type(X) is not type(self.coef_) or X.dtype != self.coef_.dtype or path_dim != self.n_channels_in_:
             raise ValueError("Paths must match the model array type, dtype and channel dimension")
+        if isinstance(X, torch.Tensor) and X.device != self.coef_.device:
+            raise ValueError("Paths and model coefficients must be on the same device")
         if not length:
             raise ValueError("Paths must contain at least one point")
 
@@ -537,11 +544,11 @@ class _BaseSigLasso(_BaseEstimator):
             out_shape = (*batch_shape, 0)
             if isinstance(X, np.ndarray):
                 return np.empty(out_shape, dtype=X.dtype)
-            return torch.empty(out_shape, dtype=X.dtype, device="cpu")
+            return torch.empty(out_shape, dtype=X.dtype, device=X.device)
 
         if isinstance(self.coef_, torch.Tensor):
-            eye = torch.eye(n_words, dtype=self.coef_.dtype, device="cpu")
-            zeros = torch.zeros(n_words, dtype=self.coef_.dtype, device="cpu")
+            eye = torch.eye(n_words, dtype=self.coef_.dtype, device=X.device)
+            zeros = torch.zeros(n_words, dtype=self.coef_.dtype, device=X.device)
         else:
             eye = np.eye(n_words, dtype=self.coef_.dtype)
             zeros = np.zeros(n_words, dtype=self.coef_.dtype)
@@ -590,9 +597,7 @@ class _BaseSigLasso(_BaseEstimator):
         :rtype: float
         """
         self._check_is_fitted()
-        if isinstance(y, torch.Tensor) and y.device.type != "cpu":
-            raise ValueError("SigLasso requires CPU inputs")
-        batch_shape, batch_size, _, _ = _validate_cpu_path(X, "X")
+        batch_shape, batch_size, _, _ = _validate_path(X, "X")
         if batch_size == 0:
             raise ValueError("score requires at least one sample")
         single, targets = _response_shape(X, y, batch_shape, batch_size)
@@ -653,7 +658,7 @@ class _BaseSigLasso(_BaseEstimator):
 
 
 class SigLasso(_BaseSigLasso):
-    r"""Sparse linear estimator on normalized signature features on CPU.
+    r"""Sparse linear estimator on normalized signature features on CPU and CUDA.
 
     Minimises the mean loss at ``intercept + Phi(X) @ coef`` plus ``alpha * ||coef||_1``
     using an exact branch-and-bound working-set search over the signature word tree without
@@ -665,7 +670,7 @@ class SigLasso(_BaseSigLasso):
 
     Supports squared error (with factor 1/2), binary logistic, Poisson count, and
     unit-threshold Huber losses via ``loss="squared"|"logistic"|"poisson"|"huber"``.
-    Accepts NumPy arrays and CPU Torch tensors in ``float32`` or ``float64``.
+    Accepts NumPy arrays and Torch tensors (CPU or CUDA) in ``float32`` or ``float64``.
 
     :param degree: Maximum word degree (between 1 and 170).
     :type degree: int
@@ -731,7 +736,7 @@ class SigLasso(_BaseSigLasso):
         self.exact_degree = exact_degree
 
     def fit(self, X, y):
-        """Fit the signature Lasso model on CPU paths ``X`` and responses ``y``.
+        """Fit the signature Lasso model on paths ``X`` and responses ``y``.
 
         :param X: Training paths of shape ``(*batch, length, dimension)``.
         :type X: numpy.ndarray | torch.Tensor
@@ -880,9 +885,15 @@ class SigLassoCV(_BaseSigLasso):
             raise ValueError("selection_rule must be 'min' or 'one_se'")
         if self.alpha is not None and self.alpha_grid is not None:
             raise ValueError("Supply only one of alpha and alpha_grid")
-        if not (_pysiglib._sig_lasso_grid_loss_mask() & (1 << _LOSSES[self.loss])):
+        is_cuda = isinstance(X, torch.Tensor) and X.device.type == "cuda"
+        if not is_cuda and not (_pysiglib._sig_lasso_grid_loss_mask() & (1 << _LOSSES[self.loss])):
             raise RuntimeError(
                 f"Cross-validation for {self.loss} loss requires a newer CPU library. Please rebuild pysiglib."
+            )
+        if is_cuda and not (_pysiglib._sig_lasso_grid_loss_mask(True) & (1 << _LOSSES[self.loss])):
+            raise RuntimeError(
+                "pySigLib was built without CUDA Lasso support for this loss. "
+                "Either move your tensor to CPU with .cpu(), or install matching CUDA support."
             )
 
         from ._lasso_selection import cross_validate_lasso

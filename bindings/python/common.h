@@ -134,6 +134,8 @@ struct CudaApi {
     decltype(&::prepare_branched_sig_cuda) prepare_branched_sig = nullptr;
     decltype(&::prepare_branched_log_sig_cuda) prepare_branched_log_sig = nullptr;
     decltype(&::prepare_branched_sig_coef_cuda) prepare_branched_sig_coef = nullptr;
+    decltype(&::sig_working_set_version_cuda) sig_working_set_version = nullptr;
+    decltype(&::sig_working_set_grid_loss_mask_cuda) sig_working_set_grid_loss_mask = nullptr;
 
     #define PYSIGLIB_DECL_CUDA_PAIR(NAME) \
         FnPair<decltype(&::NAME##_cuda_f), decltype(&::NAME##_cuda_d)> NAME;
@@ -189,6 +191,10 @@ struct CudaApi {
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_polynomial_corrected_scale)
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_polynomial_corrected)
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_kernel_polynomial_corrected_backprop)
+
+    PYSIGLIB_DECL_CUDA_PAIR(sig_working_set)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_working_set_grid)
+    PYSIGLIB_DECL_CUDA_PAIR(sig_working_set_predict)
 
     #undef PYSIGLIB_DECL_CUDA_PAIR
 };

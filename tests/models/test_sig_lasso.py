@@ -460,14 +460,152 @@ def test_pickle_round_trip(backend):
         np.testing.assert_allclose(np.asarray(restored.transform(x)), np.asarray(model.transform(x)), atol=1e-12)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
-def test_cuda_tensors_rejected():
-    x = torch.randn((8, 5, 2), dtype=torch.float64, device="cuda")
-    y = torch.randn((8,), dtype=torch.float64, device="cuda")
-    with pytest.raises(ValueError, match="CPU"):
-        SigLasso(2, 0.1).fit(x, y)
-    model = SigLasso(2, 0.1).fit(x.cpu(), y.cpu())
-    with pytest.raises(ValueError, match="CPU"):
-        model.predict(x)
-    with pytest.raises(ValueError, match="CPU"):
-        model.transform(x)
+CUDA_AVAILABLE = pysiglib.BUILT_WITH_CUDA and torch.cuda.is_available()
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
+@pytest.mark.parametrize("loss", ["squared", "logistic", "poisson", "huber"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cuda_parity_across_losses_and_dtypes(loss, dtype):
+    rng = np.random.default_rng(202604)
+    np_dtype = np.float32 if dtype == torch.float32 else np.float64
+    x_np = rng.normal(size=(72, 10, 4)).cumsum(axis=1).astype(np_dtype)
+    signal = (x_np[:, -1, 0] - x_np[:, 0, 0]).astype(np.float64)
+    if loss == "logistic":
+        y_np = (signal > np.median(signal)).astype(np_dtype)
+    elif loss == "poisson":
+        y_np = rng.poisson(np.exp(0.3 + 0.35 * signal / (np.std(signal) + 1e-6))).astype(np_dtype)
+    else:
+        y_np = (1.8 * signal - 0.6 * (x_np[:, -1, 1] - x_np[:, 0, 1]) + 0.25).astype(np_dtype)
+
+    x_cpu = torch.from_numpy(x_np.copy())
+    y_cpu = torch.from_numpy(y_np.copy())
+    x_gpu = x_cpu.cuda()
+    y_gpu = y_cpu.cuda()
+
+    tol = 1e-5 if dtype == torch.float32 else 1e-8
+    cpu_model = SigLasso(3, 0.02, loss=loss, tol=tol, n_jobs=2).fit(x_cpu, y_cpu)
+    gpu_model = SigLasso(3, 0.02, loss=loss, tol=tol).fit(x_gpu, y_gpu)
+
+    assert gpu_model.converged_.device.type == "cuda"
+    assert gpu_model.coef_.device.type == "cuda" and gpu_model.coef_.dtype == dtype
+    assert gpu_model.intercept_.device.type == "cuda" and gpu_model.intercept_.dtype == dtype
+    assert gpu_model.stats_["engine"] == "tree" and gpu_model.stats_["full_transform_calls"] == 0
+    assert bool(gpu_model.converged_)
+    assert gpu_model.words_ == cpu_model.words_
+
+    atol = 1e-4 if dtype == torch.float32 else 1e-7
+    np.testing.assert_allclose(gpu_model.coef_.cpu().numpy(), cpu_model.coef_.numpy(), atol=atol)
+    np.testing.assert_allclose(gpu_model.intercept_.cpu().numpy(), cpu_model.intercept_.numpy(), atol=atol)
+    np.testing.assert_allclose(gpu_model.objective_.cpu().numpy(), cpu_model.objective_.numpy(), atol=atol)
+
+    pred_gpu = gpu_model.predict(x_gpu)
+    eta_gpu = gpu_model.decision_function(x_gpu)
+    feats_gpu = gpu_model.transform(x_gpu)
+    assert pred_gpu.device.type == "cuda" and pred_gpu.dtype == dtype
+    assert eta_gpu.device.type == "cuda" and eta_gpu.dtype == dtype
+    assert feats_gpu.device.type == "cuda" and feats_gpu.dtype == dtype
+    np.testing.assert_allclose(eta_gpu.cpu().numpy(), cpu_model.decision_function(x_cpu).numpy(), atol=atol)
+    np.testing.assert_allclose(feats_gpu.cpu().numpy(), cpu_model.transform(x_cpu).numpy(), atol=atol)
+    if loss == "logistic":
+        proba_gpu = gpu_model.predict_proba(x_gpu)
+        assert proba_gpu.device.type == "cuda" and proba_gpu.dtype == dtype
+        np.testing.assert_allclose(proba_gpu.cpu().numpy(), cpu_model.predict_proba(x_cpu).numpy(), atol=atol)
+    assert gpu_model.score(x_gpu, y_gpu) == pytest.approx(cpu_model.score(x_cpu, y_cpu), abs=1e-4)
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
+@pytest.mark.parametrize("degree,dimension,exact_deg", [(1, 6, False), (2, 5, False), (4, 6, False), (4, 6, True), (5, 4, False)])
+def test_cuda_parity_degrees_multitarget_and_transforms(degree, dimension, exact_deg):
+    rng = np.random.default_rng(7711 + degree * 13 + int(exact_deg))
+    x_np = rng.normal(size=(96, 12, dimension)).cumsum(axis=1)
+    y_np = np.column_stack([
+        (x_np[:, -1, 0] - x_np[:, 0, 0]) + 0.3 * (x_np[:, -1, 1] - x_np[:, 0, 1]) ** 2,
+        -0.7 * (x_np[:, -1, 2] - x_np[:, 0, 2]) + 0.2 * rng.normal(size=len(x_np)),
+        0.5 * (x_np[:, -1, 0] - x_np[:, 0, 0]) * (x_np[:, -1, 1] - x_np[:, 0, 1]),
+    ])
+    x_cpu, y_cpu = torch.from_numpy(x_np.copy()), torch.from_numpy(y_np.copy())
+    x_gpu, y_gpu = x_cpu.cuda(), y_cpu.cuda()
+
+    ta = (degree == 2)
+    ll = (degree == 2)
+    cpu_m = SigLasso(degree, 0.04, exact_degree=exact_deg, time_aug=ta, lead_lag=ll, n_jobs=2).fit(x_cpu, y_cpu)
+    gpu_m = SigLasso(degree, 0.04, exact_degree=exact_deg, time_aug=ta, lead_lag=ll).fit(x_gpu, y_gpu)
+
+    assert bool(gpu_m.converged_.all())
+    assert float(gpu_m.kkt_violation_.max()) <= 1e-8
+    np.testing.assert_allclose(gpu_m.objective_.cpu().numpy(), cpu_m.objective_.numpy(), atol=1e-10)
+    np.testing.assert_allclose(gpu_m.predict(x_gpu).cpu().numpy(), cpu_m.predict(x_cpu).numpy(), atol=1e-6)
+    if not ll:
+        assert gpu_m.words_ == cpu_m.words_
+        np.testing.assert_allclose(gpu_m.coef_.cpu().numpy(), cpu_m.coef_.numpy(), atol=1e-7)
+        np.testing.assert_allclose(gpu_m.intercept_.cpu().numpy(), cpu_m.intercept_.numpy(), atol=1e-7)
+        np.testing.assert_allclose(gpu_m.transform(x_gpu).cpu().numpy(), cpu_m.transform(x_cpu).numpy(), atol=1e-10)
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
+def test_cuda_edge_cases_memory_limit_cv_path_and_device_mismatch():
+    from pysiglib.models import sig_lasso_path
+
+    rng = np.random.default_rng(9090)
+    x_np = rng.normal(size=(4, 10, 8, 5)).cumsum(axis=2)
+    y_np = (x_np[..., -1, 0] - x_np[..., 0, 0]) + 0.25 * (x_np[..., -1, 1] - x_np[..., 0, 1]) ** 2
+    x_gpu = torch.from_numpy(x_np.copy()).cuda()
+    y_gpu = torch.from_numpy(y_np.copy()).cuda()
+
+    # Non-contiguous view + requires_grad + multi-dim batch + empty batch + single path + zero words
+    x_view = x_gpu.transpose(0, 1).detach().clone().requires_grad_(True)
+    y_view = y_gpu.transpose(0, 1).detach().clone().requires_grad_(True)
+    model = SigLasso(3, 0.02).fit(x_view, y_view)
+    feats = model.transform(x_view)
+    pred = model.predict(x_view)
+    assert feats.device.type == "cuda" and not feats.requires_grad and feats.shape == (10, 4, len(model.words_))
+    assert pred.device.type == "cuda" and not pred.requires_grad and pred.shape == (10, 4)
+    assert model.predict(x_gpu[0, 0]).shape == ()
+    assert model.transform(x_gpu[0, 0]).shape == (len(model.words_),)
+    empty_gpu = torch.empty((0, 8, 5), dtype=torch.float64, device="cuda")
+    assert model.predict(empty_gpu).shape == (0,)
+    assert model.transform(empty_gpu).shape == (0, len(model.words_))
+
+    # Zero selected words & length == 1
+    null_m = SigLasso(2, 1e6).fit(x_gpu, y_gpu)
+    assert null_m.words_ == [] and null_m.transform(x_gpu).shape == (4, 10, 0)
+    len1_x = torch.randn((16, 1, 3), dtype=torch.float64, device="cuda")
+    len1_y = torch.randn((16,), dtype=torch.float64, device="cuda")
+    m_len1 = SigLasso(3, 0.05).fit(len1_x, len1_y)
+    assert m_len1.words_ == [] and bool(m_len1.converged_)
+
+    # Device mismatch errors
+    with pytest.raises(ValueError, match="device"):
+        SigLasso(2, 0.1).fit(x_gpu, y_gpu.cpu())
+    with pytest.raises(ValueError, match="device"):
+        model.predict(x_gpu.cpu())
+    with pytest.raises(ValueError, match="device"):
+        model.transform(x_gpu.cpu())
+
+    # Memory limit & OOM error
+    x_flat = x_gpu.reshape(-1, 8, 5)
+    y_flat = y_gpu.reshape(-1)
+    m_lim = SigLasso(3, 0.02, memory_limit=8 << 20).fit(x_flat, y_flat)
+    assert m_lim.stats_["output_bytes"] <= m_lim.stats_["peak_bytes"] <= (8 << 20)
+    assert bool(m_lim.converged_)
+    with pytest.raises(MemoryError):
+        SigLasso(3, 0.02, memory_limit=1024).fit(x_flat, y_flat)
+
+    # sig_lasso_path & SigLassoCV on CUDA vs CPU
+    x_cv = torch.from_numpy(rng.normal(size=(60, 8, 3)).cumsum(axis=1)).cuda()
+    y_cv = (x_cv[:, -1, 0] - x_cv[:, 0, 0]) + 0.1 * torch.randn(60, dtype=torch.float64, device="cuda")
+    path_gpu = sig_lasso_path(x_cv, y_cv, 3, [1.0, 0.3, 0.1, 0.03], relative=True, min_words=2)
+    path_cpu = sig_lasso_path(x_cv.cpu(), y_cv.cpu(), 3, [1.0, 0.3, 0.1, 0.03], relative=True, min_words=2)
+    assert path_gpu.words_ == path_cpu.words_
+    np.testing.assert_allclose(path_gpu.coef_.cpu().numpy(), path_cpu.coef_.numpy(), atol=1e-7)
+
+    cv_gpu = SigLassoCV([1, 2, 3], alpha_grid=[0.1, 0.02], cv=3).fit(x_cv, y_cv)
+    cv_cpu = SigLassoCV([1, 2, 3], alpha_grid=[0.1, 0.02], cv=3).fit(x_cv.cpu(), y_cv.cpu())
+    assert cv_gpu.degree_ == cv_cpu.degree_
+    assert cv_gpu.words_ == cv_cpu.words_
+    np.testing.assert_allclose(cv_gpu.predict(x_cv).cpu().numpy(), cv_cpu.predict(x_cv.cpu()).numpy(), atol=1e-7)
+
+    # Pickling round-trip
+    restored = pickle.loads(pickle.dumps(cv_gpu))
+    np.testing.assert_allclose(restored.predict(x_cv).cpu().numpy(), cv_gpu.predict(x_cv).cpu().numpy(), atol=1e-12)

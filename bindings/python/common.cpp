@@ -103,6 +103,8 @@ void init_cuda(const std::string& lib_path) {
     bind_sym(h, api.prepare_branched_sig, "prepare_branched_sig_cuda");
     bind_sym(h, api.prepare_branched_log_sig, "prepare_branched_log_sig_cuda");
     bind_sym(h, api.prepare_branched_sig_coef, "prepare_branched_sig_coef_cuda");
+    bind_sym(h, api.sig_working_set_version, "sig_working_set_version_cuda");
+    bind_sym(h, api.sig_working_set_grid_loss_mask, "sig_working_set_grid_loss_mask_cuda");
 
     #define PYSIGLIB_LOAD_PAIR(NAME) \
         bind_sym(h, api.NAME.f, #NAME "_cuda_f"); \
@@ -159,6 +161,10 @@ void init_cuda(const std::string& lib_path) {
     PYSIGLIB_LOAD_PAIR(branched_sig_kernel_polynomial_corrected_scale)
     PYSIGLIB_LOAD_PAIR(branched_sig_kernel_polynomial_corrected)
     PYSIGLIB_LOAD_PAIR(branched_sig_kernel_polynomial_corrected_backprop)
+
+    PYSIGLIB_LOAD_PAIR(sig_working_set)
+    PYSIGLIB_LOAD_PAIR(sig_working_set_grid)
+    PYSIGLIB_LOAD_PAIR(sig_working_set_predict)
 
     #undef PYSIGLIB_LOAD_PAIR
 

@@ -15,8 +15,8 @@ Features
 --------
 
 :class:`~pysiglib.models.SigLasso` and :class:`~pysiglib.models.SigLassoCV` fit sparse
-linear models on normalized path signature coordinates indexed by words on CPU.
-Both estimators accept NumPy arrays and CPU Torch tensors in ``float32`` or ``float64``.
+linear models on normalized path signature coordinates indexed by words on CPU and CUDA.
+Both estimators accept NumPy arrays and Torch tensors (CPU or CUDA) in ``float32`` or ``float64``.
 For a signature coordinate of degree ``k``, the scale is ``k! / V**k``, where ``V``
 is the sum of the infinity norms of the transformed path increments. Constant paths
 have zero features.

@@ -23,8 +23,8 @@ namespace pysiglib_nb {
 
 namespace {
 
-void throw_lasso_error(int status) {
-    const std::string message = format_native_error(status, DeviceKind::CPU);
+void throw_lasso_error(int status, DeviceKind device) {
+    const std::string message = format_native_error(status, device);
     if (status == 1) {
         PyErr_SetString(PyExc_MemoryError, message.c_str());
         throw nb::python_error();
@@ -37,12 +37,6 @@ void throw_lasso_error(int status) {
         throw nb::python_error();
     }
     throw std::runtime_error(message);
-}
-
-void check_cpu_only(const ArrayView& arr, const char* msg) {
-    if (arr.device != DeviceKind::CPU) {
-        throw nb::value_error(msg);
-    }
 }
 
 uint64_t validate_packed_words(
@@ -124,6 +118,13 @@ struct LassoFitContext {
     bool single_target = true;
     bool return_signatures = false;
     bool has_memory_limit = false;
+    bool is_cuda = false;
+    ArrayView cuda_coef;
+    ArrayView cuda_intercept;
+    ArrayView cuda_objective;
+    ArrayView cuda_gap;
+    ArrayView cuda_kkt;
+    ArrayView cuda_signatures;
     nb::handle visit_fn;
     bool alloc_oom = false;
     std::optional<nb::python_error> py_error;
@@ -141,25 +142,56 @@ int allocate_trampoline(void* raw_ctx, const SigLassoShape* shape, SigLassoOutpu
         buf.offsets.resize(shape->words + 1);
         buf.converged.resize(shape->targets);
         buf.iterations.resize(shape->targets);
-        buf.coefficients.resize(static_cast<size_t>(shape->words) * static_cast<size_t>(shape->targets));
-        buf.intercepts.resize(shape->targets);
-        buf.objectives.resize(shape->targets);
-        buf.gaps.resize(shape->targets);
-        buf.kkt.resize(shape->targets);
-        buf.signatures.resize(static_cast<size_t>(ctx->samples) * static_cast<size_t>(shape->words));
 
         output->letters = buf.letters.empty() ? nullptr : buf.letters.data();
         output->offsets = buf.offsets.data();
         output->converged = buf.converged.data();
         output->iterations = buf.iterations.data();
-        output->coefficients = buf.coefficients.empty() ? nullptr : buf.coefficients.data();
-        output->intercepts = buf.intercepts.data();
-        output->objectives = buf.objectives.data();
-        output->gaps = buf.gaps.data();
-        output->kkt = buf.kkt.data();
-        output->signatures = buf.signatures.empty() ? nullptr : buf.signatures.data();
         output->stats = &buf.stats;
+
+        if (!ctx->is_cuda) {
+            buf.coefficients.resize(static_cast<size_t>(shape->words) * static_cast<size_t>(shape->targets));
+            buf.intercepts.resize(shape->targets);
+            buf.objectives.resize(shape->targets);
+            buf.gaps.resize(shape->targets);
+            buf.kkt.resize(shape->targets);
+            buf.signatures.resize(static_cast<size_t>(ctx->samples) * static_cast<size_t>(shape->words));
+
+            output->coefficients = buf.coefficients.empty() ? nullptr : buf.coefficients.data();
+            output->intercepts = buf.intercepts.data();
+            output->objectives = buf.objectives.data();
+            output->gaps = buf.gaps.data();
+            output->kkt = buf.kkt.data();
+            output->signatures = buf.signatures.empty() ? nullptr : buf.signatures.data();
+        } else {
+            nb::gil_scoped_acquire gil;
+            Shape coef_shape = ctx->single_target ? Shape{shape->words} : Shape{shape->words, shape->targets};
+            Shape tgt_shape = Shape{shape->targets};
+            Shape sig_shape = *ctx->batch_shape;
+            sig_shape.push_back(shape->words);
+
+            ctx->cuda_coef = alloc_output(*ctx->path_view, coef_shape);
+            ctx->cuda_intercept = alloc_output(*ctx->path_view, tgt_shape);
+            ctx->cuda_objective = alloc_output(*ctx->path_view, tgt_shape);
+            ctx->cuda_gap = alloc_output(*ctx->path_view, tgt_shape);
+            ctx->cuda_kkt = alloc_output(*ctx->path_view, tgt_shape);
+            if (shape->words > 0 || ctx->return_signatures) {
+                ctx->cuda_signatures = alloc_output(*ctx->path_view, sig_shape);
+            } else {
+                ctx->cuda_signatures = ArrayView{};
+            }
+
+            output->coefficients = shape->words ? ctx->cuda_coef.mptr<T>() : nullptr;
+            output->intercepts = ctx->cuda_intercept.mptr<T>();
+            output->objectives = ctx->cuda_objective.mptr<T>();
+            output->gaps = ctx->cuda_gap.mptr<T>();
+            output->kkt = ctx->cuda_kkt.mptr<T>();
+            output->signatures = shape->words ? ctx->cuda_signatures.mptr<T>() : nullptr;
+        }
         return 0;
+    } catch (nb::python_error& e) {
+        ctx->py_error.emplace(std::move(e));
+        return 1;
     } catch (const std::bad_alloc&) {
         ctx->alloc_oom = true;
         return 1;
@@ -170,7 +202,7 @@ int allocate_trampoline(void* raw_ctx, const SigLassoShape* shape, SigLassoOutpu
 }
 
 template <typename T>
-nb::dict build_fit_result(const LassoFitContext<T>& ctx) {
+nb::dict build_fit_result(LassoFitContext<T>& ctx) {
     const auto& buf = ctx.buf;
     const uint64_t n_words = buf.shape.words;
     const uint64_t n_targets = buf.shape.targets;
@@ -184,6 +216,36 @@ nb::dict build_fit_result(const LassoFitContext<T>& ctx) {
             w_items.append(nb::int_(buf.letters[k]));
         }
         words.append(nb::tuple(w_items));
+    }
+
+    auto np = nb::module_::import_("numpy");
+    nb::object conv_np = np.attr("empty")(nb::make_tuple(n_targets), np.attr("uint64"));
+    nb::object iter_np = np.attr("empty")(nb::make_tuple(n_targets), np.attr("uint64"));
+    if (n_targets > 0) {
+        auto conv_view = nb::cast<nb::ndarray<uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(conv_np, false);
+        auto iter_view = nb::cast<nb::ndarray<uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(iter_np, false);
+        std::memcpy(conv_view.data(), buf.converged.data(), n_targets * sizeof(uint64_t));
+        std::memcpy(iter_view.data(), buf.iterations.data(), n_targets * sizeof(uint64_t));
+    }
+
+    nb::dict result;
+    result["words"] = std::move(words);
+    result["converged"] = std::move(conv_np);
+    result["n_iter"] = std::move(iter_np);
+    result["stats"] = build_stats_dict(buf.stats);
+
+    if (ctx.is_cuda) {
+        result["coef"] = std::move(ctx.cuda_coef.owner);
+        result["intercept"] = std::move(ctx.cuda_intercept.owner);
+        result["objective"] = std::move(ctx.cuda_objective.owner);
+        result["dual_gap"] = std::move(ctx.cuda_gap.owner);
+        result["kkt_violation"] = std::move(ctx.cuda_kkt.owner);
+        if (ctx.return_signatures) {
+            result["signatures"] = std::move(ctx.cuda_signatures.owner);
+        } else {
+            ctx.cuda_signatures = ArrayView{};
+        }
+        return result;
     }
 
     Shape coef_shape = ctx.single_target ? Shape{n_words} : Shape{n_words, n_targets};
@@ -200,26 +262,11 @@ nb::dict build_fit_result(const LassoFitContext<T>& ctx) {
         return arr.owner;
     };
 
-    auto np = nb::module_::import_("numpy");
-    nb::object conv_np = np.attr("empty")(nb::make_tuple(n_targets), np.attr("uint64"));
-    nb::object iter_np = np.attr("empty")(nb::make_tuple(n_targets), np.attr("uint64"));
-    if (n_targets > 0) {
-        auto conv_view = nb::cast<nb::ndarray<uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(conv_np, false);
-        auto iter_view = nb::cast<nb::ndarray<uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(iter_np, false);
-        std::memcpy(conv_view.data(), buf.converged.data(), n_targets * sizeof(uint64_t));
-        std::memcpy(iter_view.data(), buf.iterations.data(), n_targets * sizeof(uint64_t));
-    }
-
-    nb::dict result;
-    result["words"] = std::move(words);
     result["coef"] = std::move(coef_arr.owner);
     result["intercept"] = copy_target_vec(buf.intercepts);
     result["objective"] = copy_target_vec(buf.objectives);
     result["dual_gap"] = copy_target_vec(buf.gaps);
     result["kkt_violation"] = copy_target_vec(buf.kkt);
-    result["converged"] = std::move(conv_np);
-    result["n_iter"] = std::move(iter_np);
-    result["stats"] = build_stats_dict(buf.stats);
 
     if (ctx.return_signatures) {
         Shape sig_shape = *ctx.batch_shape;
@@ -279,9 +326,7 @@ nb::object sig_lasso_fit(
 ) {
     check_n_jobs(n_jobs);
     PathView pv = extract_path(path_obj, false, false, 1.0, "path");
-    check_cpu_only(pv.arr, "SigLasso requires CPU inputs");
     ArrayView yv = extract_input(y_obj, "y");
-    check_cpu_only(yv, "SigLasso requires CPU inputs");
     check_compatible(pv.arr, yv, "y and path");
 
     if (pv.batch_size == 0 || pv.data_length < 1) {
@@ -330,10 +375,11 @@ nb::object sig_lasso_fit(
         ctx.single_target = single_target;
         ctx.return_signatures = return_signatures;
         ctx.has_memory_limit = (memory_limit != 0);
+        ctx.is_cuda = (pv.arr.device == DeviceKind::CUDA);
         ctx.visit_fn = visit_fn;
 
         int status = 0;
-        {
+        if (!ctx.is_cuda) {
             nb::gil_scoped_release release;
             if (!is_grid) {
                 if constexpr (std::is_same_v<T, float>) {
@@ -360,6 +406,22 @@ nb::object sig_lasso_fit(
                         &allocate_trampoline<double>, &visit_trampoline<double>, &ctx);
                 }
             }
+        } else {
+            if (!is_grid) {
+                status = run_cuda_op(
+                    pv.arr.torch_device,
+                    cuda_api().sig_working_set.template get<T>(),
+                    pv.arr.cptr<T>(), yv.cptr<T>(), alphas.data(),
+                    letters_ptr, offsets_ptr, n_words, native_mode, &options,
+                    &allocate_trampoline<T>, &ctx);
+            } else {
+                status = run_cuda_op(
+                    pv.arr.torch_device,
+                    cuda_api().sig_working_set_grid.template get<T>(),
+                    pv.arr.cptr<T>(), yv.cptr<T>(), alphas.data(), steps, relative,
+                    letters_ptr, offsets_ptr, n_words, native_mode, &options,
+                    &allocate_trampoline<T>, &visit_trampoline<T>, &ctx);
+            }
         }
 
         if (ctx.py_error.has_value()) {
@@ -375,7 +437,7 @@ nb::object sig_lasso_fit(
             throw nb::python_error();
         }
         if (status != 0) {
-            throw_lasso_error(status);
+            throw_lasso_error(status, pv.arr.device);
         }
         if (is_grid) {
             return nb::none();
@@ -397,11 +459,8 @@ nb::object sig_lasso_predict(
 ) {
     check_n_jobs(n_jobs);
     PathView pv = extract_path(path_obj, false, false, 1.0, "path");
-    check_cpu_only(pv.arr, "SigLasso prediction supports CPU arrays only");
     ArrayView coef_v = extract_input(coef_obj, "coef");
-    check_cpu_only(coef_v, "SigLasso prediction supports CPU arrays only");
     ArrayView intercept_v = extract_input(intercept_obj, "intercept");
-    check_cpu_only(intercept_v, "SigLasso prediction supports CPU arrays only");
     check_compatible(pv.arr, coef_v, "path and coef");
     check_compatible(pv.arr, intercept_v, "path and intercept");
 
@@ -457,6 +516,13 @@ nb::object sig_lasso_predict(
 
     int status = dispatch_dtype(pv.arr.dtype, [&]<typename T>() {
         const T* coef_ptr = (n_words > 0) ? coef_v.cptr<T>() : nullptr;
+        if (pv.arr.device == DeviceKind::CUDA) {
+            return run_cuda_op(
+                pv.arr.torch_device,
+                cuda_api().sig_working_set_predict.template get<T>(),
+                pv.arr.cptr<T>(), coef_ptr, intercept_v.cptr<T>(), out.mptr<T>(),
+                letters_ptr, offsets_ptr, n_words, &options);
+        }
         nb::gil_scoped_release release;
         if constexpr (std::is_same_v<T, float>) {
             return ::sig_working_set_predict_f(
@@ -470,7 +536,7 @@ nb::object sig_lasso_predict(
     });
 
     if (status != 0) {
-        throw_lasso_error(status);
+        throw_lasso_error(status, pv.arr.device);
     }
     return out.owner;
 }
@@ -478,12 +544,14 @@ nb::object sig_lasso_predict(
 } // namespace
 
 void bind_lasso(nb::module_& m) {
-    m.def("_sig_lasso_version", []() -> int {
+    m.def("_sig_lasso_version", [](bool cuda) -> int {
+        if (cuda) return cuda_api().loaded ? cuda_api().sig_working_set_version() : 0;
         return ::sig_working_set_version();
-    });
-    m.def("_sig_lasso_grid_loss_mask", []() -> uint32_t {
+    }, nb::arg("cuda") = false);
+    m.def("_sig_lasso_grid_loss_mask", [](bool cuda) -> uint32_t {
+        if (cuda) return cuda_api().loaded ? cuda_api().sig_working_set_grid_loss_mask() : 0u;
         return ::sig_working_set_grid_loss_mask();
-    });
+    }, nb::arg("cuda") = false);
     m.def("_sig_lasso_fit", &sig_lasso_fit,
         nb::arg("path"),
         nb::arg("y"),

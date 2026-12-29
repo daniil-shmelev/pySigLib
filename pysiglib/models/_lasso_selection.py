@@ -23,14 +23,12 @@ import torch
 
 from .._core.param_checks import check_n_jobs, check_type
 from ..sig.transform_path import transform_path
-from .sig_lasso import _fit_lasso, _predict_linear, _response_shape, _valid_word, _validate_cpu_path
+from .sig_lasso import _fit_lasso, _predict_linear, _response_shape, _valid_word, _validate_path
 
 
 def _numpy(value):
     if isinstance(value, torch.Tensor):
-        if value.device.type != "cpu":
-            raise ValueError("Lasso selection requires CPU inputs")
-        return value.detach().numpy()
+        return value.detach().cpu().numpy()
     return np.asarray(value)
 
 
@@ -218,9 +216,7 @@ def cross_validate_lasso(
     if not isinstance(scoring, str) or scoring not in metrics:
         raise ValueError(f"Invalid scoring for {loss} loss. Choose from " + ", ".join(metrics))
     metric = natural if scoring == "auto" else scoring
-    if any(isinstance(value, torch.Tensor) and value.device.type != "cpu" for value in (path, y, alpha, alpha_grid, cv)):
-        raise ValueError("Lasso cross-validation requires CPU inputs")
-    batch_shape, n, length, dimension = _validate_cpu_path(path, "X")
+    batch_shape, n, length, dimension = _validate_path(path, "X")
     if not n or not length:
         raise ValueError("Lasso cross-validation requires nonempty training data")
     single, targets = _response_shape(path, y, batch_shape, n)
@@ -266,9 +262,15 @@ def cross_validate_lasso(
     fold_alphas = np.empty((folds, *shape), dtype=object)
     fold_certified = np.zeros((folds, *shape), dtype=bool)
 
+    is_cuda = isinstance(path, torch.Tensor) and path.device.type == "cuda"
+
     def evaluate_fold(index, workers):
         held = ids == fold_values[index]
-        xt, vx, ytrain = xflat[~held], xflat[held], yflat[~held]
+        if is_cuda:
+            held_t = torch.as_tensor(held, device=xflat.device)
+            xt, vx, ytrain = xflat[~held_t], xflat[held_t], yflat[~held_t]
+        else:
+            xt, vx, ytrain = xflat[~held], xflat[held], yflat[~held]
         vy = truth[held]
         vlabels = labels[held] if metric == "accuracy" else None
         count = 0
@@ -292,7 +294,7 @@ def cross_validate_lasso(
     n_jobs_opt = options["n_jobs"]
     cpu_count = os.cpu_count() or 1
     workers = max(1, cpu_count + 1 + n_jobs_opt) if n_jobs_opt < 0 else n_jobs_opt
-    parallel = min(folds, workers, cpu_count) if workers > 1 and options["memory_limit"] is None else 1
+    parallel = 1 if is_cuda else (min(folds, workers, cpu_count) if workers > 1 and options["memory_limit"] is None else 1)
     fits = 0
     if parallel > 1:
         with ThreadPoolExecutor(parallel) as pool:
