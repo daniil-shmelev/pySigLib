@@ -72,7 +72,6 @@ class _BaseEstimator:
 
         :param params: Estimator parameters to update.
         :return: Estimator instance.
-        :rtype: self
         """
         if not params:
             return self

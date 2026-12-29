@@ -503,7 +503,7 @@ class _BaseSigLasso(_BaseEstimator):
     def transform(self, X, *, n_jobs=None, memory_limit=None):
         """Evaluate the selected uncentred normalized features on paths.
 
-        Computes only the words in :attr:`words_` using the fitted feature convention
+        Computes only the words in ``words_`` using the fitted feature convention
         and path transforms.
 
         :param X: Input paths of shape ``(*batch, length, dimension)``.
@@ -871,7 +871,7 @@ class SigLassoCV(_BaseSigLasso):
         """Select degree and penalty by K-fold cross-validation and refit on all data.
 
         Populates the fitted attributes shared with :class:`SigLasso` as well as
-        :attr:`cv_results_`.
+        ``cv_results_``.
 
         :param X: Training paths of shape ``(*batch, length, dimension)``.
         :type X: numpy.ndarray | torch.Tensor
