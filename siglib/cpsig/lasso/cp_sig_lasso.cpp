@@ -34,30 +34,30 @@ CPSIG_API uint32_t sig_working_set_grid_loss_mask() noexcept {
     return 0x0f;
 }
 CPSIG_API int sig_working_set_f(const float* path, const float* y, const double* alphas, const uint64_t* letters, const uint64_t* offsets,
-    uint64_t words, uint32_t feature_type, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) noexcept {
-    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_f)(path, y, alphas, letters, offsets, words, feature_type, options, allocate, context));
+    uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) noexcept {
+    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_f)(path, y, alphas, letters, offsets, words, flags, options, allocate, context));
 }
 CPSIG_API int sig_working_set_d(const double* path, const double* y, const double* alphas, const uint64_t* letters, const uint64_t* offsets,
-    uint64_t words, uint32_t feature_type, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) noexcept {
-    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_d)(path, y, alphas, letters, offsets, words, feature_type, options, allocate, context));
+    uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) noexcept {
+    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_d)(path, y, alphas, letters, offsets, words, flags, options, allocate, context));
 }
 CPSIG_API int sig_working_set_grid_f(const float* path, const float* y, const double* grid, uint64_t steps, uint32_t relative,
-    const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t feature_type, const SigLassoOptions* options,
+    const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options,
     SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) noexcept {
-    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_grid_f)(path, y, grid, steps, relative, letters, offsets, words, feature_type, options, allocate, visit, context));
+    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_grid_f)(path, y, grid, steps, relative, letters, offsets, words, flags, options, allocate, visit, context));
 }
 CPSIG_API int sig_working_set_grid_d(const double* path, const double* y, const double* grid, uint64_t steps, uint32_t relative,
-    const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t feature_type, const SigLassoOptions* options,
+    const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options,
     SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) noexcept {
-    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_grid_d)(path, y, grid, steps, relative, letters, offsets, words, feature_type, options, allocate, visit, context));
+    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_grid_d)(path, y, grid, steps, relative, letters, offsets, words, flags, options, allocate, visit, context));
 }
 CPSIG_API int sig_working_set_predict_f(const float* path, const float* coefficients, const float* intercept, float* output, const uint64_t* letters,
-    const uint64_t* offsets, uint64_t words, uint32_t feature_type, const SigLassoOptions* options) noexcept {
-    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_predict_f)(path, coefficients, intercept, output, letters, offsets, words, feature_type, options));
+    const uint64_t* offsets, uint64_t words, const SigLassoOptions* options) noexcept {
+    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_predict_f)(path, coefficients, intercept, output, letters, offsets, words, options));
 }
 CPSIG_API int sig_working_set_predict_d(const double* path, const double* coefficients, const double* intercept, double* output, const uint64_t* letters,
-    const uint64_t* offsets, uint64_t words, uint32_t feature_type, const SigLassoOptions* options) noexcept {
-    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_predict_d)(path, coefficients, intercept, output, letters, offsets, words, feature_type, options));
+    const uint64_t* offsets, uint64_t words, const SigLassoOptions* options) noexcept {
+    SAFE_CALL(HWY_DYNAMIC_DISPATCH_T(sig_working_set_predict_d)(path, coefficients, intercept, output, letters, offsets, words, options));
 }
 }
 } // namespace cpsig

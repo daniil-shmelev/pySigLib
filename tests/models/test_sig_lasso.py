@@ -25,14 +25,13 @@ import pysiglib
 from pysiglib.models import SigLasso, SigLassoCV
 
 
-@pytest.mark.parametrize("feature_type", ["sig", "log_products"])
-def test_response_search_under_memory_limit(feature_type):
+def test_response_search_under_memory_limit():
     rng = np.random.default_rng(7321)
     paths = rng.normal(size=(96, 8, 5)).cumsum(axis=1)
     targets = np.repeat((paths[:, -1, 0] - paths[:, 0, 0])[:, None], 6, axis=1)
-    reference = SigLasso(3, 0.06, feature_type=feature_type, n_jobs=4).fit(paths, targets)
+    reference = SigLasso(3, 0.06, n_jobs=4).fit(paths, targets)
     for limit in (8 << 20, 192 << 10):
-        model = SigLasso(3, 0.06, feature_type=feature_type, n_jobs=4, memory_limit=limit).fit(paths, targets)
+        model = SigLasso(3, 0.06, n_jobs=4, memory_limit=limit).fit(paths, targets)
         assert model.stats_["output_bytes"] <= model.stats_["peak_bytes"] <= limit
         assert np.all(model.converged_) and np.max(model.kkt_violation_) <= 1e-8
         assert model.words_ == reference.words_
@@ -41,12 +40,11 @@ def test_response_search_under_memory_limit(feature_type):
         if limit >= reference.stats_["peak_bytes"]:
             assert model.stats_["search_passes"] == reference.stats_["search_passes"]
     with pytest.raises(MemoryError):
-        SigLasso(3, 0.06, feature_type=feature_type, n_jobs=4, memory_limit=1024).fit(paths, targets)
+        SigLasso(3, 0.06, n_jobs=4, memory_limit=1024).fit(paths, targets)
 
 
-@pytest.mark.parametrize("feature_type", ["sig", "log_products"])
 @pytest.mark.parametrize("degree,jobs,limit", [(1, 1, None), (2, 4, 8 << 20)])
-def test_equal_scores_on_independent_columns(feature_type, degree, jobs, limit):
+def test_equal_scores_on_independent_columns(degree, jobs, limit):
     dimension = 20
     basis = np.eye(dimension)
     endpoints = np.concatenate((basis, -basis))
@@ -56,13 +54,13 @@ def test_equal_scores_on_independent_columns(feature_type, degree, jobs, limit):
 
     with pytest.warns(RuntimeWarning, match="global KKT check"):
         first = SigLasso(
-            degree, alpha, feature_type=feature_type, max_iter=1, n_jobs=jobs, memory_limit=limit
+            degree, alpha, max_iter=1, n_jobs=jobs, memory_limit=limit
         ).fit(paths, y)
     assert not first.converged_
     assert first.words_ == [(j,) for j in range(16)]
 
     model = SigLasso(
-        degree, alpha, feature_type=feature_type, n_jobs=jobs, memory_limit=limit
+        degree, alpha, n_jobs=jobs, memory_limit=limit
     ).fit(paths, y)
     assert model.converged_
     assert model.words_ == [(j,) for j in range(dimension)]
@@ -185,8 +183,8 @@ def test_signature_search_arguments():
     y = np.ones(3)
     model = SigLasso(2, 0.1).fit(x, y)
     assert model.stats_["engine"] == "tree"
-    with pytest.raises(ValueError, match="exact_degree"):
-        SigLasso(2, 0.1, feature_type="log_products", exact_degree=True).fit(x, y)
+    with pytest.raises(TypeError):
+        SigLasso(2, 0.1, exact_degree="yes").fit(x, y)
 
 
 def test_reordered_tree_on_wide_transformed_paths():
@@ -300,11 +298,11 @@ def test_estimator_params_repr_unfitted_and_refit():
     est = SigLasso()
     assert repr(est) == "SigLasso()"
     params = est.get_params()
-    assert params["degree"] == 2 and params["alpha"] == 0.1 and params["feature_type"] == "sig"
+    assert params["degree"] == 2 and params["alpha"] == 0.1
 
-    est.set_params(degree=3, alpha=0.05, feature_type="log_products")
-    assert est.degree == 3 and est.alpha == 0.05 and est.feature_type == "log_products"
-    assert "degree=3" in repr(est) and "feature_type='log_products'" in repr(est)
+    est.set_params(degree=3, alpha=0.05)
+    assert est.degree == 3 and est.alpha == 0.05
+    assert "degree=3" in repr(est) and "alpha=0.05" in repr(est)
     # Array-valued alpha must not fail in repr
     vec_est = SigLasso(degree=2, alpha=np.array([0.1, 0.2]))
     assert "alpha=" in repr(vec_est)
@@ -327,12 +325,8 @@ def test_estimator_params_repr_unfitted_and_refit():
             call()
 
     est.fit(x, y)
-    assert hasattr(est, "factors_") and est.feature_type_ == "log_products"
+    assert est.degree_ == 3 and est.normalization_ == "factorial_variation"
     assert not hasattr(est, "signatures_") and not hasattr(est, "signatures")
-
-    # Refitting as ordinary signature must clear stale factors_
-    est.set_params(feature_type="sig").fit(x, y)
-    assert not hasattr(est, "factors_") and est.feature_type_ == "sig"
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
@@ -448,8 +442,7 @@ def test_transform_batch_shapes_views_and_zero_words(backend):
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
-@pytest.mark.parametrize("feature_type", ["sig", "log_products"])
-def test_pickle_round_trip(backend, feature_type):
+def test_pickle_round_trip(backend):
     rng = np.random.default_rng(808)
     x_np = rng.normal(size=(36, 6, 2)).cumsum(axis=1)
     y_np = (x_np[:, -1, 0] - x_np[:, 0, 0]) + 0.2 * (x_np[:, -1, 1] - x_np[:, 0, 1]) ** 2
@@ -457,8 +450,8 @@ def test_pickle_round_trip(backend, feature_type):
     y = torch.from_numpy(y_np.copy()) if backend == "torch" else y_np
 
     for model in (
-        SigLasso(2, 0.02, feature_type=feature_type).fit(x, y),
-        SigLassoCV([1, 2], feature_type=feature_type, alpha_grid=[0.1, 0.02], cv=3).fit(x, y),
+        SigLasso(2, 0.02).fit(x, y),
+        SigLassoCV([1, 2], alpha_grid=[0.1, 0.02], cv=3).fit(x, y),
     ):
         restored = pickle.loads(pickle.dumps(model))
         assert restored.words_ == model.words_

@@ -225,10 +225,8 @@ struct Separation {
 class FeatureSearch {
 public:
     virtual ~FeatureSearch() = default;
-    virtual double feature_cap() const { return std::numeric_limits<double>::infinity(); }
     virtual size_t response_batch() const { return 1; }
     virtual bool lower_degree_active() const { return false; }
-    virtual void upgrade_degree(size_t) {}
     virtual void flush_lower_degree(const std::vector<Separation*>& queries) { query_batch(queries); }
     virtual void query_batch(const std::vector<Separation*>& queries) {
         for (auto* q : queries) q->found = query(q->residual, q->threshold, q->active, q->capacity);
@@ -245,7 +243,6 @@ public:
 struct SearchOptions : SigLassoOptions {
     bool selected_only;
     bool accelerate_solver;
-    bool lyndon_products = false;
     bool exact_degree = false;
     size_t response_batch_size = 1;
     size_t subtree_workers = 1;
@@ -272,7 +269,7 @@ public:
     std::shared_ptr<void> metadata;
     std::vector<double> weights;
 
-    double column_scale(size_t degree) const { return options.lyndon_products ? 1. : weights[degree]; }
+    double column_scale(size_t degree) const { return weights[degree]; }
 
     explicit Backend(const SearchOptions& o, std::shared_ptr<Budget> shared_budget = {}, bool is_worker = false)
         : options(o), budget(shared_budget ? std::move(shared_budget) : std::make_shared<Budget>(o.memory_limit)),
@@ -295,9 +292,6 @@ public:
     virtual void mul_arrays(const double* a, const double* b, double* out, size_t n) {
         for (size_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
     }
-    virtual void mul_float_array(const float* a, const double* b, double* out, size_t n) {
-        for (size_t i = 0; i < n; ++i) out[i] = double(a[i]) * b[i];
-    }
     virtual void parallel_for(size_t count, const std::function<void(size_t, size_t)>& fn) { fn(0, count); }
     virtual double absolute_sum(const Array&) = 0;
     virtual void axpy(double, const double*, double*, size_t) = 0;
@@ -307,11 +301,7 @@ public:
     virtual Channel channel(size_t a) {
         return {{increments.size ? increments.data + a * (options.length - 1) * options.samples : increments.data, 0, increments.owner}, 1};
     }
-    virtual const double* channel_endpoints(size_t) const { return nullptr; }
-    virtual std::unique_ptr<Backend> terminal_worker() = 0;
     virtual double bound_dot(const double*, const double*, size_t) = 0;
-    virtual double bound_dot(const float*, const double*, size_t) = 0;
-    virtual double weighted_square(const double*, const double*, size_t) = 0;
     virtual void prepare() = 0;
     virtual std::unique_ptr<FeatureSearch> make_search();
     virtual size_t search_degree() const { return options.degree; }

@@ -20,8 +20,6 @@ add_library(cpsig SHARED
     kernels/cp_polynomial_sig_kernel.cpp
     signature/cp_sig_coef.cpp
     lasso/cp_sig_lasso.cpp
-    lasso/cp_lasso_features.cpp
-    lasso/cp_lyndon_products.cpp
     kernels/cp_sig_kernel.cpp
     signature/cp_signature.cpp
     common/cp_utils.cpp
@@ -143,7 +141,6 @@ set(_cpsig_kernels
     branched/cp_branched_signature_impl.cpp
     branched/cp_branched_signature_backprop_impl.cpp
     log_sig/cp_log_signatures_impl.cpp
-    lasso/cp_lasso_features_impl.cpp
     common/cp_path_transforms_impl.cpp
     kernels/cp_polynomial_sig_kernel_impl.cpp
     signature/cp_sig_coef_impl.cpp

@@ -42,7 +42,6 @@ def _predict_model(path, model, *, n_jobs, memory_limit):
         intercept=model["intercept"],
         degree=model["degree"],
         dimension=model["dimension"],
-        feature_type=model["feature_type"],
         time_aug=model["time_aug"],
         lead_lag=model["lead_lag"],
         end_time=model["end_time"],
@@ -96,7 +95,7 @@ def _penalty_grid(alpha, alpha_grid, targets):
     return grid, relative
 
 
-def _walk_grid(path, y, feature_type, degrees, grid, relative, options, record):
+def _walk_grid(path, y, degrees, grid, relative, options, record):
     seen = np.zeros((len(degrees), len(grid)), dtype=bool)
     for row in range(len(degrees) - 1, -1, -1):
         degree = degrees[row]
@@ -121,7 +120,6 @@ def _walk_grid(path, y, feature_type, degrees, grid, relative, options, record):
             y,
             degree,
             grid[pending],
-            feature_type,
             **dict(options, initial_words=seeds),
             visit=visit,
             relative=relative,
@@ -191,7 +189,6 @@ def cross_validate_lasso(
     path,
     y,
     degrees,
-    feature_type,
     alpha,
     alpha_grid,
     cv,
@@ -289,7 +286,7 @@ def cross_validate_lasso(
                 score = _score_sum(vx, vy, vlabels, model, workers, available, metric) / sizes[index]
                 fold_scores[index, rows, j] = score
 
-        _walk_grid(xt, ytrain, feature_type, degrees, grid, relative, dict(options, n_jobs=workers), record)
+        _walk_grid(xt, ytrain, degrees, grid, relative, dict(options, n_jobs=workers), record)
         return count
 
     n_jobs_opt = options["n_jobs"]
@@ -369,7 +366,6 @@ def cross_validate_lasso(
             y,
             degree,
             grid[j:j + 1],
-            feature_type,
             **dict(options, initial_words=seeds),
             visit=visit,
             relative=relative,

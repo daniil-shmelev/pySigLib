@@ -25,36 +25,7 @@ import pysiglib as ps
 from pysiglib.models import SigLasso, SigLassoCV, sig_lasso_path
 
 
-def _product_design(x, degree):
-    x = np.array(x, dtype=np.float64, copy=True)
-    x -= x[:, :1].copy()
-    v = np.abs(np.diff(x, axis=1)).max(axis=2).sum(axis=1)
-    x /= np.where(v, v, 1.0)[:, None, None]
-    tensor_log = ps.log_sig(x, degree, method=0)
-    words = [w for h in range(1, degree + 1) for w in product(range(x.shape[-1]), repeat=h)]
-    atoms = {
-        w: tensor_log[:, j] * factorial(len(w))
-        for j, w in enumerate(words)
-        if all(w < w[k:] for k in range(1, len(w)))
-    }
-    columns = {}
-
-    def extend(parts, weight, values):
-        for w, z in atoms.items():
-            k = weight + len(w)
-            if k > degree or (parts and parts[-1] < w):
-                continue
-            label = sum(parts + (w,), ())
-            columns[label] = values * z
-            extend(parts + (w,), k, columns[label])
-
-    extend((), 0, np.ones(len(x)))
-    return words, np.column_stack([columns[w] for w in words])
-
-
-def dense_features(paths, degree, log_products=False):
-    if log_products:
-        return _product_design(paths, degree)
+def dense_features(paths, degree):
     x = np.asarray(paths, dtype=np.float64)
     x = x - x[:, :1]
     variation = np.abs(np.diff(x, axis=1)).max(axis=2).sum(axis=1)
@@ -112,26 +83,18 @@ def reference_score(y, eta, loss):
     return np.clip(error, -1.0, 1.0), np.where(abs(error) <= 1.0, 0.5 * error**2, abs(error) - 0.5).mean()
 
 
-@pytest.mark.parametrize(
-    "feature_type,intercept",
-    [
-        ("sig", True),
-        ("sig", False),
-        ("log_products", True),
-    ],
-)
+@pytest.mark.parametrize("intercept", [True, False])
 @pytest.mark.parametrize("rule", ["min", "one_se"])
-def test_cv_matches_independent_dense_solutions(feature_type, intercept, rule):
+def test_cv_matches_independent_dense_solutions(intercept, rule):
     rng = np.random.default_rng(725)
     paths = rng.normal(size=(97, 7, 2)).cumsum(axis=1)
-    words, design = dense_features(paths, 3, feature_type == "log_products")
+    words, design = dense_features(paths, 3)
     y = design[:, [words.index((0, 1)), words.index((1,))]] * [2.0, -1.5] + [0.4, -0.2]
     y += rng.normal(scale=0.04, size=y.shape)
     ids = rng.permutation(np.repeat([2, 4, 8], [11, 37, 49]))
     penalties = [0.2, 0.035, 0.012, 0.002]
     model = SigLassoCV(
         [3, 1, 3],
-        feature_type=feature_type,
         alpha_grid=penalties,
         cv=ids,
         fit_intercept=intercept,
@@ -185,12 +148,11 @@ def test_cv_matches_independent_dense_solutions(feature_type, intercept, rule):
         ("huber", "huber"),
     ],
 )
-@pytest.mark.parametrize("log", [False, True])
 @pytest.mark.parametrize("intercept", [False, True])
-def test_relative_cv_calibrates_on_training_folds(loss, metric, log, intercept):
+def test_relative_cv_calibrates_on_training_folds(loss, metric, intercept):
     rng = np.random.default_rng(613)
     paths = rng.normal(size=(61, 7, 2)).cumsum(axis=1)
-    words, design = dense_features(paths, 2, log)
+    words, design = dense_features(paths, 2)
     signal = 2.0 * design[:, 0] - design[:, 1] + design[:, words.index((0, 1))]
     if loss == "logistic":
         y = rng.binomial(1, 1.0 / (1.0 + np.exp(-signal))).astype(float)
@@ -200,8 +162,7 @@ def test_relative_cv_calibrates_on_training_folds(loss, metric, log, intercept):
         y = signal + 0.1 * rng.normal(size=len(paths))
         if loss == "huber":
             y[::6] += 9.0
-    ftype = "log_products" if log else "sig"
-    opts = dict(feature_type=ftype, loss=loss, fit_intercept=intercept, tol=1e-9)
+    opts = dict(loss=loss, fit_intercept=intercept, tol=1e-9)
     ids = np.arange(len(y)) % 3
     model = SigLassoCV([1, 2], cv=ids, **opts).fit(paths, y)
     cv = model.cv_results_
@@ -274,7 +235,7 @@ def test_degree_only_reuses_certificates_and_accepts_vector_penalty():
     with pytest.raises(TypeError):
         SigLasso(1, alpha, selection_method="adaptive")
     with pytest.raises(ValueError, match="SigLassoCV"):
-        SigLasso(None, alpha, feature_type="log_products").fit(x, y)
+        SigLasso(None, alpha).fit(x, y)
 
 
 def test_relative_grid_with_zero_correlations_and_binary_targets():
@@ -289,28 +250,11 @@ def test_relative_grid_with_zero_correlations_and_binary_targets():
         assert row["score"] == cv["score"]
 
 
-def test_removed_linear_log_mode_is_rejected(monkeypatch):
-    x = np.array([[[0.0], [1.0]], [[0.0], [-1.0]]])
-    y = np.array([1.0, -1.0])
-    model = SigLasso(2, 0.1, feature_type="log_products").fit(x, y)
-    with pytest.raises(ValueError, match="feature_type"):
-        SigLasso(2, 0.1, feature_type="log").fit(x, y)
-
-    module = import_module("pysiglib.models.sig_lasso")
-    monkeypatch.setitem(module._FEATURE_TYPES, "log_products", 1)
-    with pytest.raises(ValueError):
-        SigLasso(2, 0.1, feature_type="log_products").fit(x, y)
-    with pytest.raises(ValueError):
-        SigLassoCV(2, feature_type="log_products", alpha=0.1, cv=2).fit(x, y)
-    with pytest.raises(ValueError):
-        model.predict(x)
-
-
 @pytest.mark.parametrize(
-    "feature_type,loss,scoring",
-    [("sig", "squared", "accuracy"), ("log_products", "logistic", "auto")],
+    "loss,scoring",
+    [("squared", "accuracy"), ("logistic", "auto")],
 )
-def test_torch_cv_with_transforms(feature_type, loss, scoring):
+def test_torch_cv_with_transforms(loss, scoring):
     rng = torch.Generator().manual_seed(719)
     x = torch.cumsum(torch.randn((8, 4, 5, 2), generator=rng, dtype=torch.float32), dim=2)
     labels = torch.arange(32).reshape(8, 4) % 4
@@ -319,7 +263,6 @@ def test_torch_cv_with_transforms(feature_type, loss, scoring):
         [1, 2],
         alpha_grid=[0.2, 0.05],
         cv=3,
-        feature_type=feature_type,
         loss=loss,
         scoring=scoring,
         n_jobs=3,
@@ -357,8 +300,6 @@ def test_cv_failures_and_invalid_inputs(monkeypatch):
         (dict(alpha=0.2, alpha_grid=[0.1]), "alpha_grid"),
         (dict(initial_words=[(20,)]), "initial_words"),
         (dict(selection_rule="all"), "selection_rule"),
-        (dict(feature_type="hall"), "feature_type"),
-        (dict(feature_type="log"), "feature_type"),
     ]:
         with pytest.raises(ValueError, match=match):
             SigLassoCV(1, **kwargs).fit(x, y)
@@ -416,7 +357,6 @@ def test_budgeted_grid_visits_each_penalty_once():
             y,
             3,
             ratios,
-            "sig",
             loss="squared",
             fit_intercept=True,
             tol=1e-8,
@@ -576,14 +516,13 @@ def test_sig_lasso_path_modes_and_exact_kkt(relative, exact_degree):
     np.testing.assert_allclose(model.predict(x, n_jobs=4), pred, atol=1e-11)
 
 
-def test_sig_lasso_path_1d_grid_and_log_products():
+def test_sig_lasso_path_1d_grid():
     rng = np.random.default_rng(616)
     x = rng.normal(size=(40, 6, 3)).cumsum(axis=1)
     y = (x[:, -1, 0] - x[:, 0, 0]) ** 2
     model = sig_lasso_path(
-        x, y, 2, [0.8, 0.4, 0.15, 0.05], feature_type="log_products", relative=True, min_words=1, max_words=5
+        x, y, 2, [0.8, 0.4, 0.15, 0.05], relative=True, min_words=1, max_words=5
     )
     assert isinstance(model, SigLasso)
-    assert model.feature_type_ == "log_products" and hasattr(model, "factors_")
     assert model.converged_ and 1 <= len(model.words_) <= 5
     assert model.predict(x).shape == y.shape

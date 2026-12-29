@@ -557,7 +557,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
     };
     std::map<Word, SharedColumn, decltype(&word_less)> live(&word_less);
     const bool share = search->response_batch() > 1;
-    const bool share_initial = share && !o.lyndon_products && !o.memory_limit && !previous && !initial.empty();
+    const bool share_initial = share && !o.memory_limit && !previous && !initial.empty();
     const bool permuted = b.has_channel_permutation();
     std::vector<Column> initial_columns;
     auto initial_metadata = share_initial ? b.account(multiply(initial.size(), 192 + 16 * degree)) : nullptr;
@@ -598,7 +598,6 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
         size_t pool_capacity = std::min<size_t>(256, b.budget->available() / candidate_bytes / 4);
         if (degree == 1) pool_capacity = std::min<size_t>(pool_capacity, std::max<size_t>(admission_limit, o.dimension));
         if (share && o.dimension < 24) pool_capacity = std::min<size_t>(pool_capacity, degree == 2 ? 96 : 160);
-        if (share && o.lyndon_products && o.dimension < 96 && degree >= 3) pool_capacity = std::min<size_t>(pool_capacity, 128);
         if (pool_capacity < admission_limit) pool_capacity = 0;
         std::vector<Candidate> pool;
         auto pool_metadata = pool_capacity ? b.account(multiply(pool_capacity, 256 + 32 * degree)) : std::shared_ptr<void>{};
@@ -676,7 +675,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                     inactive = search->query(s.residual, s.alpha + tau * .9, active, 0).omitted;
                 raw_inactive = inactive;
                 if (o.intercept && s.intercept_error > 0)
-                    raw_inactive += (o.lyndon_products ? search->feature_cap() : 1.) * s.intercept_error;
+                    raw_inactive += s.intercept_error;
                 if (o.intercept && s.intercept_error > 0 && raw_inactive > s.alpha + tau) {
                     auto raw = b.alloc(o.samples);
                     for (size_t i = 0; i < o.samples; ++i)

@@ -1,5 +1,5 @@
-Signature and log-signature Lasso
-=================================
+Signature Lasso
+===============
 
 .. autoclass:: pysiglib.models.SigLasso
    :members:
@@ -11,20 +11,15 @@ Signature and log-signature Lasso
 
 .. autofunction:: pysiglib.models.sig_lasso_path
 
-Feature dictionaries
---------------------
+Features
+--------
 
-:class:`~pysiglib.models.SigLasso` and :class:`~pysiglib.models.SigLassoCV` support
-two CPU feature dictionaries via ``feature_type``:
-
-* ``feature_type="sig"`` uses ordinary signature coordinates indexed by words.
-* ``feature_type="log_products"`` uses monomials in the tensor-log coordinates
-  returned by ``log_sig(method=1)``.
-
+:class:`~pysiglib.models.SigLasso` and :class:`~pysiglib.models.SigLassoCV` fit sparse
+linear models on normalized path signature coordinates indexed by words on CPU.
 Both estimators accept NumPy arrays and CPU Torch tensors in ``float32`` or ``float64``.
-For a signature coordinate or a Lyndon factor of degree ``k``, the scale is
-``k! / V**k``, where ``V`` is the sum of the infinity norms of the transformed
-path increments.
+For a signature coordinate of degree ``k``, the scale is ``k! / V**k``, where ``V``
+is the sum of the infinity norms of the transformed path increments. Constant paths
+have zero features.
 
 Working-set fit and prediction
 ------------------------------
@@ -64,78 +59,12 @@ updates. For the GLM approach see
 `Tay, Narasimhan and Hastie <https://www.jstatsoft.org/article/view/v106i01>`_.
 
 The signature search shares prefix polynomials and suffix bounds. For the final
-one or two letters it tests norm bounds before computing signed correlations.
-For the single-factor terms of the product dictionary, the search uses each
-Lyndon prefix's period to restrict the possible final letters. Both dictionaries
-use a bounded shortlist. At each update the solver admits up to 16 inactive
-features with the strongest available violations. A larger pool lets it rescore
-unused candidates after the restricted fit before searching the tree again.
-Prediction evaluates selected words in sample tiles and reuses their common
-prefixes.
-
-Products of Lyndon coordinates
------------------------------
-
-Set ``feature_type="log_products"`` to fit a polynomial in the log
-signature. For a Lyndon word :math:`u`, put
-:math:`z_u=|u|!\, (\log S)^u/V^{|u|}`, with :math:`z_u=0` when :math:`V=0`.
-The dictionary contains every monomial
-:math:`\prod_j z_{u_j}` with :math:`1\leq\sum_j |u_j|\leq M`, including
-repeated factors. The constant is handled by the intercept. A flat label
-concatenates the factors in decreasing lexicographic order, allowing equality.
-For example, ``(1, 0, 1)`` denotes :math:`z_1 z_{01}`, while ``(0, 1, 1)``
-denotes the single coordinate :math:`z_{011}`. The tuples in ``model.factors_``
-give the decomposition. By the Chen-Fox-Lyndon factorisation there is one
-label per ordinary word, including :math:`d^k` labels at weight :math:`k`.
-See `Melancon and Reutenauer <https://doi.org/10.4153/CJM-1989-025-2>`_.
-
-For example, on the straight paths :math:`x_s(t)=(t,st)`, :math:`|s|\leq1`,
-the variation is one and the log signature consists of the displacement
-:math:`(1,s)`. A linear readout is affine in :math:`s`, while the square
-of the second coordinate represents :math:`s^2` exactly.
-In general, the truncated tensor exponential and the shuffle identity give
-these monomials the same linear span as the normalised signature through degree
-:math:`M`. The :math:`\ell_1` penalty acts on coefficients in the chosen
-dictionary, so the two fits can select different functions. See
-`Chevyrev et al., Section 3.1 <https://arxiv.org/abs/2602.18808>`_.
-
-For the search, sort factors by decreasing length and break ties by increasing
-lexicographic order. The parent deletes the last factor. The root represents
-the empty product. The search uses the Lyndon tree for individual coordinates
-and searches branches containing two or more factors by subdividing the
-possible letters of the next factor. This order visits each monomial once.
-The flat label is independent of the traversal order.
-
-To see the bound, write :math:`v_{ia}` for channel :math:`a`'s variation on
-normalised path :math:`i`, :math:`v_i=\max_a v_{ia}`, and :math:`e_i=\max_a |z_a(x_i)|`.
-The tensor-log permutation formula of
-`Arnal, Casas and Chiralt, Eq. (17) <https://arxiv.org/abs/1710.10851>`_ gives
-:math:`|z_u(x_i)|\leq (|u|-1)!\prod_{a\in u}v_{ia}`, with multiplicities.
-Suppose the fixed factors have product :math:`P_i`. In the next factor of
-length :math:`h\geq2`, the prefix is :math:`p` and the next letter is in
-:math:`A`. A pointwise bound on that factor is
-
-.. math::
-
-   F_i=(h-1)!\left(\prod_{a\in p}v_{ia}\right)\max_{a\in A}v_{ia}\,v_i^{h-|p|-1}.
-
-For :math:`h=1` use :math:`F_i=\max_{a\in A}|z_a(x_i)|`. With
-:math:`R` degrees left after this factor, define :math:`E_i(0)=0` and, for
-:math:`R\geq1`,
-:math:`E_i(R)=\max(\{e_i\}\cup\{(j-1)!v_i^j:2\leq j\leq R\})`.
-Products of factor bounds of total weight :math:`j` are bounded by
-:math:`(j-1)!v_i^j`, since the product of the individual factorials is
-at most :math:`(j-1)!`. Thus the absolute residual correlation throughout
-the branch is bounded by
-
-.. math::
-
-   B=\frac{1}{N}\sum_i |r_iP_i| F_i\max\{1,E_i(R)\}.
-
-When another factor is required, omit the 1. When only letter factors remain,
-use endpoint powers for the remaining bound. Evaluated factor columns are kept
-in a bounded cache. A factor can enter an interaction even if its own residual
-correlation is zero.
+one or two letters it tests norm, tail-:math:`\ell_2`, and projected panel bounds
+before computing signed correlations. The search uses a bounded shortlist: at each
+update the solver admits up to 16 inactive features with the strongest available
+violations, while a larger pool lets it rescore unused candidates after the
+restricted fit before searching the tree again. Prediction evaluates selected
+words in sample tiles and reuses their common prefixes.
 
 Signature branch-and-bound search
 ---------------------------------
@@ -171,10 +100,9 @@ Multiple responses and numerical checks
 ---------------------------------------
 
 For double-precision, multi-response squared loss, targets can share a traversal
-at degrees two through eight for ordinary signatures and two through four for
-products of log-signature coordinates. The signature search builds
+at degrees two through eight. The signature search builds
 a bound for each path and tests it against the individual penalty-scaled
-residuals. On larger dictionaries, both solvers can first search through one
+residuals. On larger dictionaries, the solver can first search through one
 degree below the requested truncation. A lower-degree violation gives a valid
 working-set update. When this first search finds no candidates for a target,
 the solver checks the remaining degree at the same residual and combines the
@@ -201,9 +129,8 @@ Selecting the degree and penalty by cross-validation
 ----------------------------------------------------
 
 Use :class:`~pysiglib.models.SigLassoCV` with one degree or a sequence of degrees.
-Choose ``feature_type="sig"`` for signature words or ``feature_type="log_products"``
-for monomials in Lyndon log-signature coordinates. Pass a fixed ``alpha`` to
-compare only degrees or pass ``alpha_grid`` to evaluate absolute scalar penalties.
+Pass a fixed ``alpha`` to compare only degrees or pass ``alpha_grid`` to evaluate
+absolute scalar penalties.
 The default grid has 13 log-spaced ratios between 1 and 0.001. Each ratio
 multiplies the largest absolute correlation with the intercept-only generalised
 residual over all words and responses. Each degree uses its own training-fold
@@ -270,7 +197,7 @@ Examples
     paths = rng.normal(size=(100, 12, 3)).cumsum(axis=1)
     labels = (paths[:, -1, 0] > paths[:, 0, 0]).astype(float)
 
-    clf = SigLasso(degree=3, alpha=0.01, feature_type="log_products", loss="logistic")
+    clf = SigLasso(degree=3, alpha=0.01, loss="logistic")
     clf.fit(paths[:80], labels[:80])
     test_probs = clf.predict_proba(paths[80:])
     test_preds = clf.predict(paths[80:])

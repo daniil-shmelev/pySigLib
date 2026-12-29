@@ -85,7 +85,7 @@ TEST(SigLassoCABI, FitAndPredictRoundTrip) {
     std::vector<double> pred(n, 0.0);
     const uint64_t n_words = buf.offsets.size() - 1;
     ASSERT_EQ(sig_working_set_predict_d(path.data(), buf.coefficients.data(), buf.intercepts.data(),
-        pred.data(), buf.letters.data(), buf.offsets.data(), n_words, 0, &opt), 0);
+        pred.data(), buf.letters.data(), buf.offsets.data(), n_words, &opt), 0);
     for (uint64_t i = 0; i < n; ++i) {
         double ref = buf.intercepts[0];
         for (uint64_t w = 0; w < n_words; ++w)

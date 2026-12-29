@@ -18,7 +18,6 @@
 #include "common/cp_simd_config.h"
 #include "sig_lasso_core.h"
 #include "sig_lasso_math.h"
-#include "lasso/cp_lasso_features.h"
 #include "common/multithreading.h"
 #include <bit>
 #include <cstring>
@@ -163,7 +162,7 @@ class LassoCPU final : public siglasso::Backend {
         return {{increments.size ? increments.data + slot * (options.length - 1) * options.samples : increments.data, 0, increments.owner}, 1};
     }
 
-    const double* channel_endpoints(size_t r) const override {
+    const double* channel_endpoints(size_t r) const {
         if (channel_source_) return channel_source_->channel_endpoints(r);
         return endpoints_cache_.owner ? endpoints_cache_.data + r * options.samples : nullptr;
     }
@@ -243,8 +242,6 @@ class LassoCPU final : public siglasso::Backend {
     }
 
     double bound_dot(const double* a, const double* b, size_t n) override { return reduction(a, b, n); }
-    double bound_dot(const float* a, const double* b, size_t n) override { return reduction(a, b, n); }
-    double weighted_square(const double* a, const double* b, size_t n) override { return reduction<true>(a, b, n); }
 
     template<typename Function> void batch(size_t count, Function action) {
         if (options.n_jobs == 1 || count <= 1) action(0, count);
@@ -276,7 +273,7 @@ public:
              std::shared_ptr<siglasso::Budget> budget = {},
              const std::vector<size_t>* used_channel_map = nullptr, size_t n_used_channels = 0)
         : Backend(o, std::move(budget)) {
-        terminal_only_ = y && !o.lyndon_products && o.degree <= 2;
+        terminal_only_ = y && o.degree <= 2;
         const size_t segments = o.length - 1;
         const size_t eff_d = used_channel_map ? n_used_channels : size_t(o.dimension);
         if (used_channel_map) channel_map_ = *used_channel_map;
@@ -294,7 +291,7 @@ public:
         if (used_channel_map)
             for (size_t a = 0; a < o.dimension; ++a)
                 if ((*used_channel_map)[a] != SIZE_MAX) active_letters[(*used_channel_map)[a]] = a;
-        const bool permute = !o.selected_only && !o.lyndon_products &&
+        const bool permute = !o.selected_only &&
             !used_channel_map && o.dimension > 1 && o.degree > 1 && segments > 0;
         std::vector<double> total_energy(permute ? o.dimension : 0, 0.);
         std::mutex energy_mtx;
@@ -424,7 +421,7 @@ public:
         for (; i < n; ++i) out[i] = a[i] * b[i];
     }
 
-    void mul_float_array(const float* a, const double* b, double* out, size_t n) override {
+    void mul_float_array(const float* a, const double* b, double* out, size_t n) const {
         const hn::ScalableTag<double> tag;
         const hn::Rebind<float, decltype(tag)> ftag;
         const size_t lanes = hn::Lanes(tag);
@@ -707,7 +704,7 @@ public:
 
     void prepare() override {
         const size_t n = options.samples, l = options.length - 1, d = options.dimension;
-        if (options.lyndon_products || options.selected_only) return;
+        if (options.selected_only) return;
         prepare_alphabet();
         terminal_sample_norms_ = alloc_float(siglasso::multiply(n, alphabet.size()));
         if (l && (!options.memory_limit || siglasso::multiply(n, alphabet.size()) * sizeof(float) <= budget->available() / 8))
@@ -1196,70 +1193,52 @@ public:
         if (k && levels == 1) { node.coefficients = {}; node.tt_state = {}; }
     }
 
-    template<size_t K, bool Log, typename D>
+    template<size_t K, typename D>
     void selected_block(D tag, const std::array<siglasso::Channel, 4>& channels, size_t i, double* output) {
         using V = decltype(hn::Zero(tag));
-        constexpr size_t starts = Log ? K : 1;
-        V signature[starts][K + 1];
-        for (size_t start = 0; start < starts; ++start) {
-            signature[start][start] = hn::Set(tag, 1.);
-            for (size_t end = start + 1; end <= K; ++end) signature[start][end] = hn::Zero(tag);
-        }
+        V signature[K + 1];
+        signature[0] = hn::Set(tag, 1.);
+        for (size_t end = 1; end <= K; ++end) signature[end] = hn::Zero(tag);
         const size_t n = options.samples;
         constexpr double inverse_factorial[] = {1., 1., .5, 1. / 6, 1. / 24};
         for (size_t j = 0; j + 1 < options.length; ++j) {
             V steps[K];
             for (size_t a = 0; a < K; ++a) steps[a] = hn::LoadU(tag, channels[a].values.data + j * n + i);
-            for (size_t start = 0; start < starts; ++start) for (size_t end = K; end > start; --end) {
+            for (size_t end = K; end > 0; --end) {
                 auto product = hn::Set(tag, 1.);
-                auto value = signature[start][end];
-                for (size_t cut = end; cut-- > start;) {
+                auto value = signature[end];
+                for (size_t cut = end; cut-- > 0;) {
                     product = hn::Mul(product, steps[cut]);
-                    value = hn::MulAdd(hn::Mul(product, hn::Set(tag, inverse_factorial[end - cut])), signature[start][cut], value);
+                    value = hn::MulAdd(hn::Mul(product, hn::Set(tag, inverse_factorial[end - cut])), signature[cut], value);
                 }
-                signature[start][end] = value;
+                signature[end] = value;
             }
         }
-        auto value = signature[0][K];
-        if constexpr (Log) for (size_t mask = 1; mask < (size_t{1} << (K - 1)); ++mask) {
-            size_t start = 0, parts = 1;
-            auto product = hn::Set(tag, 1.);
-            for (size_t cut = 1; cut < K; ++cut) if (mask & (size_t{1} << (cut - 1))) {
-                product = hn::Mul(product, signature[start][cut]); start = cut; ++parts;
-            }
-            product = hn::Mul(product, signature[start][K]);
-            value = hn::MulAdd(product, hn::Set(tag, (parts % 2 ? 1. : -1.) / parts), value);
-        }
-        hn::StoreU(value, tag, output + i);
+        hn::StoreU(signature[K], tag, output + i);
     }
 
-    template<size_t K, bool Log>
+    template<size_t K>
     void selected_values(const std::array<siglasso::Channel, 4>& channels, double* output) {
         const hn::ScalableTag<double> tag;
         const size_t width = hn::Lanes(tag), n = options.samples;
         size_t i = 0;
-        for (; i + width <= n; i += width) selected_block<K, Log>(tag, channels, i, output);
-        for (; i < n; ++i) selected_block<K, Log>(hn::CappedTag<double, 1>(), channels, i, output);
+        for (; i + width <= n; i += width) selected_block<K>(tag, channels, i, output);
+        for (; i < n; ++i) selected_block<K>(hn::CappedTag<double, 1>(), channels, i, output);
     }
 
-    template<bool Log> siglasso::NodePtr selected_word(const siglasso::Word& word) {
+    siglasso::NodePtr selected_word(const siglasso::Word& word) {
         std::array<siglasso::Channel, 4> channels;
         if (word.empty() || word.size() > channels.size()) throw std::logic_error("Unexpected selected word degree");
         auto node = std::make_shared<siglasso::Node>();
         node->word = word; node->values = alloc(options.samples);
         for (size_t a = 0; a < word.size(); ++a) channels[a] = channel(word[a]);
         switch (word.size()) {
-        case 1: selected_values<1, Log>(channels, node->values.data); break;
-        case 2: selected_values<2, Log>(channels, node->values.data); break;
-        case 3: selected_values<3, Log>(channels, node->values.data); break;
-        case 4: selected_values<4, Log>(channels, node->values.data); break;
+        case 1: selected_values<1>(channels, node->values.data); break;
+        case 2: selected_values<2>(channels, node->values.data); break;
+        case 3: selected_values<3>(channels, node->values.data); break;
+        case 4: selected_values<4>(channels, node->values.data); break;
         }
         return node;
-    }
-
-    std::unique_ptr<siglasso::FeatureSearch> product_tree(size_t degree) {
-        return siglasso::make_product_search(*this, degree,
-            [this](const siglasso::Word& word) { return selected_word<true>(word); });
     }
 
     class BatchedSearch final : public siglasso::FeatureSearch {
@@ -1268,7 +1247,6 @@ public:
         bool lower_degree_;
         void complete_dictionary() {
             if (!lower_degree_) return;
-            if (b_.options.lyndon_products) tree_->upgrade_degree(b_.options.degree);
             b_.proposal_degree = 0;
             lower_degree_ = false;
         }
@@ -1364,14 +1342,13 @@ public:
             })) { tree_->query_batch(queries); return; }
             double muls[siglasso::max_response_batch];
             const double* res_ptrs[siglasso::max_response_batch];
-            const double cap = b_.options.lyndon_products ? tree_->feature_cap() : 2.;
             for (size_t t = 0; t < n_q; ++t) {
                 res_ptrs[t] = queries[t]->residual.data;
                 muls[t] = threshold / queries[t]->penalty * (1. + 1e-12);
                 queries[t]->found.omitted = queries[t]->penalty;
                 b_.batch_leaf_res_[t] = res_ptrs[t];
                 b_.batch_leaf_allow_[t] = (64. * (n + 1) * std::numeric_limits<double>::epsilon()) *
-                    cap * (b_.absolute_sum(queries[t]->residual) / n) + std::numeric_limits<double>::min();
+                    2. * (b_.absolute_sum(queries[t]->residual) / n) + std::numeric_limits<double>::min();
                 b_.batch_leaf_pen_[t] = queries[t]->penalty;
             }
             auto envelope = build_envelope(res_ptrs, muls, n_q);
@@ -1406,11 +1383,10 @@ public:
             clear_batch();
             for (auto* q : queries) std::sort(q->found.candidates.begin(), q->found.candidates.end(), siglasso::better);
         }
-        double feature_cap() const override { return tree_->feature_cap(); }
         siglasso::NodePtr selected(const siglasso::Word& word, bool keep) override {
             if (lower_degree_ && word.size() >= b_.options.degree) complete_dictionary();
-            if (keep || b_.options.lyndon_products || word.size() > 4) return tree_->selected(word, keep);
-            return b_.selected_word<false>(word);
+            if (keep || word.size() > 4) return tree_->selected(word, keep);
+            return b_.selected_word(word);
         }
         siglasso::SearchResult query(const siglasso::Array& r, double alpha,
                 const siglasso::ActiveWords& active, size_t capacity) override {
@@ -1419,7 +1395,7 @@ public:
         }
         bool query_max_batch(const std::vector<siglasso::Array>& residuals, bool per_target,
                              std::vector<double>& scales, size_t& best_degree) override {
-            if (b_.options.lyndon_products || residuals.size() < 2) return false;
+            if (residuals.size() < 2) return false;
             complete_dictionary();
             const size_t n = b_.options.samples, n_t = residuals.size();
             std::vector<size_t> active_t;
@@ -1513,10 +1489,10 @@ public:
 
     std::unique_ptr<siglasso::FeatureSearch> make_search() override {
         const bool joint = joint_search_enabled();
-        const bool lower = !options.exact_degree && joint && ((options.degree >= 4 && (options.lyndon_products || options.dimension >= 24)) ||
-            (!options.lyndon_products && options.degree == 3 && options.dimension >= 96));
-        if (lower && !options.lyndon_products) proposal_degree = options.degree - 1;
-        auto tree = options.lyndon_products ? product_tree(options.degree - size_t(lower)) : Backend::make_search();
+        const bool lower = !options.exact_degree && joint &&
+            ((options.degree >= 4 && options.dimension >= 24) || (options.degree == 3 && options.dimension >= 96));
+        if (lower) proposal_degree = options.degree - 1;
+        auto tree = Backend::make_search();
         if (joint) return std::make_unique<BatchedSearch>(*this, std::move(tree), lower);
         return tree;
     }
@@ -2881,15 +2857,6 @@ public:
         single_signed_f_ = {}; single_abs_f_ = {}; batch_signed_f_.clear(); batch_abs_f_.clear();
     }
 
-    std::unique_ptr<siglasso::Backend> terminal_worker() override {
-        auto single = options;
-        single.n_jobs = 1;
-        single.subtree_workers = 1;
-        auto worker = std::make_unique<LassoCPU>(*this, single);
-        worker->channel_source_ = this;
-        return worker;
-    }
-
     bool parallel_search(const siglasso::NodePtr& root, const siglasso::Array& residual, double alpha,
         const siglasso::ActiveWords& active, size_t capacity, siglasso::SearchResult& result) override {
         if (options.subtree_workers <= 1 || options.dimension == 1) return false;
@@ -3038,7 +3005,7 @@ public:
 
     void probe_max_lower_bounds(const std::vector<siglasso::Array>& residuals, bool exact_deg,
                                 std::vector<double>& lbs, std::vector<size_t>& best_degs) {
-        if (options.lyndon_products || options.length <= 1) return;
+        if (options.length <= 1) return;
         const size_t n = options.samples, d = options.dimension, m = options.degree, n_t = residuals.size();
         const double* rptrs[siglasso::max_response_batch];
         auto score_col = [&](const double* vals, size_t deg) {
@@ -3071,13 +3038,14 @@ public:
     }
 };
 
-static siglasso::SearchOptions search_options(const SigLassoOptions* options, uint32_t feature_type,
+static siglasso::SearchOptions search_options(const SigLassoOptions* options, uint32_t flags,
         const uint64_t* letters, const uint64_t* offsets, uint64_t words, bool predict) {
-    const bool exact_deg = !predict && (feature_type & 0x100u) != 0;
-    feature_type &= ~0x100u;
+    const bool exact_deg = !predict && (flags & 0x100u) != 0;
+    if ((flags & ~0x100u) != 0 || (predict && flags != 0))
+        throw std::invalid_argument("Invalid Lasso flags");
     if (!options || !options->samples || !options->length || !options->dimension || !options->targets ||
-        !options->degree || options->degree > 170 || (feature_type != 0 && feature_type != 5))
-        throw std::invalid_argument("Invalid Lasso dimensions, degree or feature type");
+        !options->degree || options->degree > 170)
+        throw std::invalid_argument("Invalid Lasso dimensions or degree");
     if (words && (!letters || !offsets || offsets[0] != 0))
         throw std::invalid_argument("Invalid packed Lasso words");
     for (size_t j = 0; j < words; ++j) {
@@ -3088,19 +3056,14 @@ static siglasso::SearchOptions search_options(const SigLassoOptions* options, ui
             if (letters[k] >= options->dimension) throw std::invalid_argument("Invalid Lasso word letter");
     }
     siglasso::SearchOptions result(*options, predict);
-    result.lyndon_products = feature_type == 5;
-    if (exact_deg && result.lyndon_products)
-        throw std::invalid_argument("exact_degree is only supported for ordinary signatures");
     result.exact_degree = exact_deg;
     const int64_t jobs = options->n_jobs < 0 ? int64_t(get_max_threads()) + 1 + options->n_jobs : options->n_jobs;
     if (jobs < 1 || jobs > std::numeric_limits<int>::max()) throw std::invalid_argument("Invalid n_jobs");
     result.n_jobs = static_cast<int>(jobs);
     if (!predict && result.degree > 1) result.subtree_workers = std::min<size_t>(jobs, result.dimension);
-    const size_t joint_degree = result.lyndon_products ? 4 : 8;
-    if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= joint_degree) {
+    if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= 8) {
         size_t batch = siglasso::max_response_batch;
-        if (result.degree == 2 && result.dimension < 96) batch = result.lyndon_products ? 6 : 5;
-        if (!result.lyndon_products && result.degree == 3 && result.dimension < 96) batch = 5;
+        if ((result.degree == 2 || result.degree == 3) && result.dimension < 96) batch = 5;
         result.response_batch_size = std::min<size_t>(batch, result.targets);
     }
     return result;
@@ -3229,9 +3192,9 @@ static void fit_penalties(const T* path, const T* y, const double* grid, size_t 
 
 template<typename T>
 void sig_working_set_(const T* path, const T* y, const double* alphas, const uint64_t* letters,
-    const uint64_t* offsets, uint64_t words, uint32_t feature_type, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) {
+    const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) {
     if (!path || !y || !alphas || !allocate) throw std::invalid_argument("Missing working-set input or output allocator");
-    const auto settings = search_options(options, feature_type, letters, offsets, words, false);
+    const auto settings = search_options(options, flags, letters, offsets, words, false);
     if (!options->max_iter || !std::isfinite(options->tolerance) || options->tolerance <= 0 || options->loss > 3)
         throw std::invalid_argument("Invalid working-set size, loss or tolerance");
     for (size_t t = 0; t < options->targets; ++t)
@@ -3241,9 +3204,9 @@ void sig_working_set_(const T* path, const T* y, const double* alphas, const uin
 
 template<typename T>
 void sig_working_set_grid_(const T* path, const T* y, const double* grid, uint64_t steps, uint32_t relative,
-        const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t feature_type,
+        const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags,
         const SigLassoOptions* options, SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) {
-    const auto settings = search_options(options, feature_type, letters, offsets, words, false);
+    const auto settings = search_options(options, flags, letters, offsets, words, false);
     if (!path || !y || !grid || !steps || !allocate || !visit || relative > 2 || options->loss > 3 ||
         !options->max_iter || !std::isfinite(options->tolerance) || options->tolerance <= 0)
         throw std::invalid_argument("Invalid Lasso penalty grid or fitting options");
@@ -3255,10 +3218,10 @@ void sig_working_set_grid_(const T* path, const T* y, const double* grid, uint64
 
 template<typename T>
 void sig_working_set_predict_(const T* path, const T* coefficients, const T* intercept, T* output,
-    const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t feature_type, const SigLassoOptions* options) {
+    const uint64_t* letters, const uint64_t* offsets, uint64_t words, const SigLassoOptions* options) {
     if (!path || !intercept || !output || (words && !coefficients))
         throw std::invalid_argument("Missing Lasso prediction input or output");
-    const auto settings = search_options(options, feature_type, letters, offsets, words, true);
+    const auto settings = search_options(options, 0, letters, offsets, words, true);
     const size_t n = options->samples, targets = options->targets, stride = siglasso::multiply(options->length, options->dimension);
     for (size_t t = 0; t < targets; ++t) siglasso::finite(intercept[t]);
     for (size_t j = 0; j < siglasso::multiply(words, targets); ++j) siglasso::finite(coefficients[j]);
@@ -3355,8 +3318,8 @@ template void sig_working_set_<float>(const float*, const float*, const double*,
 template void sig_working_set_<double>(const double*, const double*, const double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, void*);
 template void sig_working_set_grid_<float>(const float*, const float*, const double*, uint64_t, uint32_t, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, SigLassoGridVisitor, void*);
 template void sig_working_set_grid_<double>(const double*, const double*, const double*, uint64_t, uint32_t, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, SigLassoGridVisitor, void*);
-template void sig_working_set_predict_<float>(const float*, const float*, const float*, float*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*);
-template void sig_working_set_predict_<double>(const double*, const double*, const double*, double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*);
+template void sig_working_set_predict_<float>(const float*, const float*, const float*, float*, const uint64_t*, const uint64_t*, uint64_t, const SigLassoOptions*);
+template void sig_working_set_predict_<double>(const double*, const double*, const double*, double*, const uint64_t*, const uint64_t*, uint64_t, const SigLassoOptions*);
 
 } } // namespace cpsig::HWY_NAMESPACE
 HWY_AFTER_NAMESPACE();

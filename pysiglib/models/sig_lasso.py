@@ -25,7 +25,6 @@ from ..sig.transform_path import transform_path
 from ._base import _BaseEstimator
 
 
-_FEATURE_TYPES = {"sig": 0, "log_products": 5}
 _LOSSES = {"squared": 0, "logistic": 1, "poisson": 2, "huber": 3}
 
 
@@ -41,32 +40,6 @@ def _valid_word(word, degree, dimension):
         isinstance(a, (int, np.integer)) and not isinstance(a, (bool, np.bool_)) and 0 <= a < dimension
         for a in word
     )
-
-
-def _lyndon_factors(word):
-    factors = []
-    i = 0
-    while i < len(word):
-        j, k = i + 1, i
-        while j < len(word) and word[k] <= word[j]:
-            k = k + 1 if word[k] == word[j] else i
-            j += 1
-        period = j - k
-        while i <= k:
-            factors.append(word[i:i + period])
-            i += period
-    return tuple(factors)
-
-
-def _check_feature_type(feature_type):
-    if not isinstance(feature_type, str) or feature_type not in _FEATURE_TYPES:
-        raise ValueError("feature_type must be 'sig' or 'log_products'")
-
-
-def _check_search_options(feature_type="sig", exact_degree=False):
-    check_type(exact_degree, "exact_degree", bool)
-    if feature_type != "sig" and exact_degree:
-        raise ValueError("exact_degree is only supported for ordinary signatures")
 
 
 def _check_fit_options(loss, max_words):
@@ -123,7 +96,6 @@ def _fit_lasso(
     y,
     degree,
     alpha,
-    feature_type,
     *,
     loss,
     fit_intercept,
@@ -139,8 +111,7 @@ def _fit_lasso(
     relative=False,
     exact_degree=False,
 ):
-    _check_feature_type(feature_type)
-    _check_search_options(feature_type=feature_type, exact_degree=exact_degree)
+    check_type(exact_degree, "exact_degree", bool)
     if not isinstance(loss, str) or loss not in _LOSSES:
         raise ValueError("loss must be 'squared', 'logistic', 'poisson' or 'huber'")
     for name, value in (("degree", degree), ("max_iter", max_iter)):
@@ -201,9 +172,7 @@ def _fit_lasso(
     if not np.isfinite(tol) or tol <= 0:
         raise ValueError("tol must be finite and positive")
 
-    native_mode = _FEATURE_TYPES[feature_type]
-    if exact_degree:
-        native_mode |= 0x100
+    native_flags = 0x100 if exact_degree else 0
 
     dictionary_size = aug_dim**degree if exact_degree else sum(aug_dim**k for k in range(1, degree + 1))
 
@@ -225,7 +194,7 @@ def _fit_lasso(
             passed = torch.as_tensor(passed, device=path.device)
             updates = torch.as_tensor(updates.astype(np.int64), device=path.device)
         penalty = float(penalties[0]) if np.all(penalties == penalties[0]) else penalties.copy()
-        model = dict(
+        return dict(
             words=raw["words"],
             coef=raw["coef"],
             intercept=raw["intercept"][0] if single else raw["intercept"],
@@ -237,17 +206,13 @@ def _fit_lasso(
             n_iter=updates[0] if single else updates,
             stats=stats,
             alpha=penalty,
-            feature_type=feature_type,
             degree=degree,
             dimension=dimension,
             time_aug=time_aug,
             lead_lag=lead_lag,
             end_time=float(end_time),
-            normalization="factorial_variation_per_factor" if feature_type == "log_products" else "factorial_variation",
+            normalization="factorial_variation",
         )
-        if feature_type == "log_products":
-            model["factors"] = [_lyndon_factors(word) for word in raw["words"]]
-        return model
 
     with torch.no_grad():
         transformed = (
@@ -267,7 +232,7 @@ def _fit_lasso(
                 targets,
                 single,
                 list(batch_shape),
-                native_mode,
+                native_flags,
                 _LOSSES[loss],
                 fit_intercept,
                 float(tol),
@@ -295,7 +260,7 @@ def _fit_lasso(
             targets,
             single,
             list(batch_shape),
-            native_mode,
+            native_flags,
             _LOSSES[loss],
             fit_intercept,
             float(tol),
@@ -317,7 +282,6 @@ def _predict_linear(
     intercept,
     degree,
     dimension,
-    feature_type,
     time_aug,
     lead_lag,
     end_time,
@@ -331,8 +295,6 @@ def _predict_linear(
         or not 0 < memory_limit < 2**64
     ):
         raise ValueError("memory_limit must be a positive integer or None")
-    if feature_type not in _FEATURE_TYPES:
-        raise ValueError("Unsupported Lasso model feature_type")
     if any(isinstance(value, torch.Tensor) and value.device.type != "cpu" for value in (path, coef, intercept)):
         raise ValueError("SigLasso prediction supports CPU arrays only")
 
@@ -405,7 +367,6 @@ def _predict_linear(
             offsets,
             selected_degree,
             single,
-            _FEATURE_TYPES[feature_type],
             int(memory_limit or 0),
             n_jobs,
         )
@@ -442,16 +403,11 @@ class _BaseSigLasso(_BaseEstimator):
         self.alpha_ = result["alpha"]
         self.degree_ = result["degree"]
         self.n_channels_in_ = result["dimension"]
-        self.feature_type_ = result["feature_type"]
         self.loss_ = result["loss"]
         self.normalization_ = result["normalization"]
         self._time_aug_ = result["time_aug"]
         self._lead_lag_ = result["lead_lag"]
         self._end_time_ = result["end_time"]
-        if "factors" in result:
-            self.factors_ = result["factors"]
-        elif hasattr(self, "factors_"):
-            del self.factors_
 
     def decision_function(self, X, *, n_jobs=None, memory_limit=None):
         """Evaluate the linear predictor ``intercept_ + Phi(X) @ coef_`` on CPU paths.
@@ -478,7 +434,6 @@ class _BaseSigLasso(_BaseEstimator):
             intercept=self.intercept_,
             degree=self.degree_,
             dimension=self.n_channels_in_,
-            feature_type=self.feature_type_,
             time_aug=self._time_aug_,
             lead_lag=self._lead_lag_,
             end_time=self._end_time_,
@@ -597,7 +552,6 @@ class _BaseSigLasso(_BaseEstimator):
             intercept=zeros,
             degree=self.degree_,
             dimension=self.n_channels_in_,
-            feature_type=self.feature_type_,
             time_aug=self._time_aug_,
             lead_lag=self._lead_lag_,
             end_time=self._end_time_,
@@ -699,17 +653,15 @@ class _BaseSigLasso(_BaseEstimator):
 
 
 class SigLasso(_BaseSigLasso):
-    r"""Sparse linear estimator on normalized signature or Lyndon log-signature features on CPU.
+    r"""Sparse linear estimator on normalized signature features on CPU.
 
     Minimises the mean loss at ``intercept + Phi(X) @ coef`` plus ``alpha * ||coef||_1``
-    using an exact branch-and-bound working-set search over the feature tree without
+    using an exact branch-and-bound working-set search over the signature word tree without
     materializing the full truncated signature.
 
-    Select ordinary signature coordinates with ``feature_type="sig"`` or monomials in
-    Lyndon log-signature coordinates with ``feature_type="log_products"``. Each coordinate
-    (or Lyndon factor) of degree ``k`` is scaled by ``k! / V**k`` after path transforms,
-    where ``V`` is the sum of the infinity norms of the increments. Constant paths have
-    zero features. Columns are centred only when fitting an intercept.
+    Each signature coordinate of degree ``k`` is scaled by ``k! / V**k`` after path
+    transforms, where ``V`` is the sum of the infinity norms of the increments. Constant
+    paths have zero features. Columns are centred only when fitting an intercept.
 
     Supports squared error (with factor 1/2), binary logistic, Poisson count, and
     unit-threshold Huber losses via ``loss="squared"|"logistic"|"poisson"|"huber"``.
@@ -719,8 +671,6 @@ class SigLasso(_BaseSigLasso):
     :type degree: int
     :param alpha: Positive L1 penalty (scalar or 1D array with one entry per target).
     :type alpha: float | numpy.ndarray | torch.Tensor
-    :param feature_type: Feature dictionary, ``"sig"`` or ``"log_products"``.
-    :type feature_type: str
     :param loss: Loss function, ``"squared"``, ``"logistic"``, ``"poisson"``, or ``"huber"``.
     :type loss: str
     :param fit_intercept: Whether to fit an unpenalised intercept.
@@ -743,8 +693,7 @@ class SigLasso(_BaseSigLasso):
     :type n_jobs: int
     :param max_words: Optional upper bound on the union support size; exceeding it raises ``ValueError``.
     :type max_words: int | None
-    :param exact_degree: If True (with ``feature_type="sig"``), restrict selection to words of length
-        exactly ``degree``.
+    :param exact_degree: If True, restrict selection to words of length exactly ``degree``.
     :type exact_degree: bool
     """
 
@@ -753,7 +702,6 @@ class SigLasso(_BaseSigLasso):
         degree=2,
         alpha=0.1,
         *,
-        feature_type="sig",
         loss="squared",
         fit_intercept=True,
         tol=None,
@@ -769,7 +717,6 @@ class SigLasso(_BaseSigLasso):
     ):
         self.degree = degree
         self.alpha = alpha
-        self.feature_type = feature_type
         self.loss = loss
         self.fit_intercept = fit_intercept
         self.tol = tol
@@ -793,9 +740,8 @@ class SigLasso(_BaseSigLasso):
         :return: Fitted estimator instance.
         :rtype: SigLasso
         """
-        _check_feature_type(self.feature_type)
         _check_fit_options(self.loss, self.max_words)
-        _check_search_options(feature_type=self.feature_type, exact_degree=self.exact_degree)
+        check_type(self.exact_degree, "exact_degree", bool)
         if self.degree is None or self.alpha is None:
             raise ValueError("A fixed fit requires degree and alpha. Use SigLassoCV to select them.")
         result = _fit_lasso(
@@ -803,7 +749,6 @@ class SigLasso(_BaseSigLasso):
             y,
             self.degree,
             self.alpha,
-            self.feature_type,
             loss=self.loss,
             fit_intercept=self.fit_intercept,
             tol=self.tol,
@@ -840,8 +785,6 @@ class SigLassoCV(_BaseSigLasso):
 
     :param degrees: Single degree or sequence of candidate degrees (between 1 and 170).
     :type degrees: int | Sequence[int]
-    :param feature_type: Feature dictionary, ``"sig"`` or ``"log_products"``.
-    :type feature_type: str
     :param alpha: Optional fixed positive penalty (scalar or per-target) to tune degree only.
     :type alpha: float | numpy.ndarray | torch.Tensor | None
     :param alpha_grid: Optional 1D sequence of positive scalar penalties.
@@ -884,7 +827,6 @@ class SigLassoCV(_BaseSigLasso):
         self,
         degrees=(1, 2, 3),
         *,
-        feature_type="sig",
         alpha=None,
         alpha_grid=None,
         cv=5,
@@ -903,7 +845,6 @@ class SigLassoCV(_BaseSigLasso):
         n_jobs=1,
     ):
         self.degrees = degrees
-        self.feature_type = feature_type
         self.alpha = alpha
         self.alpha_grid = alpha_grid
         self.cv = cv
@@ -934,9 +875,7 @@ class SigLassoCV(_BaseSigLasso):
         :return: Fitted estimator instance.
         :rtype: SigLassoCV
         """
-        _check_feature_type(self.feature_type)
         _check_fit_options(self.loss, self.max_words)
-        _check_search_options(feature_type=self.feature_type)
         if not isinstance(self.selection_rule, str) or self.selection_rule not in ("min", "one_se"):
             raise ValueError("selection_rule must be 'min' or 'one_se'")
         if self.alpha is not None and self.alpha_grid is not None:
@@ -964,7 +903,6 @@ class SigLassoCV(_BaseSigLasso):
             X,
             y,
             self.degrees,
-            self.feature_type,
             self.alpha,
             self.alpha_grid,
             self.cv,
@@ -984,7 +922,6 @@ def sig_lasso_path(
     degree,
     alpha_grid,
     *,
-    feature_type="sig",
     relative=False,
     min_words=None,
     max_words=None,
@@ -1019,8 +956,6 @@ def sig_lasso_path(
     :type degree: int
     :param alpha_grid: Decreasing penalty grid of shape ``(n_steps,)`` or ``(n_steps, n_targets)``.
     :type alpha_grid: Sequence[float] | numpy.ndarray | torch.Tensor
-    :param feature_type: Feature dictionary, ``"sig"`` or ``"log_products"``.
-    :type feature_type: str
     :param relative: ``False`` for absolute penalties, ``True`` for global null-correlation scaling,
         or ``"target"`` for per-target scaling.
     :type relative: bool | str
@@ -1048,14 +983,12 @@ def sig_lasso_path(
     :type end_time: float
     :param n_jobs: Number of CPU threads.
     :type n_jobs: int
-    :param exact_degree: If True (with ``feature_type="sig"``), restrict selection to words of
-        length exactly ``degree``.
+    :param exact_degree: If True, restrict selection to words of length exactly ``degree``.
     :type exact_degree: bool
     :return: Fitted :class:`SigLasso` estimator at the selected grid step.
     :rtype: SigLasso
     """
-    _check_feature_type(feature_type)
-    _check_search_options(feature_type=feature_type, exact_degree=exact_degree)
+    check_type(exact_degree, "exact_degree", bool)
     _check_fit_options(loss, max_words)
     if min_words is not None and (
         isinstance(min_words, (bool, np.bool_))
@@ -1089,7 +1022,6 @@ def sig_lasso_path(
         y,
         degree,
         alpha_grid,
-        feature_type,
         loss=loss,
         fit_intercept=fit_intercept,
         tol=tol,
@@ -1108,7 +1040,6 @@ def sig_lasso_path(
     estimator = SigLasso(
         degree=int(degree),
         alpha=best["alpha"],
-        feature_type=feature_type,
         loss=loss,
         fit_intercept=fit_intercept,
         tol=tol,

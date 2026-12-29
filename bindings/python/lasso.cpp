@@ -392,7 +392,6 @@ nb::object sig_lasso_predict(
     nb::ndarray<const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> offsets,
     uint64_t selected_degree,
     bool single_target,
-    uint32_t feature_code,
     uint64_t memory_limit,
     int n_jobs
 ) {
@@ -462,11 +461,11 @@ nb::object sig_lasso_predict(
         if constexpr (std::is_same_v<T, float>) {
             return ::sig_working_set_predict_f(
                 pv.arr.cptr<float>(), coef_ptr, intercept_v.cptr<float>(), out.mptr<float>(),
-                letters_ptr, offsets_ptr, n_words, feature_code, &options);
+                letters_ptr, offsets_ptr, n_words, &options);
         } else {
             return ::sig_working_set_predict_d(
                 pv.arr.cptr<double>(), coef_ptr, intercept_v.cptr<double>(), out.mptr<double>(),
-                letters_ptr, offsets_ptr, n_words, feature_code, &options);
+                letters_ptr, offsets_ptr, n_words, &options);
         }
     });
 
@@ -514,7 +513,6 @@ void bind_lasso(nb::module_& m) {
         nb::arg("offsets"),
         nb::arg("selected_degree"),
         nb::arg("single_target"),
-        nb::arg("feature_code"),
         nb::arg("memory_limit"),
         nb::arg("n_jobs")
     );
