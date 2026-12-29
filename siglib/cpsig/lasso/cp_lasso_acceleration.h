@@ -18,5 +18,4 @@
 
 namespace siglasso {
 bool solve_positive_definite(double* matrix, double* rhs, size_t n);
-bool anderson_weights(const double* gram, double* weights);
-}
+} // namespace siglasso

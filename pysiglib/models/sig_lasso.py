@@ -27,22 +27,6 @@ from ._base import _BaseEstimator
 
 _FEATURE_TYPES = {"sig": 0, "log_products": 5}
 _LOSSES = {"squared": 0, "logistic": 1, "poisson": 2, "huber": 3}
-_TREE_ORDERS = (
-    "prefix", "lyndon", "suffix", "energy", "profile",
-    "forward", "grouped", "outside", "balanced", "adaptive",
-)
-_TERMINAL_BOUNDS = ("norm", "projected", "primitive")
-_SIGNATURE_SEARCH = {
-    (order, bound): 16 + 4 * i + j
-    for i, order in enumerate(_TREE_ORDERS)
-    for j, bound in enumerate(_TERMINAL_BOUNDS)
-}
-_SIGNATURE_SEARCH.update({
-    ("prefix", "norm"): 0,
-    ("lyndon", "projected"): 2,
-    ("prefix", "projected"): 3,
-    ("lyndon", "norm"): 4,
-})
 
 
 def _pack_words(words):
@@ -79,17 +63,10 @@ def _check_feature_type(feature_type):
         raise ValueError("feature_type must be 'sig' or 'log_products'")
 
 
-def _check_search_options(tree_order, terminal_bound, feature_type="sig", exact_degree=False):
-    if not isinstance(tree_order, str) or tree_order not in _TREE_ORDERS:
-        raise ValueError("tree_order must be one of " + ", ".join(_TREE_ORDERS))
-    if not isinstance(terminal_bound, str) or terminal_bound not in _TERMINAL_BOUNDS:
-        raise ValueError("terminal_bound must be one of " + ", ".join(_TERMINAL_BOUNDS))
+def _check_search_options(feature_type="sig", exact_degree=False):
     check_type(exact_degree, "exact_degree", bool)
-    if feature_type != "sig":
-        if (tree_order, terminal_bound) != ("prefix", "norm"):
-            raise ValueError("tree_order and terminal_bound apply only to ordinary signatures")
-        if exact_degree:
-            raise ValueError("exact_degree is only supported for ordinary signatures")
+    if feature_type != "sig" and exact_degree:
+        raise ValueError("exact_degree is only supported for ordinary signatures")
 
 
 def _check_fit_options(loss, max_words):
@@ -158,14 +135,12 @@ def _fit_lasso(
     lead_lag,
     end_time,
     n_jobs,
-    tree_order="prefix",
-    terminal_bound="norm",
     visit=None,
     relative=False,
     exact_degree=False,
 ):
     _check_feature_type(feature_type)
-    _check_search_options(tree_order, terminal_bound, feature_type=feature_type, exact_degree=exact_degree)
+    _check_search_options(feature_type=feature_type, exact_degree=exact_degree)
     if not isinstance(loss, str) or loss not in _LOSSES:
         raise ValueError("loss must be 'squared', 'logistic', 'poisson' or 'huber'")
     for name, value in (("degree", degree), ("max_iter", max_iter)):
@@ -226,11 +201,7 @@ def _fit_lasso(
     if not np.isfinite(tol) or tol <= 0:
         raise ValueError("tol must be finite and positive")
 
-    native_mode = (
-        _SIGNATURE_SEARCH[tree_order, terminal_bound]
-        if feature_type == "sig"
-        else _FEATURE_TYPES[feature_type]
-    )
+    native_mode = _FEATURE_TYPES[feature_type]
     if exact_degree:
         native_mode |= 0x100
 
@@ -250,9 +221,6 @@ def _fit_lasso(
             raise RuntimeError("The CPU library did not use branch and bound")
         stats["engine"] = "tree"
         stats["dictionary_size"] = dictionary_size
-        if feature_type == "sig":
-            stats["tree_order"] = tree_order
-            stats["terminal_bound"] = terminal_bound
         if isinstance(path, torch.Tensor):
             passed = torch.as_tensor(passed, device=path.device)
             updates = torch.as_tensor(updates.astype(np.int64), device=path.device)
@@ -773,13 +741,6 @@ class SigLasso(_BaseSigLasso):
     :type end_time: float
     :param n_jobs: Number of CPU threads (``1`` serial, ``-1`` all available).
     :type n_jobs: int
-    :param tree_order: Search tree ordering for ``feature_type="sig"``: ``"prefix"``, ``"lyndon"``,
-        ``"suffix"``, ``"energy"``, ``"profile"``, ``"forward"``, ``"grouped"``, ``"outside"``,
-        ``"balanced"``, or ``"adaptive"``.
-    :type tree_order: str
-    :param terminal_bound: Terminal screening bound for ``feature_type="sig"``:
-        ``"norm"``, ``"projected"``, or ``"primitive"``.
-    :type terminal_bound: str
     :param max_words: Optional upper bound on the union support size; exceeding it raises ``ValueError``.
     :type max_words: int | None
     :param exact_degree: If True (with ``feature_type="sig"``), restrict selection to words of length
@@ -803,8 +764,6 @@ class SigLasso(_BaseSigLasso):
         lead_lag=False,
         end_time=1.0,
         n_jobs=1,
-        tree_order="prefix",
-        terminal_bound="norm",
         max_words=None,
         exact_degree=False,
     ):
@@ -821,8 +780,6 @@ class SigLasso(_BaseSigLasso):
         self.lead_lag = lead_lag
         self.end_time = end_time
         self.n_jobs = n_jobs
-        self.tree_order = tree_order
-        self.terminal_bound = terminal_bound
         self.max_words = max_words
         self.exact_degree = exact_degree
 
@@ -838,12 +795,7 @@ class SigLasso(_BaseSigLasso):
         """
         _check_feature_type(self.feature_type)
         _check_fit_options(self.loss, self.max_words)
-        _check_search_options(
-            self.tree_order,
-            self.terminal_bound,
-            feature_type=self.feature_type,
-            exact_degree=self.exact_degree,
-        )
+        _check_search_options(feature_type=self.feature_type, exact_degree=self.exact_degree)
         if self.degree is None or self.alpha is None:
             raise ValueError("A fixed fit requires degree and alpha. Use SigLassoCV to select them.")
         result = _fit_lasso(
@@ -862,8 +814,6 @@ class SigLasso(_BaseSigLasso):
             lead_lag=self.lead_lag,
             end_time=self.end_time,
             n_jobs=self.n_jobs,
-            tree_order=self.tree_order,
-            terminal_bound=self.terminal_bound,
             exact_degree=self.exact_degree,
         )
         if self.max_words is not None and len(result["words"]) > self.max_words:
@@ -928,10 +878,6 @@ class SigLassoCV(_BaseSigLasso):
     :type end_time: float
     :param n_jobs: Number of CPU threads (``1`` serial, ``-1`` all available).
     :type n_jobs: int
-    :param tree_order: Search tree ordering for ``feature_type="sig"``.
-    :type tree_order: str
-    :param terminal_bound: Terminal screening bound for ``feature_type="sig"``.
-    :type terminal_bound: str
     """
 
     def __init__(
@@ -955,8 +901,6 @@ class SigLassoCV(_BaseSigLasso):
         lead_lag=False,
         end_time=1.0,
         n_jobs=1,
-        tree_order="prefix",
-        terminal_bound="norm",
     ):
         self.degrees = degrees
         self.feature_type = feature_type
@@ -976,8 +920,6 @@ class SigLassoCV(_BaseSigLasso):
         self.lead_lag = lead_lag
         self.end_time = end_time
         self.n_jobs = n_jobs
-        self.tree_order = tree_order
-        self.terminal_bound = terminal_bound
 
     def fit(self, X, y):
         """Select degree and penalty by K-fold cross-validation and refit on all data.
@@ -994,7 +936,7 @@ class SigLassoCV(_BaseSigLasso):
         """
         _check_feature_type(self.feature_type)
         _check_fit_options(self.loss, self.max_words)
-        _check_search_options(self.tree_order, self.terminal_bound, feature_type=self.feature_type)
+        _check_search_options(feature_type=self.feature_type)
         if not isinstance(self.selection_rule, str) or self.selection_rule not in ("min", "one_se"):
             raise ValueError("selection_rule must be 'min' or 'one_se'")
         if self.alpha is not None and self.alpha_grid is not None:
@@ -1017,8 +959,6 @@ class SigLassoCV(_BaseSigLasso):
             lead_lag=self.lead_lag,
             end_time=self.end_time,
             n_jobs=self.n_jobs,
-            tree_order=self.tree_order,
-            terminal_bound=self.terminal_bound,
         )
         best, cv_results = cross_validate_lasso(
             X,
@@ -1058,8 +998,6 @@ def sig_lasso_path(
     lead_lag=False,
     end_time=1.0,
     n_jobs=1,
-    tree_order="prefix",
-    terminal_bound="norm",
     exact_degree=False,
 ):
     """Select a sparse signature Lasso estimator by walking a warm-started penalty grid.
@@ -1110,10 +1048,6 @@ def sig_lasso_path(
     :type end_time: float
     :param n_jobs: Number of CPU threads.
     :type n_jobs: int
-    :param tree_order: Search tree ordering for ``feature_type="sig"``.
-    :type tree_order: str
-    :param terminal_bound: Terminal screening bound for ``feature_type="sig"``.
-    :type terminal_bound: str
     :param exact_degree: If True (with ``feature_type="sig"``), restrict selection to words of
         length exactly ``degree``.
     :type exact_degree: bool
@@ -1121,7 +1055,7 @@ def sig_lasso_path(
     :rtype: SigLasso
     """
     _check_feature_type(feature_type)
-    _check_search_options(tree_order, terminal_bound, feature_type=feature_type, exact_degree=exact_degree)
+    _check_search_options(feature_type=feature_type, exact_degree=exact_degree)
     _check_fit_options(loss, max_words)
     if min_words is not None and (
         isinstance(min_words, (bool, np.bool_))
@@ -1156,8 +1090,6 @@ def sig_lasso_path(
         degree,
         alpha_grid,
         feature_type,
-        tree_order=tree_order,
-        terminal_bound=terminal_bound,
         loss=loss,
         fit_intercept=fit_intercept,
         tol=tol,
@@ -1187,8 +1119,6 @@ def sig_lasso_path(
         lead_lag=lead_lag,
         end_time=end_time,
         n_jobs=n_jobs,
-        tree_order=tree_order,
-        terminal_bound=terminal_bound,
         max_words=max_words,
         exact_degree=exact_degree,
     )

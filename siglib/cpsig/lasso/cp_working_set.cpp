@@ -47,34 +47,6 @@ struct Term {
     double gradient_correlation = 0.;
 };
 
-// A bounded direct-mapped cache shares Gram entries for live feature columns
-// across response restrictions. Equality of both IDs is required on a hit.
-struct SharedGram {
-    struct Entry { uint64_t key = 0; double value = 0.; };
-    std::vector<Entry> slots;
-    std::shared_ptr<void> storage;
-    uint64_t next_id = 1;
-    double entry(Backend& b, const Column& a, const Column& c, size_t n) {
-        if (slots.empty()) {
-            const size_t max_entries = b.budget->available() / (8 * sizeof(Entry));
-            size_t capacity = 32768;
-            while (capacity > 1024 && capacity > max_entries) capacity >>= 1;
-            if (capacity > max_entries) return b.gram_dot(a.values.data, c.values.data, n) / n;
-            storage = b.account(capacity * sizeof(Entry));
-            slots.resize(capacity);
-        }
-        const auto low = std::min(a.id, c.id), high = std::max(a.id, c.id);
-        if (!low || high > UINT32_MAX) return b.gram_dot(a.values.data, c.values.data, n) / n;
-        const uint64_t key = (low << 32) | high;
-        const size_t mask = slots.size() - 1;
-        const size_t index = (((low * 0x9e3779b97f4a7c15ULL) ^ (high * 0xbf58476d1ce4e5b9ULL)) >> 32) & mask;
-        auto& slot = slots[index];
-        if (slot.key == key) return slot.value;
-        slot = {key, b.gram_dot(a.values.data, c.values.data, n) / n};
-        return slot.value;
-    }
-};
-
 double null_prediction(const SearchOptions& o, const Array& y) {
     if (!o.intercept) {
         if (o.loss == 1) return .5;
@@ -107,12 +79,20 @@ struct Restricted {
     Array y, eta, gradient, residual;
     std::vector<Term> terms;
     double alpha, intercept = 0, value = 0, intercept_error = 0, active_error = 0;
-    SharedGram* shared_gram = nullptr;
     Array previous_gram;
     size_t previous_order = 0;
     bool packed_gram = false;
-    bool has_intercept() const {
-        return b.options.intercept != 0;
+    std::vector<size_t> polish_ids;
+    std::vector<std::pair<double, size_t>> polish_crossings;
+    Array polish_mat, polish_dir, polish_chg;
+    Array pn_gram, pn_corr, pn_before, pn_trial, pn_weighted, pn_huber_w;
+
+    bool has_intercept() const { return b.options.intercept != 0; }
+
+    Array get_scratch(Array& slot, size_t size) {
+        if (b.options.memory_limit) return b.alloc(size);
+        if (slot.size < size) slot = b.alloc(size);
+        return slot;
     }
 
     void add(const Word& word, const Array& raw) {
@@ -121,7 +101,7 @@ struct Restricted {
         b.scale(b.column_scale(word.size()), values.data, y.size);
         const double mean = b.center(values.data, y.size, has_intercept());
         const double norm2 = finite(b.dot(values.data, values.data, y.size));
-        if (norm2 > 0) add_column({word, values, mean, norm2, b.account(192 + 16 * word.size()), shared_gram ? shared_gram->next_id++ : 0});
+        if (norm2 > 0) add_column({word, values, mean, norm2, b.account(192 + 16 * word.size()), 0});
     }
     void add_column(const Column& column) {
         double max_abs = 0;
@@ -139,55 +119,71 @@ struct Restricted {
             switch (b.options.loss) {
             case 0:
                 g = e;
-                if (objective)
-                    total += .5 * e * e;
+                if (objective) total += .5 * e * e;
                 break;
             case 1: {
                 const double t = std::exp(-std::abs(z));
                 g = target == 0 ? (z >= 0 ? 1. : t) / (1 + t) : -(z >= 0 ? t : 1.) / (1 + t);
-                if (curvature.data)
-                    curvature.data[i] = t / ((1 + t) * (1 + t));
-                if (objective)
-                    total += std::max(z, 0.) - target * z + std::log1p(t);
+                if (curvature.data) curvature.data[i] = t / ((1 + t) * (1 + t));
+                if (objective) total += std::max(z, 0.) - target * z + std::log1p(t);
                 break;
             }
             case 2: {
                 const double mu = std::exp(z);
                 g = mu - target;
-                if (curvature.data)
-                    curvature.data[i] = mu;
-                if (objective)
-                    total += mu - target * z;
+                if (curvature.data) curvature.data[i] = mu;
+                if (objective) total += mu - target * z;
                 break;
             }
             default:
                 g = std::clamp(e, -1., 1.);
-                if (objective)
-                    total += g * (e - .5 * g);
+                if (objective) total += g * (e - .5 * g);
                 break;
             }
             gradient.data[i] = g * inv;
         }
         return total * inv;
     }
-    void refresh(bool rounded, const Array& curvature = {}) {
+    double evaluate_objective() {
         double raw_intercept = intercept;
-        for (const auto& t : terms)
-            raw_intercept -= t.beta * t.column.mean;
-        if (rounded)
-            raw_intercept = static_cast<float>(raw_intercept);
+        for (const auto& t : terms) raw_intercept -= t.beta * t.column.mean;
         b.fill(eta, raw_intercept);
-        double shift = 0, penalty = 0;
-        for (auto& t : terms) {
-            if (rounded)
-                t.beta = static_cast<float>(t.beta);
+        double shift = 0., penalty = 0.;
+        for (const auto& t : terms) {
             if (!t.beta) continue;
             shift += t.beta * t.column.mean;
             penalty += std::abs(t.beta);
             b.axpy(t.beta, t.column.values.data, eta.data, y.size);
         }
-        for (size_t i = 0; i < y.size; ++i)
-            eta.data[i] += shift;
+        for (size_t i = 0; i < y.size; ++i) eta.data[i] += shift;
+        double total = 0.;
+        const double inv = 1. / y.size;
+        for (size_t i = 0; i < y.size; ++i) {
+            const double z = eta.data[i], target = y.data[i], e = z - target;
+            switch (b.options.loss) {
+            case 0: total += .5 * e * e; break;
+            case 1: total += std::max(z, 0.) - target * z + std::log1p(std::exp(-std::abs(z))); break;
+            case 2: total += std::exp(z) - target * z; break;
+            default: { const double g = std::clamp(e, -1., 1.); total += g * (e - .5 * g); break; }
+            }
+        }
+        return finite(total * inv + alpha * penalty);
+    }
+    void refresh(bool rounded, const Array& curvature = {}) {
+        double raw_intercept = intercept;
+        for (const auto& t : terms)
+            raw_intercept -= t.beta * t.column.mean;
+        if (rounded) raw_intercept = static_cast<float>(raw_intercept);
+        b.fill(eta, raw_intercept);
+        double shift = 0, penalty = 0;
+        for (auto& t : terms) {
+            if (rounded) t.beta = static_cast<float>(t.beta);
+            if (!t.beta) continue;
+            shift += t.beta * t.column.mean;
+            penalty += std::abs(t.beta);
+            b.axpy(t.beta, t.column.values.data, eta.data, y.size);
+        }
+        for (size_t i = 0; i < y.size; ++i) eta.data[i] += shift;
         intercept = raw_intercept + shift;
         value = finite(update_gradient(curvature, true) + alpha * penalty);
         double sum = std::accumulate(gradient.data, gradient.data + y.size, 0.);
@@ -206,8 +202,7 @@ struct Restricted {
         const double* x = column ? column->values.data : nullptr;
         const double penalty = column ? alpha : 0.;
         const double g = x ? b.dot(x, gradient.data, y.size) : std::accumulate(gradient.data, gradient.data + y.size, 0.);
-        if (coef == 0 && std::abs(g) <= penalty)
-            return;
+        if (coef == 0 && std::abs(g) <= penalty) return;
         double h = x ? column->norm2 / y.size : 1.;
         if (curvature.data) {
             double sum = 0;
@@ -221,7 +216,6 @@ struct Restricted {
             const double u = h * coef - g;
             next = std::copysign(std::max(0., std::abs(u) - penalty), u) / h;
         } else {
-            // In the tails the GLM curvature can underflow to zero.
             next = std::abs(g) <= penalty ? 0. : coef - std::copysign(limit, g);
         }
         double delta = next - coef;
@@ -230,22 +224,14 @@ struct Restricted {
             delta = next - coef;
         }
         finite(delta);
-        if (!delta)
-            return;
+        if (!delta) return;
         coef = next;
         if (b.options.loss == 0) {
-            // The gradient changes linearly until the next exact refresh.
-            if (x)
-                b.axpy(delta / y.size, x, gradient.data, y.size);
-            else
-                for (size_t i = 0; i < y.size; ++i)
-                    gradient.data[i] += delta / y.size;
+            if (x) b.axpy(delta / y.size, x, gradient.data, y.size);
+            else for (size_t i = 0; i < y.size; ++i) gradient.data[i] += delta / y.size;
         } else {
-            if (x)
-                b.axpy(delta, x, eta.data, y.size);
-            else
-                for (size_t i = 0; i < y.size; ++i)
-                    eta.data[i] += delta;
+            if (x) b.axpy(delta, x, eta.data, y.size);
+            else for (size_t i = 0; i < y.size; ++i) eta.data[i] += delta;
             update_gradient(curvature, false);
         }
     }
@@ -257,132 +243,72 @@ struct Restricted {
         if (has_intercept()) intercept = *in++;
         for (auto& t : terms) t.beta = *in++;
     }
-    Array acceleration_history(size_t k) {
-        if (!b.options.accelerate_solver || k < 2 || multiply(12 * sizeof(double), k) > b.budget->available()) return {};
-        auto history = b.alloc(multiply(12, k));
-        save_iterate(history.data);
-        return history;
-    }
-    void accelerate(const Array& history, size_t& age, const Array& curvature = {}, const Array& gram_values = {}, const Array& corr = {}) {
-        if (!history.owner) return;
-        const size_t k = terms.size() + has_intercept();
-        save_iterate(history.at(++age * k));
-        if (age < 5) return;
-        age = 0;
-        double* differences = history.at(6 * k);
-        for (size_t j = 0; j < 5 * k; ++j) differences[j] = history.data[j + k] - history.data[j];
-        std::array<double, 25> gram{};
-        std::array<double, 5> weights{};
-        for (size_t i = 0; i < 5; ++i) for (size_t j = 0; j <= i; ++j)
-            gram[i * 5 + j] = gram[j * 5 + i] = b.dot(differences + i * k, differences + j * k, k);
-        if (anderson_weights(gram.data(), weights.data())) {
-            double* candidate = history.at(11 * k);
-            std::fill_n(candidate, k, 0.);
-            for (size_t j = 0; j < 5; ++j) b.axpy(weights[j], history.at((j + 1) * k), candidate, k);
-            if (std::all_of(candidate, candidate + k, [](double x) { return std::isfinite(x); })) {
-                if (gram_values.owner) {
-                    double* delta = differences;
-                    double* change = differences + k;
-                    double penalty = 0, magnitude = 0;
-                    for (size_t j = 0; j < k; ++j) {
-                        delta[j] = candidate[j] - history.data[5 * k + j];
-                        if (j >= static_cast<size_t>(has_intercept())) {
-                            const double term = alpha * (std::abs(candidate[j]) - std::abs(history.data[5 * k + j]));
-                            penalty += term; magnitude += std::abs(term);
-                        }
-                    }
-                    for (size_t j = 0; j < k; ++j) {
-                        change[j] = b.dot(gram_values.at(j * k), delta, k);
-                        magnitude += std::abs(delta[j] * corr.data[j]) + .5 * std::abs(delta[j] * change[j]);
-                    }
-                    const double decrease = b.dot(delta, corr.data, k) + .5 * b.dot(delta, change, k) + penalty;
-                    if (std::isfinite(decrease) && decrease < -128. * k * std::numeric_limits<double>::epsilon() * magnitude) {
-                        restore_iterate(candidate);
-                        b.axpy(1., change, corr.data, k);
-                    }
-                    save_iterate(history.data);
-                    return;
-                }
-                refresh(false, curvature);
-                const double previous_value = value;
-                restore_iterate(candidate);
-                bool accepted = false;
-                try {
-                    refresh(false, curvature);
-                    accepted = value < previous_value;
-                } catch (const NonfiniteError&) {}
-                if (!accepted) {
-                    restore_iterate(history.at(5 * k));
-                    refresh(false, curvature);
-                }
-            }
-        }
-        save_iterate(history.data);
-    }
     // In the quadratic subproblem, each sign crossing increases the
     // one-dimensional penalty derivative by 2 alpha |d_i|.
-    bool polish(const Array& gram, const Array& corr) {
-        const size_t offset = has_intercept(), k = corr.size;
+    bool polish(const Array& gram, const Array& corr, size_t k) {
+        const size_t offset = has_intercept();
         const size_t count = offset + std::count_if(terms.begin(), terms.end(), [](const Term& t) { return t.beta != 0; });
         if (!count || count > 512) return false;
-        const size_t index_bytes = count * (sizeof(size_t) + sizeof(std::pair<double,size_t>));
-        if ((count * count + count + k) * sizeof(double) + index_bytes > b.budget->available()) return false;
-        auto index_memory = b.account(index_bytes);
-        std::vector<size_t> ids; ids.reserve(count);
-        if (offset) ids.push_back(0);
-        for (size_t j = offset; j < k; ++j) if (terms[j - offset].beta) ids.push_back(j);
-        auto matrix = b.alloc(count * count), direction = b.alloc(count);
+        const size_t index_bytes = count * (sizeof(size_t) + sizeof(std::pair<double, size_t>));
+        if (b.options.memory_limit && (count * count + count + k) * sizeof(double) + index_bytes > b.budget->available()) return false;
+        auto index_memory = b.options.memory_limit ? b.account(index_bytes) : std::shared_ptr<void>{};
+        polish_ids.clear();
+        if (polish_ids.capacity() < count) polish_ids.reserve(count);
+        if (offset) polish_ids.push_back(0);
+        for (size_t j = offset; j < k; ++j) if (terms[j - offset].beta) polish_ids.push_back(j);
+        auto matrix = get_scratch(polish_mat, count * count);
+        auto direction = get_scratch(polish_dir, count);
         for (size_t i = 0; i < count; ++i) {
-            const size_t row = ids[i];
+            const size_t row = polish_ids[i];
             direction.data[i] = -corr.data[row] - (row < offset ? 0. : std::copysign(alpha, terms[row - offset].beta));
-            // The column-major Cholesky solver reads only its lower triangle.
-            for (size_t j = i; j < count; ++j) matrix.data[i * count + j] = gram.data[row * k + ids[j]];
+            for (size_t j = i; j < count; ++j) matrix.data[i * count + j] = gram.data[row * k + polish_ids[j]];
         }
         if (!solve_positive_definite(matrix.data, direction.data, count)) return false;
         double step = 1.;
         size_t hit = count;
-        std::vector<std::pair<double, size_t>> crossings; crossings.reserve(count);
+        polish_crossings.clear();
         double curvature = 0.;
         for (size_t i = 0; i < count; ++i) {
-            const size_t j = ids[i];
+            const size_t j = polish_ids[i];
             const double penalty = i < offset ? 0. : std::copysign(alpha, terms[j - offset].beta);
             curvature -= direction.data[i] * (corr.data[j] + penalty);
             if (i < offset) continue;
             const double beta = terms[j - offset].beta, delta = direction.data[i];
             if (std::signbit(beta) != std::signbit(delta) && std::abs(delta) >= std::abs(beta))
-                crossings.emplace_back(-beta / delta, i);
+                polish_crossings.emplace_back(-beta / delta, i);
         }
         if (!(curvature > 0.) || !std::isfinite(curvature)) return false;
-        std::sort(crossings.begin(), crossings.end());
-        for (const auto& [time, i] : crossings) {
+        std::sort(polish_crossings.begin(), polish_crossings.end());
+        for (const auto& [time, i] : polish_crossings) {
             if (step < time) break;
             step -= 2 * alpha * std::abs(direction.data[i]) / curvature;
             if (step <= time) { step = time; hit = i; break; }
         }
-        auto change = b.alloc(k); b.fill(change, 0.);
+        auto change = get_scratch(polish_chg, k);
+        std::fill_n(change.data, k, 0.);
         double linear = 0.;
         for (size_t i = 0; i < count; ++i) {
-            const size_t j = ids[i];
+            const size_t j = polish_ids[i];
             const double beta = j < offset ? intercept : terms[j - offset].beta;
             const double next = i == hit ? 0. : beta + step * direction.data[i];
             const double delta = next - beta;
             direction.data[i] = delta;
             linear += delta * corr.data[j] + (j < offset ? 0. : alpha * (std::abs(next) - std::abs(beta)));
-            b.axpy(delta, gram.at(j * k), change.data, k);
+            const double* row = gram.data + j * k;
+            double* chg = change.data;
+            for (size_t m = 0; m < k; ++m) chg[m] += delta * row[m];
         }
         double quadratic = 0;
-        for (size_t i = 0; i < count; ++i) quadratic += direction.data[i] * change.data[ids[i]];
+        for (size_t i = 0; i < count; ++i) quadratic += direction.data[i] * change.data[polish_ids[i]];
         const double difference = linear + .5 * quadratic;
         if (!std::isfinite(difference) || difference >= 0) return false;
         for (size_t i = 0; i < count; ++i) {
-            double& beta = ids[i] < offset ? intercept : terms[ids[i] - offset].beta;
+            double& beta = polish_ids[i] < offset ? intercept : terms[polish_ids[i] - offset].beta;
             beta += direction.data[i];
         }
-        b.axpy(1., change.data, corr.data, k);
+        for (size_t m = 0; m < k; ++m) corr.data[m] += change.data[m];
         return true;
     }
-    // A suspended response only needs the symmetric Gram entries for surviving
-    // columns. The index follows each Term when zero coefficients are erased.
     void remember_gram(const Array& gram, size_t k) {
         if (!b.options.accelerate_solver) return;
         const size_t offset = has_intercept();
@@ -410,36 +336,36 @@ struct Restricted {
             ++row;
         }
     }
-    size_t quadratic_sweeps(const Array& gram, const Array& corr, const Array& history, size_t& age,
+    size_t quadratic_sweeps(const Array& gram, const Array& corr, size_t k,
                             size_t limit, double feature_tol, double intercept_tol) {
-        const size_t k = corr.size, offset = has_intercept();
+        const size_t offset = has_intercept();
         if (offset) corr.data[0] = std::accumulate(gradient.data, gradient.data + y.size, 0.);
-        for (size_t j = offset; j < k; ++j) corr.data[j] = terms[j-offset].gradient_correlation;
+        for (size_t j = offset; j < k; ++j) corr.data[j] = terms[j - offset].gradient_correlation;
+        double* c = corr.data;
         for (size_t sweep = 0; sweep < limit; ++sweep) {
             bool stable_signs = true;
             for (size_t j = 0; j < k; ++j) {
-                double& coef = j < offset ? intercept : terms[j-offset].beta;
+                double& coef = j < offset ? intercept : terms[j - offset].beta;
                 const double penalty = j < offset ? 0. : alpha;
-                if (coef == 0 && std::abs(corr.data[j]) <= penalty) continue;
-                const double h = gram.data[j*k+j];
+                if (coef == 0 && std::abs(c[j]) <= penalty) continue;
+                const double h = gram.data[j * k + j];
                 if (h == 0.) continue;
-                const double u = h * coef - corr.data[j];
-                const double next = std::copysign(std::max(0., std::abs(u)-penalty), u)/h;
-                const double delta = finite(next-coef);
+                const double u = h * coef - c[j];
+                const double next = std::copysign(std::max(0., std::abs(u) - penalty), u) / h;
+                const double delta = finite(next - coef);
                 if (delta) {
                     stable_signs &= (next > 0.) == (coef > 0.) && (next < 0.) == (coef < 0.);
                     coef = next;
-                    b.axpy(delta, gram.at(j*k), corr.data, k);
+                    const double* row = gram.data + j * k;
+                    for (size_t m = 0; m < k; ++m) c[m] += delta * row[m];
                 }
             }
-            if (b.options.accelerate_solver && ((stable_signs && sweep < 3) || sweep % 8 == 3) && polish(gram, corr)) {
-                age = 0;
-                if (history.owner) save_iterate(history.data);
-            } else accelerate(history, age, {}, gram, corr);
-            bool done = !offset || std::abs(corr.data[0]) <= intercept_tol;
+            if (b.options.accelerate_solver && ((stable_signs && sweep < 3) || sweep % 8 == 3))
+                polish(gram, corr, k);
+            bool done = !offset || std::abs(c[0]) <= intercept_tol;
             for (size_t j = offset; done && j < k; ++j) {
-                const double coef = terms[j-offset].beta, g = corr.data[j];
-                done = (coef ? std::abs(g + std::copysign(alpha, coef)) : std::abs(g)-alpha) <= feature_tol;
+                const double coef = terms[j - offset].beta, g = c[j];
+                done = (coef ? std::abs(g + std::copysign(alpha, coef)) : std::abs(g) - alpha) <= feature_tol;
             }
             if (done) return sweep + 1;
         }
@@ -450,23 +376,21 @@ struct Restricted {
         auto corr = b.alloc(k);
         const size_t offset = has_intercept();
         const double inv = 1. / y.size;
-        const bool use_parallel = !shared_gram && b.options.n_jobs > 1 && k >= 64 && y.size >= 1024;
+        const bool use_parallel = b.options.n_jobs > 1 && k >= 32 && y.size >= 256;
         auto fill_row = [&](size_t j) {
             const size_t row = j < offset ? 0 : terms[j - offset].gram_index;
             for (size_t l = 0; l <= j; ++l) {
                 const size_t col = l < offset ? 0 : terms[l - offset].gram_index;
                 double entry;
                 if (previous_gram.owner && row < previous_order && col < previous_order) {
-                    // All surviving terms retain their relative order.
                     const size_t index = packed_gram ? row * (row + 1) / 2 + col : row * previous_order + col;
                     entry = previous_gram.data[index];
                 } else if (l < offset)
-                    entry = j < offset ? 1. : inv * std::accumulate(terms[j-offset].column.values.data,
-                                                                  terms[j-offset].column.values.data+y.size, 0.);
-                else if (j == l) entry = inv * terms[j-offset].column.norm2;
-                else if (shared_gram && (k >= 96 || y.size >= 2048)) entry = shared_gram->entry(b, terms[j-offset].column, terms[l-offset].column, y.size);
-                else entry = inv * b.gram_dot(terms[j-offset].column.values.data, terms[l-offset].column.values.data, y.size);
-                gram.data[j*k+l] = entry;
+                    entry = j < offset ? 1. : inv * std::accumulate(terms[j - offset].column.values.data,
+                                                                    terms[j - offset].column.values.data + y.size, 0.);
+                else if (j == l) entry = inv * terms[j - offset].column.norm2;
+                else entry = inv * b.gram_dot(terms[j - offset].column.values.data, terms[l - offset].column.values.data, y.size);
+                gram.data[j * k + l] = entry;
             }
         };
         if (use_parallel) {
@@ -474,19 +398,17 @@ struct Restricted {
                 for (size_t j = begin; j < end; ++j) fill_row(j);
             });
             for (size_t j = 0; j < k; ++j)
-                for (size_t l = 0; l < j; ++l) gram.data[l*k+j] = gram.data[j*k+l];
+                for (size_t l = 0; l < j; ++l) gram.data[l * k + j] = gram.data[j * k + l];
         } else {
             for (size_t j = 0; j < k; ++j) {
                 fill_row(j);
-                for (size_t l = 0; l < j; ++l) gram.data[l*k+j] = gram.data[j*k+l];
+                for (size_t l = 0; l < j; ++l) gram.data[l * k + j] = gram.data[j * k + l];
             }
         }
         previous_gram = {};
         previous_order = 0;
-        auto history = acceleration_history(k);
-        size_t age = 0;
         for (size_t sweep = 0; sweep < 250000;) {
-            sweep += quadratic_sweeps(gram, corr, history, age, std::min<size_t>(256, 250000-sweep), feature_tol, intercept_tol);
+            sweep += quadratic_sweeps(gram, corr, k, std::min<size_t>(256, 250000 - sweep), feature_tol, intercept_tol);
             refresh(false);
             if (intercept_error <= intercept_tol && active_error <= feature_tol) {
                 remember_gram(gram, k);
@@ -497,39 +419,54 @@ struct Restricted {
     }
     bool proximal_newton(size_t k, const Array& curvature, double feature_tol, double intercept_tol) {
         const size_t n = y.size, offset = has_intercept();
-        if (k > 512 || k > n || k*k + 3*k + n > b.budget->available() / sizeof(double)) return false;
-        const auto gram = b.alloc(k*k), corr = b.alloc(k), before = b.alloc(k), trial = b.alloc(k), weighted = b.alloc(n);
+        if (k > 512 || k > n) return false;
+        if (b.options.memory_limit && (k * k + 3 * k + 2 * n) > b.budget->available() / sizeof(double)) return false;
+        auto gram = get_scratch(pn_gram, k * k);
+        auto corr = get_scratch(pn_corr, k);
+        auto before = get_scratch(pn_before, k);
+        auto trial = get_scratch(pn_trial, k);
+        auto weighted = get_scratch(pn_weighted, n);
+        const double* w_ptr = curvature.data;
+        Array huber_w;
+        if (!w_ptr) {
+            huber_w = get_scratch(pn_huber_w, n);
+            for (size_t i = 0; i < n; ++i) huber_w.data[i] = double(std::abs(eta.data[i] - y.data[i]) < 1.);
+            w_ptr = huber_w.data;
+        }
         const double inv = 1. / n;
         for (size_t j = 0; j < k; ++j) {
-            const double* x = j < offset ? nullptr : terms[j-offset].column.values.data;
-            for (size_t i = 0; i < n; ++i) {
-                const double weight = curvature.data ? curvature.data[i] : double(std::abs(eta.data[i] - y.data[i]) < 1.);
-                weighted.data[i] = x ? weight * x[i] : weight;
-            }
+            const double* x = j < offset ? nullptr : terms[j - offset].column.values.data;
+            if (x) b.mul_arrays(w_ptr, x, weighted.data, n);
+            else b.copy(w_ptr, weighted.data, n);
             for (size_t l = 0; l <= j; ++l) {
-                const double sum = l < offset ? std::accumulate(weighted.data, weighted.data+n, 0.) :
-                    b.gram_dot(weighted.data, terms[l-offset].column.values.data, n);
-                gram.data[j*k+l] = gram.data[l*k+j] = sum * inv;
+                const double sum = l < offset ? std::accumulate(weighted.data, weighted.data + n, 0.) :
+                    b.gram_dot(weighted.data, terms[l - offset].column.values.data, n);
+                gram.data[j * k + l] = gram.data[l * k + j] = sum * inv;
             }
-            if (!(gram.data[j*k+j] > 0.) || !std::isfinite(gram.data[j*k+j])) return false;
+            if (!(gram.data[j * k + j] > 0.) || !std::isfinite(gram.data[j * k + j])) return false;
         }
         save_iterate(before.data);
         const double old_value = value, old_error = std::max(active_error, intercept_error);
         const double inner_tol = std::max(feature_tol, .025 * old_error);
-        size_t age = 0;
+        const double tol_val = old_value + 8 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(old_value));
         try {
-            quadratic_sweeps(gram, corr, {}, age, 16, inner_tol, std::max(intercept_tol, inner_tol));
+            quadratic_sweeps(gram, corr, k, 32, inner_tol, std::max(intercept_tol, inner_tol));
             save_iterate(trial.data);
-            for (double step = 1.; step >= 1./128; step *= .5) {
+            for (double step = 1.; step >= 1. / 128; step *= .5) {
                 if (step < 1.) {
                     if (offset) intercept = std::lerp(before.data[0], trial.data[0], step);
-                    for (size_t j = offset; j < k; ++j) terms[j-offset].beta = std::lerp(before.data[j], trial.data[j], step);
+                    for (size_t j = offset; j < k; ++j) terms[j - offset].beta = std::lerp(before.data[j], trial.data[j], step);
                 }
                 try {
-                    refresh(false, curvature);
-                    if (value < old_value || (value <= old_value + 8 * std::numeric_limits<double>::epsilon() *
-                        std::max(1., std::abs(old_value)) && std::max(active_error, intercept_error) < .5 * old_error))
+                    const double trial_obj = evaluate_objective();
+                    if (trial_obj < old_value) {
+                        refresh(false, curvature);
                         return true;
+                    }
+                    if (trial_obj <= tol_val) {
+                        refresh(false, curvature);
+                        if (std::max(active_error, intercept_error) < .5 * old_error) return true;
+                    }
                 } catch (const NonfiniteError&) {}
             }
         } catch (const NonfiniteError&) {}
@@ -540,9 +477,8 @@ struct Restricted {
     bool solve(double tau, double intercept_tol) {
         const auto curvature = b.options.loss == 1 || b.options.loss == 2 ? b.alloc(y.size) : Array{};
         const double fraction = b.options.single_precision ? .1 : .5;
-        auto history = acceleration_history(terms.size() + has_intercept());
-        size_t age = 0;
-        bool try_newton = b.options.accelerate_solver && b.options.loss != 0;
+        size_t newton_fails = 0;
+        const bool allow_newton = b.options.accelerate_solver && b.options.loss != 0;
         refresh(false, curvature);
         for (size_t sweeps = 0;;) {
             if (intercept_error <= intercept_tol * fraction && active_error <= tau * fraction)
@@ -551,36 +487,28 @@ struct Restricted {
             const bool switch_gram = sweeps >= (b.options.accelerate_solver ? 1u : 65u);
             if ((switch_gram || (previous_gram.owner && b.options.accelerate_solver)) && b.options.loss == 0 && k > 0 && k <= y.size &&
                 k + 1 <= b.budget->available() / sizeof(double) / k) {
-                history = {};
                 return covariance_sweeps(k, tau * fraction, intercept_tol * fraction);
             }
-            if (sweeps == 250000)
-                return false;
-            if (try_newton && sweeps && sweeps < 32 && k >= 3) {
+            if (sweeps == 250000) return false;
+            if (allow_newton && newton_fails < 3 && sweeps && sweeps < 128 && k >= 3) {
                 if (proximal_newton(k, curvature, tau * fraction, intercept_tol * fraction)) {
-                    age = 0;
-                    if (history.owner) save_iterate(history.data);
+                    newton_fails = 0;
                     ++sweeps;
                     continue;
                 }
-                try_newton = false;
+                ++newton_fails;
             }
             const size_t count = sweeps ? std::min<size_t>(4, 250000 - sweeps) : 1;
             for (size_t pass = 0; pass < count; ++pass) {
-                if (has_intercept())
-                    coordinate(intercept, nullptr, 1., curvature);
-                for (auto& t : terms) {
-                    coordinate(t.beta, &t.column, t.max_abs, curvature);
-                }
-                accelerate(history, age, curvature);
+                if (has_intercept()) coordinate(intercept, nullptr, 1., curvature);
+                for (auto& t : terms) coordinate(t.beta, &t.column, t.max_abs, curvature);
             }
             sweeps += count;
             refresh(false, curvature);
         }
     }
     double initial_intercept() const {
-        if (!has_intercept())
-            return 0;
+        if (!has_intercept()) return 0;
         const double prediction = null_prediction(b.options, y);
         if (b.options.loss == 1) return std::log(prediction) - std::log1p(-prediction);
         if (b.options.loss == 2) return std::log(prediction);
@@ -620,30 +548,25 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
         std::weak_ptr<void> data, metadata;
         double* values;
         double mean, norm2;
-        uint64_t id;
         std::shared_ptr<void> storage;
         Column acquire(const Word& word, size_t n) const {
             auto owner = data.lock();
             if (!owner) return {};
-            return {word, {values, n, std::move(owner)}, mean, norm2, metadata.lock(), id};
+            return {word, {values, n, std::move(owner)}, mean, norm2, metadata.lock(), 0};
         }
     };
     std::map<Word, SharedColumn, decltype(&word_less)> live(&word_less);
     const bool share = search->response_batch() > 1;
     const bool share_initial = share && !o.lyndon_products && !o.memory_limit && !previous && !initial.empty();
+    const bool permuted = b.has_channel_permutation();
     std::vector<Column> initial_columns;
     auto initial_metadata = share_initial ? b.account(multiply(initial.size(), 192 + 16 * degree)) : nullptr;
-    SharedGram shared_gram;
-    if (previous) shared_gram.next_id = previous->words.size() + 1;
     std::vector<std::vector<std::pair<Word, double>>> coefs(o.targets);
     result.kkt.resize(o.targets); result.gaps.resize(o.targets); result.intercepts.resize(o.targets);
     result.objectives.resize(o.targets); result.converged.resize(o.targets); result.iterations.resize(o.targets);
     auto fit_target = [&](size_t target) -> TargetFit {
         const auto failures = b.stats.numerical_failures;
         Restricted s{b, b.response(target), b.alloc(o.samples), b.alloc(o.samples), b.alloc(o.samples), {}, alphas[target]};
-        if (share) s.shared_gram = &shared_gram;
-        // Joint shortlists can reach a weakly active coordinate by different
-        // routes. Resolve small violations relative to the individual penalty.
         const double certificate_tol = std::min(o.tolerance, 1e-4 * s.alpha);
         const double tau = share ? std::min(certificate_tol, 1e-6 * s.alpha) : certificate_tol;
         if (previous) {
@@ -652,9 +575,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 const double beta = previous->coefficients[j * o.targets + target];
                 if (!beta) continue;
                 auto column = previous->selected_columns[j];
-                if (o.order == SignatureOrder::suffix && o.degree > 1)
-                    std::reverse(column.word.begin(), column.word.end());
-                column.id = j + 1;
+                if (permuted) column.word = b.to_internal_word(column.word);
                 s.add_column(column);
                 s.terms.back().beta = beta;
                 s.intercept += beta * column.mean;
@@ -664,8 +585,10 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
             if (share_initial && target) {
                 for (const auto& column : initial_columns) s.add_column(column);
             } else {
-                for (const auto& w : initial)
+                for (const auto& ext_w : initial) {
+                    const Word w = permuted ? b.to_internal_word(ext_w) : ext_w;
                     s.add(w, search->selected(w, !share_initial)->values);
+                }
                 if (share_initial) for (const auto& term : s.terms) initial_columns.push_back(term.column);
             }
         }
@@ -690,38 +613,31 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
             std::erase_if(s.terms, [](const Term& t) { return !t.beta; });
             b.stats.drops += before - s.terms.size();
             ActiveWords active;
-            for (size_t j = 0; j < s.terms.size(); ++j)
-                active.emplace(s.terms[j].column.word, j);
+            active.reserve(s.terms.size());
+            for (const auto& t : s.terms) active.insert(t.column.word);
             bool last = !solved || updates >= o.max_iter;
             start = Clock::now();
             SearchResult found;
             double separation_seconds = 0.;
             if (pool_capacity && !last && !pool.empty()) {
                 std::vector<Column> columns;
-                for (const auto& c : pool) if (!c.proposal) columns.push_back({{}, c.values, 0, 0});
+                columns.reserve(pool.size());
+                for (const auto& c : pool) columns.push_back({{}, c.values, 0, 0});
                 std::vector<double> scores;
-                if (!columns.empty()) b.correlations(columns, s.residual, scores);
-                const double mass = columns.size() == pool.size() ? 0. : b.absolute_sum(s.residual) / o.samples;
-                const double mean = columns.size() == pool.size() ? 0. : std::accumulate(s.residual.data, s.residual.data + o.samples, 0.) / o.samples;
-                size_t exact = 0;
-                for (auto& c : pool) {
-                    if (c.proposal) {
-                        const auto& packed = *c.proposal;
-                        const double correlation = b.quantized_dot(packed.samples.data(), s.residual.data, o.samples);
-                        c.score = std::max(0., std::abs(correlation / o.samples * packed.unit + mean * packed.offset) - mass * packed.error) * b.column_scale(c.word.size());
-                    } else c.score = finite(std::abs(scores[exact++]) * b.column_scale(c.word.size()));
+                b.correlations(columns, s.residual, scores);
+                for (size_t idx = 0; idx < pool.size(); ++idx) {
+                    auto& c = pool[idx];
+                    c.score = finite(std::abs(scores[idx]) * b.column_scale(c.word.size()));
                     if (!active.count(c.word) && c.score > s.alpha + tau * .9) found.candidates.push_back(c);
                 }
                 std::sort(found.candidates.begin(), found.candidates.end(), better);
             }
-            // Previously fitted targets already own centred, scaled columns. Re-score
-            // their sparse support before paying for another full tree traversal.
             if (found.candidates.empty() && !last && pool_capacity && !support.empty()) {
                 for (const auto& [word, column] : support) {
                     if (active.count(word)) continue;
                     const double score = std::abs(b.dot(column.values.data, s.residual.data, o.samples)) / o.samples;
                     if (score > s.alpha + tau * .9)
-                        shortlist(found.candidates, pool_capacity, word, score, [] { return Array{}; });
+                        shortlist(found.candidates, admission_limit, word, score, [] { return Array{}; });
                 }
                 std::sort(found.candidates.begin(), found.candidates.end(), better);
             }
@@ -733,7 +649,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                     if (active.count(word) || support.count(word)) continue;
                     const double score = std::abs(b.dot(entry.values, s.residual.data, o.samples)) / o.samples;
                     if (score > s.alpha + tau * .9)
-                        shortlist(found.candidates, pool_capacity, word, score, [] { return Array{}; });
+                        shortlist(found.candidates, admission_limit, word, score, [] { return Array{}; });
                 }
                 std::sort(found.candidates.begin(), found.candidates.end(), better);
             }
@@ -767,16 +683,15 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                         raw.data[i] = -s.gradient.data[i] * o.samples;
                     raw_inactive = search->query(raw, s.alpha + tau * .9, active, 0).omitted;
                 }
-                double sum = std::accumulate(s.gradient.data, s.gradient.data + o.samples, 0.);
+                const double sum = std::accumulate(s.gradient.data, s.gradient.data + o.samples, 0.);
                 for (const auto& t : s.terms) {
-                    double corr = b.dot(t.column.values.data, s.gradient.data, o.samples) + t.column.mean * sum;
+                    const double corr = t.gradient_correlation + t.column.mean * sum;
                     s.active_error = std::max(s.active_error, t.beta ? std::abs(corr + std::copysign(s.alpha, t.beta))
                                                                      : std::max(0., std::abs(corr) - s.alpha));
                 }
                 converged = solved && (share || b.stats.numerical_failures == failures) &&
                             s.intercept_error <= o.tolerance && s.active_error <= certificate_tol && raw_inactive <= s.alpha + certificate_tol;
-                if (!solved)
-                    ++b.stats.numerical_failures;
+                if (!solved) ++b.stats.numerical_failures;
                 b.stats.certification_seconds += separation_seconds + elapsed(start);
                 ++b.stats.certificate_passes;
                 break;
@@ -799,7 +714,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                             const auto& col = s.terms.back().column;
                             auto& entry = live[c.word];
                             if (!entry.storage) entry.storage = b.account(sizeof(SharedColumn) + 96 + c.word.size() * sizeof(uint64_t));
-                            entry = {col.values.owner, col.metadata, col.values.data, col.mean, col.norm2, col.id, std::move(entry.storage)};
+                            entry = {col.values.owner, col.metadata, col.values.data, col.mean, col.norm2, std::move(entry.storage)};
                         }
                     }
                 }
@@ -812,8 +727,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
         coefs[target].reserve(s.terms.size());
         double intercept = s.intercept, max_score = inactive;
         for (auto& t : s.terms) {
-            if (!t.beta)
-                continue;
+            if (!t.beta) continue;
             intercept -= t.beta * t.column.mean;
             coefs[target].emplace_back(t.column.word, t.beta);
             support.try_emplace(t.column.word, t.column);
@@ -823,8 +737,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
         double gap = 0;
         if (o.loss == 0) {
             double scale = 1. / o.samples;
-            if (max_score > s.alpha)
-                scale *= s.alpha / max_score;
+            if (max_score > s.alpha) scale *= s.alpha / max_score;
             double dual = 0;
             for (size_t i = 0; i < o.samples; ++i) {
                 double theta = s.residual.data[i] * scale;
@@ -860,7 +773,6 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
             if (pending.empty() && !any_held) break;
             if (pending.empty() || !search->lower_degree_active() ||
                 std::any_of(pending.begin(), pending.end(), [](const auto* q) { return !q->allow_lower_degree; })) {
-                // Flush all held lower-degree targets together with active ones at full degree.
                 if (any_held) {
                     for (size_t idx = 0; idx < fits.size(); ++idx) if (held[idx]) {
                         held[idx] = false;
@@ -885,7 +797,6 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 }
             }
             if (n_deferred == pending.size()) {
-                // Every active target exhausted lower degree; flush the whole batch together.
                 std::vector<Separation*> all_waiting;
                 for (size_t idx = 0; idx < fits.size(); ++idx) if (held[idx]) {
                     held[idx] = false;
@@ -899,16 +810,17 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
         }
     }
     owned_search.reset();
-    if (o.order == SignatureOrder::suffix && o.degree > 1) {
+    if (permuted) {
         decltype(support) restored(&word_less);
         while (!support.empty()) {
             auto entry = support.extract(support.begin());
-            std::reverse(entry.key().begin(), entry.key().end());
+            entry.key() = b.to_external_word(entry.key());
             entry.mapped().word = entry.key();
             restored.insert(std::move(entry));
         }
         support.swap(restored);
-        for (auto& target : coefs) for (auto& term : target) std::reverse(term.first.begin(), term.first.end());
+        for (auto& target : coefs)
+            for (auto& term : target) term.first = b.to_external_word(term.first);
     }
     std::map<Word, size_t, decltype(&word_less)> index(&word_less);
     for (auto& [w, col] : support) {

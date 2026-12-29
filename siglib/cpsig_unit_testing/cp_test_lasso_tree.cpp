@@ -14,51 +14,83 @@
  * ========================================================================= */
 
 #include <gtest/gtest.h>
-#include "sig_lasso_core.h"
+#include "cpsig.h"
+#include <cmath>
+#include <vector>
 
 namespace {
-using siglasso::Word;
+struct LassoOutputBuf {
+    std::vector<uint64_t> letters, offsets, converged, iterations;
+    std::vector<double> coefficients, signatures, intercepts, objectives, gaps, kkt;
+    SigLassoStats stats{};
+};
 
-size_t longest_lyndon(const Word& w, size_t start, size_t end) {
-    for (size_t k = end; k > start; --k) {
-        bool lyndon = true;
-        for (size_t j = start + 1; lyndon && j < k; ++j)
-            lyndon = std::lexicographical_compare(w.begin() + start, w.begin() + k, w.begin() + j, w.begin() + k);
-        if (lyndon) return k;
-    }
-    return start;
+int alloc_output_d(void* ctx, const SigLassoShape* shape, SigLassoOutput* out) {
+    auto* b = static_cast<LassoOutputBuf*>(ctx);
+    b->letters.resize(shape->letters);
+    b->offsets.resize(shape->words + 1);
+    b->coefficients.resize(shape->words * shape->targets);
+    b->signatures.resize(shape->words * 16);
+    b->intercepts.resize(shape->targets);
+    b->objectives.resize(shape->targets);
+    b->gaps.resize(shape->targets);
+    b->kkt.resize(shape->targets);
+    b->converged.resize(shape->targets);
+    b->iterations.resize(shape->targets);
+    out->letters = b->letters.data();
+    out->offsets = b->offsets.data();
+    out->coefficients = b->coefficients.data();
+    out->signatures = b->signatures.data();
+    out->intercepts = b->intercepts.data();
+    out->objectives = b->objectives.data();
+    out->gaps = b->gaps.data();
+    out->kkt = b->kkt.data();
+    out->converged = b->converged.data();
+    out->iterations = b->iterations.data();
+    out->stats = &b->stats;
+    return 0;
 }
 
-TEST(LassoFactorTree, EveryDescendantMatchesThePeriodicInterval) {
-    std::vector<Word> level(1);
-    for (size_t degree = 1; degree <= 8; ++degree) {
-        std::vector<Word> next;
-        for (const auto& prefix : level) for (uint64_t a = 0; a < 3; ++a) {
-            auto w = prefix;
-            w.push_back(a);
-            next.push_back(w);
-            std::vector<bool> ancestor(degree + 1);
-            for (size_t k = degree; k;) {
-                ancestor[k] = true;
-                size_t last = 0;
-                for (size_t j = 0; j < k; j = longest_lyndon(w, j, k)) last = j;
-                k = last ? last : longest_lyndon(w, 0, k - 1);
-            }
-            for (size_t k = 1; k <= degree; ++k) {
-                const Word u(w.begin(), w.begin() + k);
-                const auto factor = siglasso::last_factor(u);
-                size_t last = 0;
-                for (size_t j = 0; j < k; j = longest_lyndon(w, j, k)) last = j;
-                ASSERT_EQ(last, factor.start);
-                int comparison = 0;
-                for (size_t j = k; !comparison && j < degree; ++j) {
-                    const auto limit = factor.letter(u, j - k);
-                    comparison = (w[j] > limit) - (w[j] < limit);
-                }
-                ASSERT_EQ(ancestor[k], last == 0 || comparison <= 0);
-            }
+TEST(SigLassoCABI, FitAndPredictRoundTrip) {
+    constexpr uint64_t n = 16, l = 5, d = 3, m = 3;
+    std::vector<double> path(n * l * d, 0.0);
+    std::vector<double> y(n, 0.0);
+    for (uint64_t i = 0; i < n; ++i) {
+        for (uint64_t j = 0; j < l; ++j) {
+            const double t = static_cast<double>(j) / (l - 1);
+            const double s = static_cast<double>(i + 1) / n;
+            path[(i * l + j) * d + 0] = s * t;
+            path[(i * l + j) * d + 1] = std::sin(3.0 * s * t);
+            path[(i * l + j) * d + 2] = s * s * t * t;
         }
-        level.swap(next);
+        y[i] = 2.0 * path[(i * l + l - 1) * d + 0] - path[(i * l + l - 1) * d + 1];
+    }
+    SigLassoOptions opt{};
+    opt.samples = n;
+    opt.length = l;
+    opt.dimension = d;
+    opt.degree = m;
+    opt.targets = 1;
+    opt.max_iter = 200;
+    opt.tolerance = 1e-8;
+    opt.intercept = 1;
+    opt.n_jobs = 2;
+
+    double alpha = 0.05;
+    LassoOutputBuf buf;
+    ASSERT_EQ(sig_working_set_d(path.data(), y.data(), &alpha, nullptr, nullptr, 0, 0, &opt, alloc_output_d, &buf), 0);
+    ASSERT_EQ(buf.converged[0], 1u);
+    ASSERT_LE(buf.kkt[0], 1e-7);
+
+    std::vector<double> pred(n, 0.0);
+    const uint64_t n_words = buf.offsets.size() - 1;
+    ASSERT_EQ(sig_working_set_predict_d(path.data(), buf.coefficients.data(), buf.intercepts.data(),
+        pred.data(), buf.letters.data(), buf.offsets.data(), n_words, 0, &opt), 0);
+    for (uint64_t i = 0; i < n; ++i) {
+        double ref = buf.intercepts[0];
+        for (uint64_t w = 0; w < n_words; ++w)
+            ref += buf.signatures[i * n_words + w] * buf.coefficients[w];
+        EXPECT_NEAR(pred[i], ref, 1e-12);
     }
 }
 } // namespace

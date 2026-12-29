@@ -70,19 +70,7 @@ def test_equal_scores_on_independent_columns(feature_type, degree, jobs, limit):
 
 
 @pytest.mark.parametrize("degree,dimension,targets,jobs", [(2, 3, 2, 2), (4, 3, 2, 2), (6, 2, 1, 1)])
-@pytest.mark.parametrize(
-    "order,bound",
-    [
-        ("lyndon", "projected"),
-        ("suffix", "norm"),
-        ("energy", "norm"),
-        ("profile", "primitive"),
-        ("forward", "primitive"),
-        ("outside", "norm"),
-        ("adaptive", "norm"),
-    ],
-)
-def test_signature_tree_against_complete_design(degree, dimension, targets, jobs, order, bound):
+def test_signature_tree_against_complete_design(degree, dimension, targets, jobs):
     rng = np.random.default_rng(9325)
     paths = rng.normal(size=(180, 10, dimension)).cumsum(axis=1)
     paths[0] = 0.0
@@ -90,17 +78,14 @@ def test_signature_tree_against_complete_design(degree, dimension, targets, jobs
     normalized = paths / np.where(variation, variation, 1.0)[:, None, None]
     words = [w for k in range(1, degree + 1) for w in product(range(dimension), repeat=k)]
     design = pysiglib.sig(normalized, degree) * [factorial(len(w)) for w in words]
-    # Prescribe one unique violating column in each search, including words
-    # that tie with a repeated Lyndon factor up to their final letter.
+    # Prescribe one unique violating column in each search.
     centered = design - design.mean(axis=0)
     dual, _, rank, _ = np.linalg.lstsq(centered.T, np.eye(len(words)), rcond=None)
     assert rank == len(words)
     for first in range(0, len(words), targets):
         cols = list(range(first, min(first + targets, len(words))))
         y = np.ascontiguousarray(dual[:, cols] * len(paths) + centered[:, cols])
-        model = SigLasso(
-            degree, 1.0, tree_order=order, terminal_bound=bound, n_jobs=jobs, tol=1e-8
-        ).fit(paths, y)
+        model = SigLasso(degree, 1.0, n_jobs=jobs, tol=1e-8).fit(paths, y)
         assert model.words_ == [words[c] for c in cols]
         np.testing.assert_allclose(model.transform(paths), design[:, cols], atol=1e-13)
         np.testing.assert_allclose(model.coef_, np.eye(len(cols)), atol=3e-7)
@@ -114,15 +99,15 @@ def test_signature_tree_against_complete_design(degree, dimension, targets, jobs
 
 
 @pytest.mark.parametrize(
-    "degree,dimension,jobs,order,limit",
+    "degree,dimension,jobs,limit",
     [
-        (5, 24, 4, "outside", None),
-        (5, 24, 4, "outside", 8 << 20),
-        (6, 2, 1, "suffix", None),
-        (8, 2, 2, "lyndon", None),
+        (5, 24, 4, None),
+        (5, 24, 4, 8 << 20),
+        (6, 2, 1, None),
+        (8, 2, 2, None),
     ],
 )
-def test_high_degree_joint_search_with_warm_words(degree, dimension, jobs, order, limit):
+def test_high_degree_joint_search_with_warm_words(degree, dimension, jobs, limit):
     rng = np.random.default_rng(220731)
     paths = rng.normal(size=(2**degree + 64, 9, 2)).cumsum(axis=1)
     variation = abs(np.diff(paths, axis=1)).max(axis=2).sum(axis=1)
@@ -142,8 +127,6 @@ def test_high_degree_joint_search_with_warm_words(degree, dimension, jobs, order
     model = SigLasso(
         degree,
         abs(peaks),
-        tree_order=order,
-        terminal_bound="projected",
         initial_words=warm,
         n_jobs=jobs,
         memory_limit=limit,
@@ -154,24 +137,8 @@ def test_high_degree_joint_search_with_warm_words(degree, dimension, jobs, order
     assert np.all(np.max(abs(design.T @ (y - fitted) / len(y)), axis=0) <= abs(peaks) + 1e-8)
 
 
-@pytest.mark.parametrize(
-    "order,bound",
-    [
-        ("prefix", "projected"),
-        ("lyndon", "norm"),
-        ("lyndon", "projected"),
-        ("suffix", "primitive"),
-        ("energy", "projected"),
-        ("profile", "norm"),
-        ("forward", "norm"),
-        ("grouped", "primitive"),
-        ("outside", "projected"),
-        ("balanced", "norm"),
-        ("adaptive", "projected"),
-    ],
-)
 @pytest.mark.parametrize("loss", ["squared", "logistic", "poisson", "huber"])
-def test_signature_tree_order_dense_kkt(order, bound, loss):
+def test_signature_dense_kkt_losses_float32(loss):
     rng = np.random.default_rng(213)
     paths = rng.normal(size=(64, 8, 3)).cumsum(axis=1).astype(np.float32)
     paths[:8] = paths[:8, -1:, :] * np.linspace(0, 1, 8)[None, :, None]
@@ -187,8 +154,6 @@ def test_signature_tree_order_dense_kkt(order, bound, loss):
         4,
         alpha,
         loss=loss,
-        tree_order=order,
-        terminal_bound=bound,
         memory_limit=4 << 20,
         tol=1e-6,
         initial_words=[(2, 2, 0)],
@@ -215,26 +180,16 @@ def test_signature_tree_order_dense_kkt(order, bound, loss):
     assert abs(residual.mean()) <= 2e-6
 
 
-def test_signature_tree_arguments():
+def test_signature_search_arguments():
     x = np.ones((3, 2, 1))
     y = np.ones(3)
-    for order in ("prefix", "lyndon"):
-        model = SigLasso(2, 0.1, tree_order=order).fit(x, y)
-        assert model.stats_["terminal_bound"] == "norm"
-    with pytest.raises(ValueError, match="tree_order"):
-        SigLasso(2, 0.1, tree_order="log").fit(x, y)
-    with pytest.raises(ValueError, match="terminal_bound"):
-        SigLasso(2, 0.1, terminal_bound="exact").fit(x, y)
-    with pytest.raises(ValueError, match="ordinary signatures"):
-        SigLasso(2, 0.1, feature_type="log_products", tree_order="lyndon").fit(x, y)
-    with pytest.raises(ValueError, match="ordinary signatures"):
-        SigLasso(2, 0.1, feature_type="log_products", terminal_bound="projected").fit(x, y)
+    model = SigLasso(2, 0.1).fit(x, y)
+    assert model.stats_["engine"] == "tree"
     with pytest.raises(ValueError, match="exact_degree"):
         SigLasso(2, 0.1, feature_type="log_products", exact_degree=True).fit(x, y)
 
 
-@pytest.mark.parametrize("order", ["suffix", "energy", "profile", "forward", "outside", "adaptive"])
-def test_reordered_tree_on_wide_transformed_paths(order):
+def test_reordered_tree_on_wide_transformed_paths():
     rng = np.random.default_rng(1836)
     raw = rng.normal(size=(84, 7, 12)).cumsum(axis=1)
     raw[:, :, ::3] *= 0.04
@@ -250,8 +205,6 @@ def test_reordered_tree_on_wide_transformed_paths(order):
     model = SigLasso(
         3,
         alpha,
-        tree_order=order,
-        terminal_bound="primitive",
         lead_lag=True,
         time_aug=True,
         n_jobs=3,
@@ -269,12 +222,11 @@ def test_reordered_tree_on_wide_transformed_paths(order):
 
 
 @pytest.mark.parametrize("length", [1, 2, 3, 4])
-@pytest.mark.parametrize("order,bound", [("lyndon", "projected"), ("outside", "primitive"), ("adaptive", "norm")])
-def test_signature_tree_on_short_scalar_paths(length, order, bound):
+def test_signature_tree_on_short_scalar_paths(length):
     rng = np.random.default_rng(91)
     x = rng.normal(size=(40, length, 1)).cumsum(axis=1)
     y = rng.normal(size=len(x))
-    model = SigLasso(5, 0.03, tree_order=order, terminal_bound=bound).fit(x, y)
+    model = SigLasso(5, 0.03).fit(x, y)
     total = abs(np.diff(x[:, :, 0], axis=1)).sum(axis=1)
     delta = (x[:, -1, 0] - x[:, 0, 0]) / np.where(total, total, 1.0)
     design = delta[:, None] ** np.arange(1, 6)
@@ -284,16 +236,7 @@ def test_signature_tree_on_short_scalar_paths(length, order, bound):
     assert model.converged_ and np.max(abs(design.T @ r)) / len(y) <= 0.03 + 1e-8
 
 
-@pytest.mark.parametrize(
-    "order,bound",
-    [
-        ("adaptive", "projected"),
-        ("prefix", "norm"),
-        ("outside", "projected"),
-        ("lyndon", "primitive"),
-    ],
-)
-def test_exact_degree_matches_dense_kkt(order, bound):
+def test_exact_degree_matches_dense_kkt():
     rng = np.random.default_rng(2026)
     raw = rng.normal(size=(48, 8, 5)).cumsum(axis=1)
     variation = abs(np.diff(raw, axis=1)).max(axis=2).sum(axis=1)
@@ -312,8 +255,6 @@ def test_exact_degree_matches_dense_kkt(order, bound):
     model = SigLasso(
         degree,
         alpha,
-        tree_order=order,
-        terminal_bound=bound,
         exact_degree=True,
         n_jobs=4,
         tol=1e-9,
@@ -341,8 +282,6 @@ def test_predict_compact_channels_parallel_and_memory_limit():
     model = SigLasso(
         3,
         0.08,
-        tree_order="adaptive",
-        terminal_bound="projected",
         n_jobs=4,
         memory_limit=16 << 20,
         tol=1e-8,

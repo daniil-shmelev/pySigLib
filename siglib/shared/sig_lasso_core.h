@@ -25,97 +25,96 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace siglasso {
 
-struct Result;
-
 inline constexpr size_t max_response_batch = 10;
 
-using Word = std::vector<uint64_t>;
 using Clock = std::chrono::steady_clock;
-inline double elapsed(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
-inline size_t multiply(size_t a, size_t b) {
-    if (b && a > std::numeric_limits<size_t>::max() / b) throw std::out_of_range("sig_lasso allocation size overflow");
-    return a * b;
-}
-class NonfiniteError : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
-inline double finite(double x) {
-    if (!std::isfinite(x)) throw NonfiniteError("Nonfinite value in sig_lasso; reduce path scale or degree");
-    return x;
-}
-inline double guard(double x) { return finite(x) * (1.0 + 64 * std::numeric_limits<double>::epsilon()) + 1e-15; }
+using Word = std::vector<uint64_t>;
 
 struct WordHash {
-    size_t operator()(const Word& word) const noexcept {
-        size_t h = 0xcbf29ce484222325ULL;
-        for (auto a : word) h = (h ^ a) * 0x100000001b3ULL;
+    size_t operator()(const Word& w) const noexcept {
+        size_t h = w.size();
+        for (uint64_t a : w) h ^= std::hash<uint64_t>{}(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         return h;
     }
 };
-inline bool word_less(const Word& a, const Word& b) { return a.size() == b.size() ? a < b : a.size() < b.size(); }
 
-class BudgetExceeded : public std::bad_alloc {};
+inline bool word_less(const Word& a, const Word& b) {
+    return a.size() != b.size() ? a.size() < b.size() : a < b;
+}
+
+inline double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+struct NonfiniteError : std::runtime_error { using std::runtime_error::runtime_error; };
+
+inline double finite(double x) {
+    if (!std::isfinite(x)) throw NonfiniteError("Nonfinite value in sig_lasso");
+    return x;
+}
+
+inline double guard(double x) {
+    return std::isfinite(x) ? std::nextafter(x, std::numeric_limits<double>::infinity()) : std::numeric_limits<double>::infinity();
+}
+
+inline size_t multiply(size_t a, size_t b) {
+    if (a && b > SIZE_MAX / a) throw std::bad_alloc();
+    return a * b;
+}
+
+struct BudgetExceeded : std::bad_alloc {
+    const char* what() const noexcept override { return "sig_lasso memory_limit exceeded"; }
+};
 
 class Budget {
-    std::atomic<size_t> used_{0}, peak_{0};
-    size_t limit_;
+    const size_t limit_;
     mutable std::mutex mutex_;
+    std::atomic<size_t> used_{0}, peak_{0};
 public:
     explicit Budget(size_t limit) : limit_(limit) {}
     void acquire(size_t bytes) {
         if (!limit_) {
-            const size_t prev = used_.fetch_add(bytes, std::memory_order_relaxed);
-            if (bytes > std::numeric_limits<size_t>::max() - prev) {
-                used_.fetch_sub(bytes, std::memory_order_relaxed);
-                throw std::bad_alloc();
-            }
-            const size_t cur = prev + bytes;
-            size_t p = peak_.load(std::memory_order_relaxed);
-            while (cur > p && !peak_.compare_exchange_weak(p, cur, std::memory_order_relaxed)) {}
+            const size_t next = used_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+            size_t current = peak_.load(std::memory_order_relaxed);
+            while (next > current && !peak_.compare_exchange_weak(current, next, std::memory_order_relaxed)) {}
             return;
         }
         std::lock_guard lock(mutex_);
         const size_t u = used_.load(std::memory_order_relaxed);
         if (bytes > limit_ - u) throw BudgetExceeded();
-        if (bytes > std::numeric_limits<size_t>::max() - u) throw std::bad_alloc();
-        const size_t cur = u + bytes;
-        used_.store(cur, std::memory_order_relaxed);
-        if (cur > peak_.load(std::memory_order_relaxed)) peak_.store(cur, std::memory_order_relaxed);
+        const size_t next = u + bytes;
+        used_.store(next, std::memory_order_relaxed);
+        if (next > peak_.load(std::memory_order_relaxed)) peak_.store(next, std::memory_order_relaxed);
     }
-    void release(size_t bytes) {
-        if (!limit_) {
-            used_.fetch_sub(bytes, std::memory_order_relaxed);
-            return;
-        }
+    void release(size_t bytes) noexcept {
+        if (!limit_) { used_.fetch_sub(bytes, std::memory_order_relaxed); return; }
         std::lock_guard lock(mutex_);
         used_.store(used_.load(std::memory_order_relaxed) - bytes, std::memory_order_relaxed);
     }
-    size_t peak() const {
+    size_t peak() const noexcept {
         if (!limit_) return peak_.load(std::memory_order_relaxed);
         std::lock_guard lock(mutex_);
         return peak_.load(std::memory_order_relaxed);
     }
-    size_t available() const {
-        if (!limit_) return std::numeric_limits<size_t>::max() - used_.load(std::memory_order_relaxed);
+    size_t available() const noexcept {
+        if (!limit_) return SIZE_MAX;
         std::lock_guard lock(mutex_);
-        return limit_ - used_.load(std::memory_order_relaxed);
+        const size_t u = used_.load(std::memory_order_relaxed);
+        return u >= limit_ ? 0 : limit_ - u;
     }
-    std::shared_ptr<void> reserve(size_t bytes, const std::shared_ptr<Budget>& owner) {
+    std::shared_ptr<void> reserve(size_t bytes, const std::shared_ptr<Budget>& self) {
         acquire(bytes);
-        return std::shared_ptr<void>(this, [owner, bytes](void*) { owner->release(bytes); });
+        return std::shared_ptr<void>(nullptr, [self, bytes](void*) { self->release(bytes); });
     }
 };
 
@@ -135,8 +134,9 @@ struct FloatArray {
 
 struct Channel {
     Array values;
-    size_t dimension; // Stride between successive time slices, in sample vectors.
+    size_t dimension = 1;
 };
+
 struct Column {
     Word word;
     Array values;
@@ -147,95 +147,67 @@ struct Column {
 
 struct Node {
     Word word;
-    Array coefficients, moment_norms, integrals, values, linear_integrals, tt_state, term_stats;
+    Array coefficients, integrals, values, linear_integrals, tt_state, term_stats;
     FloatArray moments, moment_l2;
     std::shared_ptr<void> metadata;
     bool implicit_linear = false;
+    bool tiled_integrals = false;
 };
-using NodePtr = std::shared_ptr<Node>;
-// A finite suffix tied with a periodic ceiling is admitted. At a floor
-// it must already have exceeded the periodic word at some letter.
-struct PeriodicWord {
-    size_t start = 0, length = 0;
-    uint64_t letter(const Word& prefix, size_t offset = 0) const {
-        return prefix[start + (prefix.size() - start + offset) % length];
-    }
-};
-struct FactorRange {
-    PeriodicWord floor, ceiling;
-    FactorRange after(const Word& prefix, uint64_t a) const {
-        return {floor.length && a == floor.letter(prefix) ? floor : PeriodicWord{},
-                ceiling.length && a == ceiling.letter(prefix) ? ceiling : PeriodicWord{}};
-    }
-};
-struct Probe { NodePtr node; uint64_t low, high; size_t block = 0; FactorRange range{}; };
 
-// Duval's last factor. For a non-Lyndon word its factor-tree descendants
-// append a decreasing list of factors bounded above by this factor.
-inline PeriodicWord last_factor(const Word& w) {
-    size_t i = 0, start = 0;
-    while (i < w.size()) {
-        size_t j = i + 1, k = i;
-        while (j < w.size() && w[k] <= w[j]) {
-            k = w[k] == w[j] ? k + 1 : i;
-            ++j;
-        }
-        const size_t period = j - k;
-        do { start = i; i += period; } while (i <= k);
-    }
-    return {start, w.size() - start};
-}
-// Depth-first evaluation of selected words retains just the common prefix.
-// A leaf needs its endpoint only; its segment polynomial can be discarded.
-template<class Ptr, class Child>
-Ptr selected_prefix(std::vector<Ptr>& path, const Ptr& root, const Word& word, bool extendible, Child child) {
-    size_t common = 0;
-    while (common < path.size() && common < word.size() && path[common]->word.back() == word[common]) ++common;
-    path.resize(common);
-    Ptr node = common ? path.back() : root;
-    for (size_t j = common; j < word.size(); ++j) {
-        const bool keep = j + 1 < word.size() || extendible;
-        node = child(node, word[j], keep);
-        if (keep) path.push_back(node);
-    }
-    return node;
-}
-struct QuantizedColumn {
-    std::vector<int16_t> samples;
-    std::shared_ptr<void> storage;
-    double offset = 0., unit = 0., error = 0.;
+using NodePtr = std::shared_ptr<Node>;
+
+struct Probe {
+    NodePtr node;
+    size_t low = 0, high = 0, block = 0;
 };
+
+template<class StatePtr, class Extend>
+inline StatePtr selected_prefix(std::vector<StatePtr>& path, const StatePtr& root,
+                                const Word& word, bool extendible, Extend extend) {
+    size_t common = 0;
+    while (common < path.size() && common < word.size() && path[common]->word[common] == word[common]) ++common;
+    path.resize(common);
+    StatePtr state = common ? path.back() : root;
+    for (size_t j = common; j < word.size(); ++j) {
+        const bool keep = extendible || j + 1 < word.size();
+        state = extend(state, word[j], keep);
+        if (keep) path.push_back(state);
+    }
+    return state;
+}
+
 struct Candidate {
     Word word;
+    double score = 0;
     Array values;
-    double score;
-    std::shared_ptr<const QuantizedColumn> proposal;
 };
+
 inline bool better(const Candidate& a, const Candidate& b) {
-    return a.score == b.score ? word_less(a.word, b.word) : a.score > b.score;
+    return a.score != b.score ? a.score > b.score : word_less(a.word, b.word);
 }
-// Keep a bounded heap. A borrowed scratch column only needs copying if it qualifies.
-template<class Store>
-inline bool retain_candidate(std::vector<Candidate>& heap, size_t capacity, const Word& word, double score, Store store) {
+
+template<class Values>
+inline bool shortlist(std::vector<Candidate>& heap, size_t capacity, const Word& word, double score, Values values) {
     if (!capacity) return false;
     if (heap.size() == capacity) {
-        const auto& last = heap.front();
-        if (score < last.score || (score == last.score && !word_less(word, last.word))) return false;
+        if (!better(Candidate{word, score, {}}, heap.front())) return false;
         std::pop_heap(heap.begin(), heap.end(), better);
-        heap.pop_back();
+        auto& slot = heap.back();
+        slot.word = word;
+        slot.score = score;
+        slot.values = values();
+        std::push_heap(heap.begin(), heap.end(), better);
+        return true;
     }
-    heap.push_back({word, {}, score, {}});
-    store(heap.back());
+    heap.push_back({word, score, values()});
     std::push_heap(heap.begin(), heap.end(), better);
     return true;
 }
-template<class Values>
-inline bool shortlist(std::vector<Candidate>& heap, size_t capacity, const Word& word, double score, Values values) {
-    return retain_candidate(heap, capacity, word, score, [&](Candidate& candidate) { candidate.values = values(); });
-}
+
 struct SearchResult { std::vector<Candidate> candidates; double omitted = 0; };
 
-using ActiveWords = std::unordered_map<Word, size_t, WordHash>;
+using ActiveWords = std::unordered_set<Word, WordHash>;
+
 // The restricted solvers suspend only at an inactive-coordinate search. The
 // referenced residual and active set stay alive in the suspended target.
 struct Separation {
@@ -245,8 +217,6 @@ struct Separation {
     size_t capacity;
     SearchResult found;
     double seconds = 0.;
-    // A nonempty shortlist can advance this fit. A final or iteration-limited
-    // request instead needs a bound over the entire requested dictionary.
     bool allow_lower_degree = false;
     bool deferred_lower = false;
     double lower_omitted = 0.;
@@ -258,6 +228,7 @@ public:
     virtual double feature_cap() const { return std::numeric_limits<double>::infinity(); }
     virtual size_t response_batch() const { return 1; }
     virtual bool lower_degree_active() const { return false; }
+    virtual void upgrade_degree(size_t) {}
     virtual void flush_lower_degree(const std::vector<Separation*>& queries) { query_batch(queries); }
     virtual void query_batch(const std::vector<Separation*>& queries) {
         for (auto* q : queries) q->found = query(q->residual, q->threshold, q->active, q->capacity);
@@ -271,9 +242,6 @@ public:
     virtual SearchResult query(const Array&, double threshold, const ActiveWords&, size_t capacity) = 0;
 };
 
-enum class SignatureOrder : uint32_t { prefix, lyndon, suffix, energy, profile, forward, grouped, outside, balanced, adaptive };
-enum class TerminalBound : uint32_t { norm, projected, primitive };
-
 struct SearchOptions : SigLassoOptions {
     bool selected_only;
     bool accelerate_solver;
@@ -281,16 +249,13 @@ struct SearchOptions : SigLassoOptions {
     bool exact_degree = false;
     size_t response_batch_size = 1;
     size_t subtree_workers = 1;
-    SignatureOrder order = SignatureOrder::prefix;
-    TerminalBound terminal = TerminalBound::norm;
-    bool grouped_terminals() const {
-        return terminal != TerminalBound::norm || (order != SignatureOrder::prefix && order != SignatureOrder::suffix);
-    }
 
     explicit SearchOptions(const SigLassoOptions& o, bool predict = false)
         : SigLassoOptions(o), selected_only(predict),
           accelerate_solver(!predict && !(o.degree == 1 && o.memory_limit)) {}
 };
+
+struct Result;
 
 class Backend {
 public:
@@ -302,13 +267,13 @@ public:
     std::atomic<double>* shared_cutoff = nullptr;
     std::function<bool(const Word&, const double*)> visit_column;
     std::vector<Array> batch_absolute, batch_ratios, batch_signed;
-    Array increments, variation, after, total_variation, alphabet_ratios;
+    Array increments, total_variation;
     std::vector<std::pair<size_t, size_t>> alphabet;
-    const size_t* letter_order = nullptr;
-    size_t letter(size_t rank) const { return letter_order ? letter_order[rank] : rank; }
     std::shared_ptr<void> metadata;
     std::vector<double> weights;
+
     double column_scale(size_t degree) const { return options.lyndon_products ? 1. : weights[degree]; }
+
     explicit Backend(const SearchOptions& o, std::shared_ptr<Budget> shared_budget = {}, bool is_worker = false)
         : options(o), budget(shared_budget ? std::move(shared_budget) : std::make_shared<Budget>(o.memory_limit)),
           highest_degree_only(o.exact_degree) {
@@ -324,8 +289,8 @@ public:
     virtual void copy(const double*, double*, size_t) = 0;
     virtual double dot(const double*, const double*, size_t) = 0;
     virtual double gram_dot(const double*, const double*, size_t) = 0;
-    virtual double quantized_dot(const int16_t* a, const double* b, size_t n) {
-        double s = 0.; for (size_t i = 0; i < n; ++i) s += a[i] * b[i]; return s;
+    virtual void bound_dots_multi(const double* a, const double* const* bs, size_t k, size_t n, double* out) {
+        for (size_t t = 0; t < k; ++t) out[t] = bound_dot(a, bs[t], n);
     }
     virtual void mul_arrays(const double* a, const double* b, double* out, size_t n) {
         for (size_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
@@ -342,6 +307,7 @@ public:
     virtual Channel channel(size_t a) {
         return {{increments.size ? increments.data + a * (options.length - 1) * options.samples : increments.data, 0, increments.owner}, 1};
     }
+    virtual const double* channel_endpoints(size_t) const { return nullptr; }
     virtual std::unique_ptr<Backend> terminal_worker() = 0;
     virtual double bound_dot(const double*, const double*, size_t) = 0;
     virtual double bound_dot(const float*, const double*, size_t) = 0;
@@ -359,6 +325,10 @@ public:
     virtual Array response(size_t target) = 0;
     virtual void export_result(const Result&, const SigLassoOutput&) = 0;
     virtual bool parallel_search(const NodePtr&, const Array&, double, const ActiveWords&, size_t, SearchResult&) = 0;
+    virtual Word to_external_word(const Word& w) const { return w; }
+    virtual Word to_internal_word(const Word& w) const { return w; }
+    virtual bool has_channel_permutation() const { return false; }
+
     std::shared_ptr<void> account(size_t bytes) {
         return budget->reserve(bytes, budget);
     }
@@ -458,80 +428,33 @@ public:
         prediction_path_.clear();
         SearchResult result;
         if (!b_.parallel_search(root_, residual, alpha, active, capacity, result))
-            result = query_block(residual, alpha, active, capacity, 0);
+            result = query_block(residual, alpha, active, capacity, 0, b_.options.dimension, 0);
         ++b_.stats.search_passes;
         return result;
     }
 
-    SearchResult query_block(const Array& residual, double alpha, const ActiveWords& active, size_t capacity, size_t block) {
-        const auto [low, high] = b_.alphabet[block];
+    SearchResult query_block(const Array& residual, double alpha, const ActiveWords& active,
+                             size_t capacity, size_t low, size_t high, size_t block) {
         return query_probe(residual, alpha, active, capacity, {root_, low, high, block});
     }
 
-    SearchResult query_probe(const Array& residual, double alpha, const ActiveWords& active, size_t capacity, Probe initial) {
-        if (b_.options.order == SignatureOrder::lyndon) return traverse<true>(residual, alpha, active, capacity, std::move(initial));
-        return traverse<false>(residual, alpha, active, capacity, std::move(initial));
-    }
-private:
-    void factor_groups(std::vector<Probe>& stack, const NodePtr& node, FactorRange range, size_t remaining) {
-        const auto& w = node->word;
-        const auto dimension = b_.options.dimension;
-        const auto push = [&](FactorRange part) { stack.push_back({node, 0, dimension, 0, part}); };
-        if (range.floor.length) { push(range); return; }
-        const auto cut = last_factor(w);
-        // Compare the two ceilings only through the truncation degree.
-        for (size_t j = 0; j < remaining; ++j) {
-            const auto a = cut.letter(w, j);
-            const auto b = range.ceiling.length ? range.ceiling.letter(w, j) : dimension - 1;
-            if (a > b) break;
-            if (a < b) {
-                const FactorRange inside{{}, cut}, outside{cut, range.ceiling};
-                if (cut.start) { push(outside); push(inside); }
-                else { push(inside); push(outside); }
-                return;
-            }
-        }
-        push(range);
-    }
-    template<bool Factor>
-    SearchResult traverse(const Array& residual, double alpha, const ActiveWords& active, size_t capacity, Probe initial) {
-        SearchResult result;
+    SearchResult query_probe(const Array& residual, double alpha, const ActiveWords& active,
+                             size_t capacity, Probe initial) {
         b_.begin_query(residual);
+        SearchResult result;
         std::vector<Probe> stack;
+        stack.reserve(64);
         stack.push_back(std::move(initial));
         while (!stack.empty()) {
             Probe task = std::move(stack.back());
             stack.pop_back();
             const size_t levels = b_.search_degree() - task.node->word.size();
-            if constexpr (Factor) {
-                const auto& w = task.node->word;
-                const auto& range = task.range;
-                const auto lo = range.floor.length ? range.floor.letter(w) : 0;
-                const auto hi = range.ceiling.length ? range.ceiling.letter(w) + 1 : b_.options.dimension;
-                if (task.high <= lo || task.low >= hi) continue;
-                if (levels <= 2) {
-                    task.low = std::max(task.low, lo);
-                    task.high = std::min(task.high, hi);
-                    b_.terminal_query(task, residual, alpha, active, capacity, result);
-                    continue;
-                }
-                // Use the smallest dyadic blocks covering the admissible first
-                // letters, so their precomputed panel and norm maxima apply.
-                if (task.low < lo || task.high > hi) {
-                    const auto mid = task.low + (task.high - task.low) / 2;
-                    if (mid < hi) stack.push_back({task.node, mid, task.high, task.block + 2 * (mid - task.low), range});
-                    if (mid > lo) stack.push_back({task.node, task.low, mid, task.block + 1, range});
-                    continue;
-                }
-            }
             if (levels <= 2) {
                 b_.terminal_query(task, residual, alpha, active, capacity, result);
                 continue;
             }
-
-            double threshold = alpha;
-            if (capacity && result.candidates.size() == capacity)
-                threshold = std::max(alpha, result.candidates.front().score);
+            double threshold = capacity && result.candidates.size() == capacity
+                ? std::max(alpha, result.candidates.front().score) : alpha;
             if (b_.shared_cutoff) {
                 const double shared = b_.shared_cutoff->load(std::memory_order_relaxed);
                 if (shared > threshold) threshold = shared;
@@ -546,22 +469,20 @@ private:
             }
             if (task.high - task.low > 1) {
                 const size_t mid = task.low + (task.high - task.low) / 2;
-                stack.push_back({task.node, mid, task.high, task.block + 2 * (mid - task.low), task.range});
-                stack.push_back({task.node, task.low, mid, task.block + 1, task.range});
+                stack.push_back({task.node, mid, task.high, task.block + 2 * (mid - task.low)});
+                stack.push_back({task.node, task.low, mid, task.block + 1});
                 continue;
             }
             NodePtr node;
             if (levels == 3) node = b_.terminal_child(task);
             else {
-                node = b_.child(task.node, b_.letter(task.low));
+                node = b_.child(task.node, task.low);
                 b_.moments(*node);
             }
             ++b_.stats.cache_misses;
             ++b_.stats.constructed;
             ++b_.stats.evaluated;
-            FactorRange range;
-            if constexpr (Factor) range = task.range.after(task.node->word, task.low);
-            if ((!Factor || !range.floor.length) && (!b_.highest_degree_only || node->word.size() == b_.options.degree) &&
+            if ((!b_.highest_degree_only || node->word.size() == b_.options.degree) &&
                 (active.empty() || !active.count(node->word))) {
                 if (b_.visit_column) b_.visit_column(node->word, node->values.data);
                 else {
@@ -577,11 +498,7 @@ private:
                     }
                 }
             }
-            if constexpr (Factor) {
-                const size_t remaining = b_.search_degree() - node->word.size();
-                if (levels == 3 && remaining) stack.push_back({node, 0, b_.options.dimension, 0, range});
-                else if (remaining) factor_groups(stack, node, range, remaining);
-            } else stack.push_back({node, 0, b_.options.dimension, 0});
+            stack.push_back({std::move(node), 0, b_.options.dimension, 0});
         }
         std::sort(result.candidates.begin(), result.candidates.end(), better);
         return result;

@@ -113,16 +113,15 @@ def reference_score(y, eta, loss):
 
 
 @pytest.mark.parametrize(
-    "feature_type,order,intercept",
+    "feature_type,intercept",
     [
-        ("sig", "prefix", True),
-        ("sig", "suffix", False),
-        ("sig", "outside", True),
-        ("log_products", "prefix", True),
+        ("sig", True),
+        ("sig", False),
+        ("log_products", True),
     ],
 )
 @pytest.mark.parametrize("rule", ["min", "one_se"])
-def test_cv_matches_independent_dense_solutions(feature_type, order, intercept, rule):
+def test_cv_matches_independent_dense_solutions(feature_type, intercept, rule):
     rng = np.random.default_rng(725)
     paths = rng.normal(size=(97, 7, 2)).cumsum(axis=1)
     words, design = dense_features(paths, 3, feature_type == "log_products")
@@ -135,7 +134,6 @@ def test_cv_matches_independent_dense_solutions(feature_type, order, intercept, 
         feature_type=feature_type,
         alpha_grid=penalties,
         cv=ids,
-        tree_order=order,
         fit_intercept=intercept,
         tol=1e-10,
         selection_rule=rule,
@@ -429,8 +427,6 @@ def test_budgeted_grid_visits_each_penalty_once():
             lead_lag=False,
             end_time=1.0,
             n_jobs=4,
-            tree_order="outside",
-            terminal_bound="projected",
             visit=visit,
             relative=True,
         )
@@ -553,8 +549,6 @@ def test_sig_lasso_path_modes_and_exact_kkt(relative, exact_degree):
         relative=relative,
         min_words=2,
         max_words=30,
-        tree_order="adaptive",
-        terminal_bound="projected",
         exact_degree=exact_degree,
         n_jobs=4,
         tol=1e-8,

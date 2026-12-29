@@ -15,11 +15,10 @@
 
 // Included inside each target namespace.
 
-void log_polynomial_(const double*, const double*, double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-void log_child_integrals_(const double*, const double*, double*, double*, size_t, size_t, size_t, size_t, size_t, size_t);
-void log_terminal_integrals_(const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-void log_terminal_products_(const double*, const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-void log_terminal_values_(const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+void log_polynomial_(const double*, const double*, double*, double*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+void log_child_integrals_(const double*, const double*, double*, double*, double*, size_t, size_t, size_t, size_t, size_t);
+void log_terminal_products_(const double*, const double*, const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t);
+void log_terminal_values_(const double*, const double*, double*, uint64_t, uint64_t, uint64_t, uint64_t);
 
 template<typename T>
 void sig_working_set_(const T*, const T*, const double*, const uint64_t*, const uint64_t*, uint64_t, uint32_t, const SigLassoOptions*, SigLassoAllocator, void*);
