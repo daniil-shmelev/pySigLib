@@ -464,6 +464,37 @@ CUDA_AVAILABLE = pysiglib.BUILT_WITH_CUDA and torch.cuda.is_available()
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
+@pytest.mark.parametrize("length,exact,limit", [(11, False, 512 << 20), (11, True, 8 << 20), (20, False, None)])
+def test_cuda_high_degree_dense_certificate(length, exact, limit):
+    degree = 7
+    rng = np.random.default_rng(1721)
+    paths = rng.normal(size=(163, length, 2)).cumsum(axis=1)
+    variation = abs(np.diff(paths, axis=1)).max(axis=2).sum(axis=1)
+    words = [w for k in range(1, degree + 1) for w in product(range(2), repeat=k)]
+    design = pysiglib.sig(paths / variation[:, None, None], degree) * [factorial(len(w)) for w in words]
+
+    # Choose a residual orthogonal to every lower degree and activate a highest-degree word.
+    lower = np.column_stack((np.ones(len(paths)), design[:, :-2**degree]))
+    basis, _ = np.linalg.qr(lower)
+    residual = rng.normal(size=len(paths))
+    residual -= basis @ (basis.T @ residual)
+    cor = design.T @ residual / len(paths)
+    col = abs(cor).argmax()
+    assert len(words[col]) == degree
+    alpha = abs(cor[col])
+    y = residual + design[:, col] * np.sign(cor[col])
+
+    x_gpu = torch.from_numpy(paths).cuda()
+    model = SigLasso(degree, alpha, exact_degree=exact, memory_limit=limit).fit(x_gpu, torch.from_numpy(y).cuda())
+    fitted = model.predict(x_gpu).cpu().numpy()
+    assert bool(model.converged_) and model.words_ == [words[col]]
+    np.testing.assert_allclose(fitted, y - residual, atol=2e-8)
+    assert abs(design.T @ (y - fitted) / len(y)).max() <= alpha + 1e-8
+    if limit:
+        assert model.stats_["peak_bytes"] <= limit
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
 @pytest.mark.parametrize("loss", ["squared", "logistic", "poisson", "huber"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_cuda_parity_across_losses_and_dtypes(loss, dtype):

@@ -121,11 +121,26 @@ struct PinnedDeleter {
 
 struct ScratchPool {
     cudaStream_t stream = nullptr;
+    cudaMemPool_t private_pool = nullptr;
     bool async = false;
     bool enabled = false;
     size_t cached_bytes = 0;
     static constexpr size_t kMaxCachedBytes = 512ull << 20;
     std::vector<std::pair<size_t, void*>> free_list;
+
+    void retain_workspace(int device, uint64_t threshold) {
+        cudaMemPoolProps props{};
+        props.allocType = cudaMemAllocationTypePinned;
+        props.location.type = cudaMemLocationTypeDevice;
+        props.location.id = device;
+        CUDA_CHECK(cudaMemPoolCreate(&private_pool, &props));
+        CUDA_CHECK(cudaMemPoolSetAttribute(private_pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+    }
+
+    cudaError_t allocate(void** ptr, size_t bytes) const {
+        if (private_pool) return cudaMallocFromPoolAsync(ptr, bytes, private_pool, stream);
+        return async ? cudaMallocAsync(ptr, bytes, stream) : cudaMalloc(ptr, bytes);
+    }
 
     void* acquire_cached(size_t need, size_t& out_cap) noexcept {
         if (!enabled || free_list.empty()) return nullptr;
@@ -174,13 +189,15 @@ struct ScratchPool {
         cached_bytes = 0;
     }
 
-    ~ScratchPool() { trim(); }
+    ~ScratchPool() {
+        trim();
+        if (private_pool) (void)cudaMemPoolDestroy(private_pool);
+    }
 };
 
 class LassoCUDA final : public siglasso::Backend {
     cudaStream_t stream_ = nullptr;
     int device_ = 0;
-    bool use_async_pool_ = false;
     std::shared_ptr<ScratchPool> pool_;
     uint64_t n_pad_ = 0;
     bool terminal_only_ = false;
@@ -211,7 +228,7 @@ class LassoCUDA final : public siglasso::Backend {
     DevBuf<float> d_root_moments_;    // [root_planes, n_panels, n_pad]
     DevBuf<float> d_root_l2_;         // [root_planes, n_pad]
     DevBuf<double> d_weights_;        // [degree + 1]
-    DevBuf<double> d_inv_weights_;    // [degree + 1]
+    DevBuf<double> d_inv_weights_;    // [degree + 1], followed by pairs of terminal basis weights
     size_t root_planes_ = 0;
     size_t n_groups_ = 0;
     bool use_groups_ = false;
@@ -239,15 +256,11 @@ public:
         size_t cap = alloc_bytes;
         void* p = pool_->acquire_cached(alloc_bytes, cap);
         if (!p) {
-            cudaError_t err = use_async_pool_
-                ? cudaMallocAsync(&p, alloc_bytes, stream_)
-                : cudaMalloc(&p, alloc_bytes);
+            cudaError_t err = pool_->allocate(&p, alloc_bytes);
             if (err == cudaErrorMemoryAllocation && pool_->cached_bytes > 0) {
                 (void)cudaGetLastError();
                 pool_->trim();
-                err = use_async_pool_
-                    ? cudaMallocAsync(&p, alloc_bytes, stream_)
-                    : cudaMalloc(&p, alloc_bytes);
+                err = pool_->allocate(&p, alloc_bytes);
             }
             if (err != cudaSuccess) {
                 budget->release(bytes);
@@ -271,6 +284,12 @@ public:
 
     size_t panel_width() const {
         const size_t l = options.length - 1;
+        if (options.degree >= 5 && l > 1 && l <= 16) {
+            // Finer bounds on short paths. Budget for leaf/group panels and one prefix per depth.
+            const size_t rows = options.dimension + options.degree * (options.degree + 1) / 2;
+            if (!options.memory_limit || (n_pad_ && rows <= options.memory_limit / 16 / sizeof(float) / n_pad_ / l))
+                return 1;
+        }
         return !options.memory_limit && options.degree >= 3 && options.dimension <= 128 && l <= 32 ? 4 : 6;
     }
 
@@ -302,11 +321,13 @@ public:
               std::shared_ptr<siglasso::Budget> bdg = {})
         : Backend(o, std::move(bdg)), stream_(cusig_active_stream()), n_pad_(pad32(o.samples)) {
         CUDA_CHECK(cudaGetDevice(&device_));
-        use_async_pool_ = cuda_device_supports_memory_pools(device_);
         pool_ = std::make_shared<ScratchPool>();
         pool_->stream = stream_;
-        pool_->async = use_async_pool_;
+        pool_->async = cuda_device_supports_memory_pools(device_);
         pool_->enabled = (o.memory_limit == 0);
+        // Reuse pages across frontier synchronisations without changing the caller's pool.
+        if (pool_->async && d_y && o.degree >= 5 && o.memory_limit >= (256ull << 20))
+            pool_->retain_workspace(device_, std::min<size_t>(o.memory_limit / 2, 2ull << 30));
         terminal_only_ = (d_y != nullptr) && o.degree <= 2;
         PinnedScratch* p_raw = nullptr;
         CUDA_CHECK(cudaHostAlloc(&p_raw, sizeof(PinnedScratch), cudaHostAllocDefault));
@@ -315,6 +336,12 @@ public:
         // Upload factorial weights and reciprocals to device
         std::vector<double> inv_w(o.degree + 1, 1.0);
         for (size_t k = 1; k <= o.degree; ++k) inv_w[k] = 1.0 / weights[k];
+        // The last internal prefix has depth at most degree - 3.
+        for (size_t a = 1; a + 3 <= o.degree; ++a) {
+            const double sc = inv_w[a + 1];
+            inv_w.push_back(sc / static_cast<double>(a + 2));
+            inv_w.push_back(sc / static_cast<double>(a + 3));
+        }
         d_weights_ = alloc_dev<double>(weights.size());
         d_inv_weights_ = alloc_dev<double>(inv_w.size());
         CUDA_CHECK(cudaMemcpyAsync(d_weights_.get(), weights.data(), weights.size() * sizeof(double), cudaMemcpyHostToDevice, stream_));
@@ -1608,10 +1635,17 @@ public:
         const bool need_q1 = !highest_degree_only && (q_begin == 1);
 
         // Compute bounded chunk size for internal children
-        const size_t child_bytes = ((2 + ck) * l + 1) * n_pad_ * sizeof(double)
+        const bool terminal_parent = ck + 1 == term_depth;
+        const size_t child_bytes = ((terminal_parent ? 3 : 2 + ck) * l + 1) * n_pad_ * sizeof(double)
             + n_planes * (n_panels + 1) * n_pad_ * sizeof(float);
         size_t max_bytes = 64ull << 20;
-        if (options.memory_limit) max_bytes = std::min(max_bytes, budget->available() / 4);
+        if (options.memory_limit) {
+            const size_t available = budget->available();
+            // Amortise host synchronisation near the leaves without growing every DFS frame.
+            if (sdeg >= 5 && ck + 2 >= term_depth)
+                max_bytes = std::clamp<size_t>(available / 12, max_bytes, 256ull << 20);
+            max_bytes = std::min(max_bytes, available / 4);
+        }
         const size_t c_cap = std::clamp<size_t>(child_bytes ? (max_bytes / child_bytes) : 128, 1, 128);
 
         const double q1_scale = weights[ck + 1] / static_cast<double>(n);
@@ -1635,31 +1669,49 @@ public:
             auto d_ch = alloc_dev<PairU32>(cnt);
             CUDA_CHECK(cudaMemcpyAsync(d_ch.get(), pending_children.data() + c0, cnt * sizeof(PairU32), cudaMemcpyHostToDevice, stream_));
 
+            const size_t segment_elems = siglasso::multiply(siglasso::multiply(cnt, l), n_pad_);
             child_lvl.val_d = alloc_dev<double>(siglasso::multiply(cnt, n_pad_));
-            child_lvl.coeff_d = alloc_dev<double>(siglasso::multiply(siglasso::multiply(cnt, l), n_pad_));
-            child_lvl.tt_d = alloc_dev<double>(siglasso::multiply(siglasso::multiply(cnt * ck, l), n_pad_));
-            child_lvl.integrals_d = alloc_dev<double>(siglasso::multiply(siglasso::multiply(cnt, l), n_pad_));
+            child_lvl.integrals_d = alloc_dev<double>(segment_elems);
             child_lvl.moments_f = alloc_dev<float>(siglasso::multiply(siglasso::multiply(cnt * n_planes, n_panels), n_pad_));
             child_lvl.moment_l2_f = alloc_dev<float>(siglasso::multiply(cnt * n_planes, n_pad_));
 
+            DevBuf<double> d_bI, d_bJ;
             dim3 grid_exp(ceil_div_u32(n_pad_, kBlockSize), static_cast<unsigned int>(cnt));
-            expand_internal_children_kernel<<<grid_exp, kBlockSize, 0, stream_>>>(
-                d_inc_d_.get(),
-                parent_level ? parent_level->coeff_d.get() : nullptr,
-                parent_level ? parent_level->tt_d.get() : nullptr,
-                parent_level ? parent_level->integrals_d.get() : nullptr,
-                d_ch.get(), d_inv_weights_.get(),
-                child_lvl.val_d.get(), child_lvl.coeff_d.get(), child_lvl.tt_d.get(), child_lvl.integrals_d.get(),
-                need_q1 ? child_lvl.moments_f.get() : nullptr,
-                need_q1 ? child_lvl.moment_l2_f.get() : nullptr,
-                cnt, parent_depth, n, n_pad_, l, n_planes, pw, n_panels,
-                q1_scale, eps_k1, l2_pad, tiny);
+            if (terminal_parent) {
+                d_bI = alloc_dev<double>(segment_elems);
+                d_bJ = alloc_dev<double>(segment_elems);
+                expand_terminal_parents_kernel<<<grid_exp, kBlockSize, 0, stream_>>>(
+                    d_inc_d_.get(),
+                    parent_level ? parent_level->coeff_d.get() : nullptr,
+                    parent_level ? parent_level->tt_d.get() : nullptr,
+                    parent_level ? parent_level->integrals_d.get() : nullptr,
+                    d_ch.get(), d_inv_weights_.get(), d_tt_suffix_.get(),
+                    child_lvl.val_d.get(), child_lvl.integrals_d.get(), d_bI.get(), d_bJ.get(),
+                    child_lvl.moments_f.get(), child_lvl.moment_l2_f.get(),
+                    parent_depth, n, n_pad_, l, m, n_planes, pw, n_panels,
+                    q1_scale, weights[ck + 2] / static_cast<double>(n), weights[ck + 3] / static_cast<double>(n),
+                    eps_k1, l2_pad, tiny);
+            } else {
+                child_lvl.coeff_d = alloc_dev<double>(segment_elems);
+                child_lvl.tt_d = alloc_dev<double>(siglasso::multiply(ck, segment_elems));
+                expand_internal_children_kernel<<<grid_exp, kBlockSize, 0, stream_>>>(
+                    d_inc_d_.get(),
+                    parent_level ? parent_level->coeff_d.get() : nullptr,
+                    parent_level ? parent_level->tt_d.get() : nullptr,
+                    parent_level ? parent_level->integrals_d.get() : nullptr,
+                    d_ch.get(), d_inv_weights_.get(),
+                    child_lvl.val_d.get(), child_lvl.coeff_d.get(), child_lvl.tt_d.get(), child_lvl.integrals_d.get(),
+                    need_q1 ? child_lvl.moments_f.get() : nullptr,
+                    need_q1 ? child_lvl.moment_l2_f.get() : nullptr,
+                    cnt, parent_depth, n, n_pad_, l, n_planes, pw, n_panels,
+                    q1_scale, eps_k1, l2_pad, tiny);
+            }
             check_cuda_kernel_launch();
             stats.constructed += cnt;
             stats.evaluated += cnt;
 
             const size_t p_start = need_q1 ? 1 : 0;
-            if (p_start < n_planes) {
+            if (!terminal_parent && p_start < n_planes) {
                 const size_t n_todo = n_planes - p_start;
                 dim3 grid_mom(ceil_div_u32(n_pad_, kBlockSize), static_cast<unsigned int>(cnt * n_todo));
                 compute_internal_tt_moments_kernel<<<grid_mom, kBlockSize, 0, stream_>>>(
@@ -1699,19 +1751,7 @@ public:
             child_lvl.moment_l2_f = {};
             if (surv_next.empty()) continue;
 
-            if (ck + 1 == term_depth) {
-                // Precompute child_basis (bI, bJ) for child_lvl once, then launch terminal 2-level batches!
-                auto d_bI = alloc_dev<double>(siglasso::multiply(siglasso::multiply(cnt, l), n_pad_));
-                auto d_bJ = alloc_dev<double>(siglasso::multiply(siglasso::multiply(cnt, l), n_pad_));
-                dim3 grid_cb(ceil_div_u32(n_pad_, kBlockSize), static_cast<unsigned int>(cnt));
-                compute_child_basis_kernel<<<grid_cb, kBlockSize, 0, stream_>>>(
-                    child_lvl.coeff_d.get(), child_lvl.tt_d.get(), d_inv_weights_.get(),
-                    d_bI.get(), d_bJ.get(), cnt, ck, n, n_pad_, l);
-                check_cuda_kernel_launch();
-                // coeff_d and tt_d are no longer needed once bI and bJ are built!
-                child_lvl.coeff_d = {};
-                child_lvl.tt_d = {};
-
+            if (terminal_parent) {
                 dispatch_terminal_batches(qctx, term_depth, &child_lvl, &d_bI, &d_bJ, surv_next);
             } else {
                 dfs_internal_wavefront(qctx, ck, term_depth, &child_lvl, surv_next);

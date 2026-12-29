@@ -1037,36 +1037,107 @@ __global__ void compute_internal_tt_moments_kernel(
 // Terminal-2-Level Pipeline Kernels (float4 + Pure FP32 + GEMM Contraction!)
 // =========================================================================
 
-__global__ void compute_child_basis_kernel(
+// At depth sdeg - 3 only the terminal basis and the last three bounds are needed.
+// Consume each coefficient immediately instead of writing and rereading the whole tensor.
+__global__ void expand_terminal_parents_kernel(
+    const double* __restrict__ inc_d,
     const double* __restrict__ parent_coeff_d,
     const double* __restrict__ parent_tt_d,
+    const double* __restrict__ parent_integrals_d,
+    const PairU32* __restrict__ children,
     const double* __restrict__ inv_weights,
+    const float* __restrict__ tt_suffix,
+    double* __restrict__ child_val_d,
+    double* __restrict__ child_integrals_d,
     double* __restrict__ bI_d,
     double* __restrict__ bJ_d,
-    uint64_t p_count, uint64_t k_parent, uint64_t n, uint64_t n_pad, uint64_t l
+    float* __restrict__ moments_f,
+    float* __restrict__ l2_f,
+    uint64_t k, uint64_t n, uint64_t n_pad, uint64_t l, uint64_t m,
+    uint64_t n_planes, uint64_t pw, uint64_t n_panels,
+    double scale1, double scale2, double scale3, double eps_k1, double l2_pad, double tiny
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t p = blockIdx.y;
-    if (i >= n_pad || p >= p_count) return;
+    const uint64_t c = blockIdx.y;
+    if (i >= n_pad) return;
     if (i >= n) {
+        child_val_d[c * n_pad + i] = 0.0;
         for (uint64_t j = 0; j < l; ++j) {
-            bI_d[(p * l + j) * n_pad + i] = 0.0;
-            if (bJ_d) bJ_d[(p * l + j) * n_pad + i] = 0.0;
+            const uint64_t idx = (c * l + j) * n_pad + i;
+            child_integrals_d[idx] = bI_d[idx] = bJ_d[idx] = 0.0;
+        }
+        for (uint64_t pl = 0; pl < n_planes; ++pl) {
+            const uint64_t row = c * n_planes + pl;
+            for (uint64_t g = 0; g < n_panels; ++g)
+                moments_f[(row * n_panels + g) * n_pad + i] = 0.0f;
+            l2_f[row * n_pad + i] = 0.0f;
         }
         return;
     }
-    for (uint64_t j = 0; j < l; ++j) {
-        const double s0 = parent_coeff_d[(p * l + j) * n_pad + i];
-        double iv = s0 * 0.5, lv = s0 / 3.0;
-        for (uint64_t a = 1; a <= k_parent; ++a) {
-            const double sc = inv_weights[a + 1];
-            const double fv = parent_tt_d[((p * k_parent + (a - 1)) * l + j) * n_pad + i];
-            iv += (sc / static_cast<double>(a + 2)) * fv;
-            lv += (sc / static_cast<double>(a + 3)) * fv;
+
+    const uint64_t p = children[c].first;
+    const uint64_t letter = children[c].second;
+    const uint64_t stride = l * n_pad;
+    const double* basis = inv_weights + m + 1;
+    const float* suffix2 = tt_suffix + suffix_plane_dev(m, 1, 1) * stride;
+    const float* suffix3 = tt_suffix + suffix_plane_dev(m, 2, 1) * stride;
+    const bool all = n_planes == 3;
+    double val = 0.0, l2_1 = 0.0, l2_2 = 0.0, l2_3 = 0.0;
+    for (uint64_t g = 0; g < n_panels; ++g) {
+        const uint64_t end = (g + 1) * pw < l ? (g + 1) * pw : l;
+        double p1 = 0.0, p2 = 0.0, p3 = 0.0;
+        for (uint64_t j = g * pw; j < end; ++j) {
+            const uint64_t off = j * n_pad + i;
+            const double dx = inc_d[letter * stride + off];
+            double iv = val, av = fabs(val);
+            double bi = val * 0.5, bj = val / 3.0;
+            double v2 = all ? av * suffix2[off] : 0.0;
+            double v3 = av * suffix3[off];
+            val += k == 0 ? dx : dx * parent_integrals_d[p * stride + off];
+
+            for (uint64_t a = 0; a <= k; ++a) {
+                const double prev = a == 0 ? (k == 0 ? 1.0 : parent_coeff_d[p * stride + off])
+                                           : parent_tt_d[(p * k + a - 1) * stride + off];
+                const double t = prev * dx;
+                const double at = fabs(t);
+                iv += inv_weights[a + 2] * t;
+                bi += basis[2 * a] * t;
+                bj += basis[2 * a + 1] * t;
+                if (all) {
+                    av += inv_weights[a + 2] * at;
+                    v2 += at * suffix2[(a + 1) * stride + off];
+                }
+                v3 += at * suffix3[(a + 1) * stride + off];
+            }
+            child_integrals_d[c * stride + off] = iv;
+            bI_d[c * stride + off] = bi;
+            bJ_d[c * stride + off] = bj;
+            if (all) {
+                const double sc1 = (fabs(iv) + eps_k1 * av) * scale1;
+                const double sc2 = v2 * scale2;
+                p1 += sc1;
+                p2 += sc2;
+                l2_1 += sc1 * sc1;
+                l2_2 += sc2 * sc2;
+            }
+            const double sc3 = v3 * scale3;
+            p3 += sc3;
+            l2_3 += sc3 * sc3;
         }
-        bI_d[(p * l + j) * n_pad + i] = iv;
-        if (bJ_d) bJ_d[(p * l + j) * n_pad + i] = lv;
+        const uint64_t idx = (c * n_planes * n_panels + g) * n_pad + i;
+        if (all) {
+            moments_f[idx] = __double2float_ru(p1);
+            moments_f[idx + n_panels * n_pad] = __double2float_ru(p2);
+        }
+        moments_f[idx + (n_planes - 1) * n_panels * n_pad] = __double2float_ru(p3);
     }
+    const uint64_t idx = c * n_planes * n_pad + i;
+    if (all) {
+        l2_f[idx] = __double2float_ru(sqrt(l2_1 + tiny) * l2_pad);
+        l2_f[idx + n_pad] = __double2float_ru(sqrt(l2_2 + tiny) * l2_pad);
+    }
+    l2_f[idx + (n_planes - 1) * n_pad] = __double2float_ru(sqrt(l2_3 + tiny) * l2_pad);
+    child_val_d[c * n_pad + i] = val;
 }
 
 // T1b: Expand B_p terminal prefixes at depth k_term >= 1.
