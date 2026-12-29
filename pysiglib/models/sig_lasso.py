@@ -19,8 +19,8 @@ import warnings
 import numpy as np
 import torch
 
-from .. import _pysiglib
 from .._core.param_checks import check_array, check_dtype, check_n_jobs, check_type
+from ..load_siglib import _pysiglib
 from ..sig.transform_path import transform_path
 from ._base import _BaseEstimator
 
