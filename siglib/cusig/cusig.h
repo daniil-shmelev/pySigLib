@@ -54,18 +54,16 @@ extern "C" {
 	*/
 	CUSIG_API void* cusig_get_stream() noexcept;
 
-	/** @defgroup sig_lasso_cuda_functions Signature Lasso CUDA functions
-	* @{
-	*/
 	CUSIG_API int sig_working_set_version_cuda() noexcept;
-	CUSIG_API uint32_t sig_working_set_grid_loss_mask_cuda() noexcept;
+	// Flags: 0 = all degrees <= degree, 0x100 = exact_degree.
 	[[nodiscard]] CUSIG_API int sig_working_set_cuda_f(const float* path, const float* y, const double* alphas, const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) noexcept;
 	[[nodiscard]] CUSIG_API int sig_working_set_cuda_d(const double* path, const double* y, const double* alphas, const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) noexcept;
+	// Bit L indicates support for SigLassoOptions::loss == L.
+	CUSIG_API uint32_t sig_working_set_grid_loss_mask_cuda() noexcept;
 	[[nodiscard]] CUSIG_API int sig_working_set_grid_cuda_f(const float* path, const float* y, const double* grid, uint64_t steps, uint32_t relative, const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) noexcept;
 	[[nodiscard]] CUSIG_API int sig_working_set_grid_cuda_d(const double* path, const double* y, const double* grid, uint64_t steps, uint32_t relative, const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) noexcept;
 	[[nodiscard]] CUSIG_API int sig_working_set_predict_cuda_f(const float* path, const float* coefficients, const float* intercept, float* output, const uint64_t* letters, const uint64_t* offsets, uint64_t words, const SigLassoOptions* options) noexcept;
 	[[nodiscard]] CUSIG_API int sig_working_set_predict_cuda_d(const double* path, const double* coefficients, const double* intercept, double* output, const uint64_t* letters, const uint64_t* offsets, uint64_t words, const SigLassoOptions* options) noexcept;
-	/** @} */
 
 	
 	/** @defgroup transform_path_cuda_functions Transform path CUDA functions

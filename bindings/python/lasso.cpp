@@ -181,12 +181,12 @@ int allocate_trampoline(void* raw_ctx, const SigLassoShape* shape, SigLassoOutpu
                 ctx->cuda_signatures = ArrayView{};
             }
 
-            output->coefficients = shape->words ? ctx->cuda_coef.mptr<T>() : nullptr;
-            output->intercepts = ctx->cuda_intercept.mptr<T>();
-            output->objectives = ctx->cuda_objective.mptr<T>();
-            output->gaps = ctx->cuda_gap.mptr<T>();
-            output->kkt = ctx->cuda_kkt.mptr<T>();
-            output->signatures = shape->words ? ctx->cuda_signatures.mptr<T>() : nullptr;
+            output->coefficients = shape->words ? ctx->cuda_coef.template mptr<T>() : nullptr;
+            output->intercepts = ctx->cuda_intercept.template mptr<T>();
+            output->objectives = ctx->cuda_objective.template mptr<T>();
+            output->gaps = ctx->cuda_gap.template mptr<T>();
+            output->kkt = ctx->cuda_kkt.template mptr<T>();
+            output->signatures = shape->words ? ctx->cuda_signatures.template mptr<T>() : nullptr;
         }
         return 0;
     } catch (nb::python_error& e) {
