@@ -766,12 +766,12 @@ void signature_(
 	bool stream = false
 )
 {
+	if (dimension == 0) throw std::invalid_argument("signature received path of dimension 0");
+	validate_signature_correction(correction, correction_len, dimension, degree, lead_lag);
 	method = signature_method::select_stream(method, stream);
 	if (select_forward_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
 		time_aug, lead_lag, correction_len, n_jobs)) {
 		if (correction_len) {
-			if (!dimension) throw std::invalid_argument("signature received path of dimension 0");
-			validate_signature_correction_args_(correction, correction_len, dimension, degree, lead_lag);
 			signature_prefix_suffix_correction_<false, T>(path, out, nullptr, batch_size, dimension, length, degree, time_aug,
 				end_time, scalar_term, n_jobs, ps_split, correction, correction_len, correction_batch_stride, correction_segment_stride);
 			return;
@@ -779,9 +779,6 @@ void signature_(
 		signature_prefix_suffix_(path, out, batch_size, dimension, length, degree, time_aug, lead_lag, end_time, scalar_term, n_jobs, ps_split);
 		return;
 	}
-	//Deal with trivial cases
-	if (dimension == 0) { throw std::invalid_argument("signature received path of dimension 0"); }
-	validate_signature_correction_args_(correction, correction_len, dimension, degree, lead_lag);
 
 	Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
 

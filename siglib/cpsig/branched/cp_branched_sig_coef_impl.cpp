@@ -21,6 +21,7 @@
 #include "hwy/highway.h"
 #include "cpsig.h"
 #include "branched/cp_branched_sig_coef.h"
+#include "path_validation.h"
 #include "cache_lifecycle/cp_branched_cache.h"
 #include "cache_lifecycle/cp_branched_sig_coef_cache.h"
 #include "common/cp_path.h"
@@ -538,11 +539,7 @@ void branched_sig_coef_(
 		throw std::invalid_argument("branched_sig_coef received path of dimension 0");
 	if (lead_lag && length == 0)
 		throw std::invalid_argument("lead_lag requires a path with at least one point");
-	validate_correction_len_(dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
+	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 
 	const bool has_correction = correction_len != 0;
 	const uint64_t aug_dimension = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
@@ -606,11 +603,7 @@ void branched_sig_coef_backprop_(
 		throw std::invalid_argument("branched_sig_coef_backprop received path of dimension 0");
 	if (lead_lag && length == 0)
 		throw std::invalid_argument("lead_lag requires a path with at least one point");
-	validate_correction_len_(dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
+	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 
 	const bool has_correction = correction_len != 0;
 	const uint64_t aug_dimension = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);

@@ -74,7 +74,7 @@ if(PYSIGLIB_TESTS)
 endif()
 
 # ---------------------------------------------------------------------------
-# JAX FFI CUDA library. Built from the shared ffi_*.cc sources with only
+# JAX FFI CUDA library. Built from the shared JAX sources with only
 # PYSIGLIB_JAX_WITH_CUDA defined, so it compiles and exports only the CUDA
 # handlers (linking cusig without pulling in cpsig). Skipped if jaxlib headers
 # are not present so the plugin still builds for users who don't need JAX.
@@ -88,11 +88,11 @@ endif()
 set(_jax_ffi_cuda_enabled FALSE)
 if(PYSIGLIB_JAX_FFI AND JAXLIB_FOUND)
     add_library(pysiglib_jax_ffi_cuda SHARED
-        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_signature.cc"
-        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_log_sig.cc"
-        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_kernels.cc"
-        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_branched.cc"
-        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi/ffi_branched_polynomial.cc"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax/signature.cc"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax/log_sig.cc"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax/kernels.cc"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax/branched.cc"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax/branched_polynomial.cc"
     )
     target_compile_definitions(pysiglib_jax_ffi_cuda PRIVATE PYSIGLIB_JAX_WITH_CUDA)
     set_target_properties(pysiglib_jax_ffi_cuda PROPERTIES
@@ -106,7 +106,7 @@ if(PYSIGLIB_JAX_FFI AND JAXLIB_FOUND)
     )
     target_include_directories(pysiglib_jax_ffi_cuda PRIVATE
         "${JAXLIB_INCLUDE_DIR}"
-        "${PYSIGLIB_REPO_ROOT}/siglib/jax_ffi"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax"
         "${PYSIGLIB_REPO_ROOT}/siglib/cusig"
         "${PYSIGLIB_REPO_ROOT}/siglib/shared"
     )

@@ -19,6 +19,7 @@
 #include "common/cu_path_transforms.h"
 #include "../../shared/signature_rows.h"
 #include "branched/cu_branched_signature_common.cuh"
+#include "path_validation.h"
 #include "cache_lifecycle/cu_branched_sig_cache.h"
 #include "cache_lifecycle/cu_branched_log_sig_cache.h"
 #include "cache_lifecycle/cu_disk_cache.h"
@@ -190,9 +191,6 @@ void branched_sig_cuda_core_(
 	uint64_t correction_segment_stride = 0
 ) {
 	if (data_dimension == 0) data_dimension = dimension;
-	validate_correction_len_(data_dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
 	const bool has_correction = correction_len != 0;
 	const auto& gc = get_gpu_cache(dimension, max_nodes, planar);
 	const cudaStream_t stream = cusig_active_stream();
@@ -310,11 +308,7 @@ void branched_sig_cuda_(
 	uint64_t correction_segment_stride = 0,
 	bool stream = false
 ) {
-	validate_correction_len_(dimension, max_nodes, correction_len);
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
+	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 	if (batch_size == 0)
 		return;
 	const uint64_t t_dimension = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);

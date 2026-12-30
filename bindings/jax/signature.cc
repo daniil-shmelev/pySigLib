@@ -13,8 +13,8 @@
  * limitations under the License.
  * ========================================================================= */
 
-#include "ffi_common.h"
-#include "../shared/signature_rows.h"
+#include "common.h"
+#include "signature_rows.h"
 
 #include <climits>
 

@@ -65,6 +65,7 @@ from .streams import (SigStream, LogSigStream, BranchedSigStream, BranchedLogSig
 
 signature = sig
 
+import pysiglib.models
 import pysiglib.torch_api
 
 from ._version import __version__

@@ -25,6 +25,7 @@
 #include "cpsig.h"
 #include "common/macros.h"
 #include "common/cp_path.h"
+#include "path_validation.h"
 #include "common/cp_simd-inl.h"
 #include "hwy/contrib/algo/copy-inl.h"
 #include "common/multithreading.h"
@@ -156,8 +157,7 @@ void batch_transform_path_(
 	int n_jobs
 )
 {
-	//Deal with trivial cases
-	if (dimension == 0) { throw std::invalid_argument("transform_path received path of dimension 0"); }
+	validate_path_transform(dimension, length, time_aug, lead_lag);
 
 	const Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
 
@@ -255,8 +255,7 @@ void batch_transform_path_backprop_(
 ) {
 	// Note that here 'dimension' and 'length' refer to the underlying path, not the transformed one.
 
-	//Deal with trivial cases
-	if (dimension == 0) { throw std::invalid_argument("transform_path_backprop received path of dimension 0"); }
+	validate_path_transform_backprop(dimension, length, lead_lag);
 
 	const Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
 

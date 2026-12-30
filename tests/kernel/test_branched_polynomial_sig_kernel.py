@@ -229,6 +229,86 @@ def test_numpy_threading_and_noncontiguous_paths():
         np.testing.assert_allclose(a, b.numpy(), atol=1e-12, rtol=1e-12)
 
 
+def test_polynomial_path_inputs():
+    from pysiglib.load_siglib import _pysiglib
+
+    forward = _pysiglib.branched_sig_kernel_polynomial_paths
+    x, y = paths(batch=(2,))
+    out, gain = x.new_empty(2), x.new_ones(2)
+    args = (out, None, 2, 3, 4, 5, False, 0, 1.)
+    with pytest.raises(ValueError, match="same dtype"):
+        forward(x, y.float(), *args, gain)
+    with pytest.raises(ValueError, match="same array type"):
+        forward(x, y.numpy(), *args, gain)
+    with pytest.raises(ValueError, match="y must have shape"):
+        forward(x, y[:, :-1], *args, gain)
+    with pytest.raises(ValueError, match="gain must have shape"):
+        forward(x, y, *args, gain[:1])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_polynomial_solver_inputs(device):
+    from pysiglib.load_siglib import _pysiglib
+
+    backward = _pysiglib.branched_sig_kernel_polynomial_backprop
+    gram = torch.zeros((2, 3, 4), device=device, dtype=torch.float64)
+    grad, derivs, state = torch.empty_like(gram), gram.new_ones(2), gram.new_zeros(2, 4, 5)
+    with pytest.raises(ValueError, match="gram must have shape"):
+        _pysiglib.branched_sig_kernel_polynomial_scale(gram, gram.new_empty(2, 2), 2, 3)
+    with pytest.raises(ValueError, match="derivs must have shape"):
+        backward(gram, grad, derivs, state, 2, 2, 4, 5, True)
+    with pytest.raises(ValueError, match="same dtype"):
+        backward(gram, grad, derivs, state.float(), 2, 2, 4, 5, False)
+    with pytest.raises(ValueError, match="state must have shape"):
+        backward(gram, grad, derivs, state[:, :-1], 2, 2, 4, 5, False)
+    if gram.is_cuda:
+        with pytest.raises(ValueError, match="same device"):
+            backward(gram, grad, derivs.cpu(), state, 2, 2, 4, 5, False)
+
+    corrected = _pysiglib.branched_sig_kernel_polynomial_corrected
+    gen1, gen2 = gram.new_zeros(2, 3, 6), gram.new_zeros(2, 4, 6)
+    with pytest.raises(ValueError, match="gen1 must have shape"):
+        corrected(gen1[:, :, :-1], gen2, derivs, 2, 2, 2, 3, 4, 2, False)
+    with pytest.raises(ValueError, match="same dtype"):
+        corrected(gen1, gen2.float(), derivs, 2, 2, 2, 3, 4, 2, False)
+
+
+def test_numpy_scale_output_storage():
+    from pysiglib.load_siglib import _pysiglib
+
+    scale = _pysiglib.branched_sig_kernel_polynomial_scale
+    gram = np.broadcast_to(np.eye(3), (2, 3, 3))
+    fit = np.full((3, 2), -1.)
+    scale(gram, fit[1:], 2, 3, 1)
+    assert np.all(fit[0] == -1.)
+    assert np.all(fit[1:] > 0.)
+
+    invalid = np.full((2, 2), -1.)
+    with pytest.raises(ValueError, match="contiguous"):
+        scale(gram, invalid.T, 2, 3, 1)
+    invalid.flags.writeable = False
+    with pytest.raises(ValueError, match="writable"):
+        scale(gram, invalid, 2, 3, 1)
+    assert np.all(invalid == -1.)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_torch_scale_output_storage(device):
+    from pysiglib.load_siglib import _pysiglib
+
+    scale = _pysiglib.branched_sig_kernel_polynomial_scale
+    gram = torch.eye(3, device=device, dtype=torch.float64).expand(2, -1, -1)
+    fit = gram.new_full((2, 2), -1.)
+    with pytest.raises(ValueError, match="contiguous"):
+        scale(gram, fit.T, 2, 3, 1)
+    with pytest.raises(ValueError, match="dtype"):
+        scale(gram, fit.float(), 2, 3, 1)
+    with pytest.raises(ValueError, match="shape"):
+        scale(gram, fit[:1], 2, 3, 1)
+    scale(gram, fit, 2, 3, 1)
+    assert torch.all(fit > 0.)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_native_argument_contract(device):
     from pysiglib.load_siglib import CPSIG,CUSIG
@@ -239,6 +319,12 @@ def test_native_argument_contract(device):
         assert not hasattr(lib, "branched_sig_kernel_poly_backprop"+backend+"_"+suffix)
     forward = getattr(lib,"branched_sig_kernel_polynomial"+backend+"_d")
     backward = getattr(lib,"branched_sig_kernel_polynomial_backprop"+backend+"_d")
+    ptr_d = ct.POINTER(ct.c_double)
+    tail_types = [ct.c_int] if device == "cpu" else []
+    forward.argtypes = [ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, *tail_types]
+    forward.restype = ct.c_int
+    backward.argtypes = [ptr_d, ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, *tail_types]
+    backward.restype = ct.c_int
     tensor=torch.zeros(16,dtype=torch.float64,device=device)
     pointer=ct.cast(tensor.data_ptr(),ct.POINTER(ct.c_double))
     tail=[1] if device=="cpu" else []
@@ -260,6 +346,10 @@ def test_native_argument_contract(device):
     # Only the CPU solver takes paths directly.
     paths_forward = lib.branched_sig_kernel_polynomial_paths_d
     paths_backward = lib.branched_sig_kernel_polynomial_paths_backprop_d
+    paths_forward.argtypes = [ptr_d, ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, ct.c_int, ct.c_double, ptr_d, ct.c_int]
+    paths_forward.restype = ct.c_int
+    paths_backward.argtypes = [ptr_d, ptr_d, ptr_d, ptr_d, ptr_d, ptr_d, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.c_bool, ct.c_int, ct.c_double, ptr_d, ptr_d, ct.c_int]
+    paths_backward.restype = ct.c_int
     for kind, param in [(2, 1.), (0, -1.), (1, 0.), (1, float("inf"))]:
         assert paths_forward(pointer, pointer, pointer, None, *sizes[:5], kind, param, pointer, *tail) == 2
     assert paths_forward(None, pointer, pointer, None, *sizes[:5], 0, 1., pointer, *tail) == 2

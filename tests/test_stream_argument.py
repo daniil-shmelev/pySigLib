@@ -157,6 +157,17 @@ def test_numpy_matches_torch(kind):
         _call(kind, torch_api, path, 3, stream=1)
 
 
+@pytest.mark.parametrize("scalar_term", [False, True])
+@pytest.mark.parametrize("api", [pysiglib, torch_api])
+def test_warns_on_overflow_in_any_prefix(api, scalar_term):
+    path = _path((3, 6, 2), torch.float32).detach()
+    path[1, 2:] += 1e30
+    path = path.numpy() if api is pysiglib else path
+    with pytest.warns(RuntimeWarning, match="NaN or Inf"):
+        rows = np.asarray(api.sig(path, 3, stream=True, scalar_term=scalar_term))
+    np.testing.assert_array_equal(np.isfinite(rows).all(-1), [[True] * 5, [True] + [False] * 4, [True] * 5])
+
+
 @pytest.mark.parametrize("kind", ["sig", "branched_sig", "planar_sig"])
 def test_backprop_rejects_wrong_rows(kind):
     path = _path((2, 6, 2), torch.float64).detach()

@@ -94,6 +94,7 @@ def sig(
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
     check_type(end_time, "end_time", float)
+    check_type(stream, "stream", bool)
     check_n_jobs(n_jobs)
     method_code, ps_split = _check_sig_method(method, ps_split, degree, stream)
 

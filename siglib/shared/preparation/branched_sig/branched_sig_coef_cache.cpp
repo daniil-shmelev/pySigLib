@@ -17,6 +17,7 @@
 #include "../cache_io.h"
 #include "../../errors.h"
 #include "../../trees/coproduct.h"
+#include "../../trees/tree_data.h"
 
 #include <algorithm>
 #include <fstream>
@@ -25,24 +26,14 @@
 #include <system_error>
 #include <unordered_map>
 
-TreeId parse_branched_sig_coef_tree_(
-	const uint64_t* tree_data,
-	uint64_t tree_data_len,
-	uint64_t& position,
-	TreeTable& trees
-) {
-	// Input trees use preorder: root label, child count, then each child.
-	if (position > tree_data_len || tree_data_len - position < 2)
-		throw std::invalid_argument("branched_sig_coef tree data is truncated");
-	const uint64_t label = tree_data[position++];
-	const uint64_t num_children = tree_data[position++];
-	if (num_children > (tree_data_len - position) / 2)
-		throw std::invalid_argument("branched_sig_coef child count is invalid");
+static TreeId parse_branched_sig_coef_tree_(std::span<const uint64_t>& data, TreeTable& trees) {
+	const uint64_t label = data[0];
+	const uint64_t num_children = data[1];
+	data = data.subspan(2);
 	Forest children;
 	children.reserve(num_children);
 	for (uint64_t i = 0; i < num_children; ++i)
-		children.push_back(parse_branched_sig_coef_tree_(
-			tree_data, tree_data_len, position, trees));
+		children.push_back(parse_branched_sig_coef_tree_(data, trees));
 	return trees.intern(label, std::move(children));
 }
 
@@ -63,9 +54,10 @@ BranchedSigCoefCache build_branched_sig_coef_cache_data_(
 		throw std::invalid_argument("branched_sig_coef tree data is empty");
 	if (dimension == 0 || dimension > 255)
 		throw std::invalid_argument("branched_sig_coef dimension must be in [1, 255]");
-	const uint64_t num_indices = tree_data[0];
-	if (num_indices == 0)
-		throw std::invalid_argument("branched_sig_coef requires at least one tree");
+	std::span<const uint64_t> data(tree_data, tree_data_len);
+	const auto [num_indices, degree] = validate_tree_data(data, dimension, planar);
+	if (degree > max_nodes)
+		throw std::invalid_argument("branched_sig_coef tree exceeds max_nodes");
 
 	// Keep only the requested coordinates and their coproduct dependencies.
 	TreeTable trees(
@@ -74,24 +66,16 @@ BranchedSigCoefCache build_branched_sig_coef_cache_data_(
 	std::vector<uint8_t> cuts_ready;
 	std::vector<Forest> requested;
 	requested.reserve(num_indices);
-	uint64_t position = 1;
+	data = data.subspan(1);
 	for (uint64_t i = 0; i < num_indices; ++i) {
-		if (position >= tree_data_len)
-			throw std::invalid_argument("branched_sig_coef tree data is truncated");
-		const uint64_t num_roots = tree_data[position++];
-		if (!planar && num_roots > 1)
-			throw std::invalid_argument("non-planar coefficient must contain one tree");
+		const uint64_t num_roots = data.front();
+		data = data.subspan(1);
 		Forest coordinate;
 		coordinate.reserve(num_roots);
 		for (uint64_t root = 0; root < num_roots; ++root)
-			coordinate.push_back(parse_branched_sig_coef_tree_(
-				tree_data, tree_data_len, position, trees));
-		if (coordinate.node_count(trees) > max_nodes)
-			throw std::invalid_argument("branched_sig_coef tree exceeds max_nodes");
+			coordinate.push_back(parse_branched_sig_coef_tree_(data, trees));
 		requested.push_back(std::move(coordinate));
 	}
-	if (position != tree_data_len)
-		throw std::invalid_argument("branched_sig_coef tree data has trailing values");
 
 	std::vector<Forest> coordinates(1);
 	std::vector<std::vector<BranchedSigCoefLocalTerm_>> coordinate_terms(1);

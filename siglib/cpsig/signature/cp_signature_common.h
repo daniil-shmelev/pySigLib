@@ -29,6 +29,7 @@
 #include "signature/cp_sig_combine.h"
 #include "log_sig/cp_exp_signature.h"
 #include "signature_method.h"
+#include "path_validation.h"
 #include "signature_rows.h"
 #include "common/cp_path.h"
 #include "common/cp_small_buf.h"
@@ -193,35 +194,6 @@ struct LaneDfsOps_ {
 		return aum;
 	}
 };
-
-inline void validate_signature_correction_args_(
-	const void* correction,
-	uint64_t correction_len,
-	uint64_t dimension,
-	uint64_t degree,
-	bool lead_lag
-) {
-	if (correction == nullptr && correction_len != 0)
-		throw std::invalid_argument("correction pointer is null but correction_len is nonzero");
-	if (lead_lag && correction_len != 0)
-		throw std::invalid_argument("correction cannot be used with lead_lag=true");
-	if (correction_len == 0)
-		return;
-	if (degree < 2)
-		throw std::invalid_argument("correction must be empty when degree < 2");
-
-	uint64_t offset = 0;
-	uint64_t level_size = dimension;
-	for (uint64_t level = 2; level <= degree; ++level) {
-		level_size *= dimension;
-		offset += level_size;
-		if (offset == correction_len)
-			return;
-		if (offset > correction_len)
-			break;
-	}
-	throw std::invalid_argument("correction length must be a prefix of tensor levels 2..degree");
-}
 
 // Build local_log for one segment: zero levels 0..degree, then scatter the
 // per-segment correction values (in data-dimension layout) into the augmented

@@ -137,6 +137,14 @@ TEST(PolyTest, BatchSigCombineStressTest) {
     EXPECT_FALSE(err);
 }
 
+TEST(signatureDoubleTest, InvalidCorrection) {
+    const double correction = 0.;
+    EXPECT_EQ(2, signature_d(nullptr, nullptr, 0, 2, 2, 2, false, false, 1., true, 1, nullptr, 4, 0, 0));
+    EXPECT_EQ(2, signature_d(nullptr, nullptr, 0, 2, 2, 2, false, false, 1., true, 1, &correction, 1, 0, 0));
+    EXPECT_EQ(10, signature_d(nullptr, nullptr, 0, UINT64_MAX, 2, 2, false, false, 1., true, 1, &correction, 1, 0, 0));
+    EXPECT_STREQ("correction level size overflow", cpsig_last_error_message());
+}
+
 TEST(signatureDoubleTest, TrivialCases) {
     auto f = signature_d;
     std::vector<double> path;

@@ -574,6 +574,18 @@ def test_jax_branched_sig_coef_rejects_empty_lead_lag_path():
             jnp.empty((0, 2), dtype=jnp.float32), None, lead_lag=True)
 
 
+@pytest.mark.parametrize("tree_data, error", [
+    ([1, 1, 0, 1], "child count"),
+    ([1, 1, 2, 0], "label"),
+    ([1, 1, 0, 0, 1], "trailing"),
+])
+def test_branched_sig_coef_validates_tree_data_before_empty_batch_return(tree_data, error):
+    from pysiglib.load_siglib import _pysiglib
+
+    with pytest.raises(ValueError, match=error):
+        _pysiglib.branched_sig_coef(np.empty((0, 3, 2)), tree_data)
+
+
 def test_branched_sig_coef_backprop_validates_path_metadata():
     dimension, degree = 2, 2
     basis = pysiglib.trees(dimension, degree, scalar_term=True)
