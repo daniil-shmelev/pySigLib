@@ -95,6 +95,9 @@ add_library(cusig SHARED
     log_sig/cu_log_signature.cu
     common/cu_path_transforms.cu
     kernels/cu_polynomial_sig_kernel.cu
+    signature/cu_ew_signature.cu
+    signature/cu_ew_signature_backprop.cu
+    signature/cu_ew_signature_weighted.cu
     signature/cu_sig_coef.cu
     prefix_suffix/cu_prefix_suffix_coef.cu
     kernels/cu_sig_kernel.cu

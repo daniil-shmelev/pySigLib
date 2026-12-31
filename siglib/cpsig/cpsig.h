@@ -354,6 +354,74 @@ extern "C" {
 	[[nodiscard]] CPSIG_API int sig_backprop_d(const double* path, double* out, const double* sig_derivs, const double* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug = false, bool lead_lag = false, double end_time = 1., bool scalar_term = true, int n_jobs = 1, const double* correction = nullptr, uint64_t correction_len = 0, uint64_t correction_batch_stride = 0, uint64_t correction_segment_stride = 0, int method = 0, uint64_t ps_split = 0, bool stream = false) noexcept;
 	/** @} */
 
+	/** @defgroup ew_sig_functions Exponentially weighted signature functions
+	* @{
+	*/
+
+	/**
+	* @brief Computes the exponentially weighted signatures of a batch of paths `X`: the signatures up to time `t` of the
+	*		paths `Y` with `dY_u = exp(-(clock_t - clock_u) * decay) dX_u`.
+	*
+	* @param path Pointer to path batch data (row-major), size = `batch_size * length * dimension`.
+	* @param decay Pointer to the diagonal blocks of the decay matrix (row-major), size = `(d / b) * b * b`, or `batch_size` times that with `batch_decay`.
+	* @param clock Pointer to the clock at every point, size = `length`, or `batch_size * length` with `batch_clock`.
+	*				If null, the clock is uniform on `[0, end_time]`.
+	* @param out Pointer to output buffer (row-major, preallocated), size = `batch_size * sig_length(d, degree)`, with
+	*				`length - 1` signatures per path with `stream`.
+	* @param batch_size Batch size of the paths.
+	* @param dimension Dimension of the paths.
+	* @param length Length of the paths.
+	* @param degree Truncation degree of the signature, at most 16.
+	* @param block_size Size `b` of the diagonal blocks of the decay. Must divide `d = dimension + (time_aug ? 1 : 0)`.
+	* @param batch_decay Whether every path has its own decay.
+	* @param batch_clock Whether every path has its own clock.
+	* @param dyadic_order Each segment is split into `2^dyadic_order` pieces on which the reweighted path is taken to be linear.
+	* @param time_aug Whether to add time augmentation (default = false).
+	* @param end_time End time for time augmentation and for the uniform clock (default = 1.0).
+	* @param scalar_term Whether the signatures include the leading 1 (default = true).
+	* @param n_jobs Number of threads to run in parallel. If n_jobs = 1, the computation is run serially. If set to -1, all
+	*				available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs) threads are used. For example
+	*				if n_jobs = -2, all threads but one are used (default = 1).
+	* @param stream Whether there is one signature per segment of the path instead of one per path (default = false).
+	* @return Status code (0 = success).
+	*/
+	[[nodiscard]] CPSIG_API int ew_sig_f(const float* path, const float* decay, const float* clock, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug = false, float end_time = 1., bool scalar_term = true, bool stream = false, int n_jobs = 1) noexcept;
+	/** @copydoc ew_sig_f */
+	[[nodiscard]] CPSIG_API int ew_sig_d(const double* path, const double* decay, const double* clock, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug = false, double end_time = 1., bool scalar_term = true, bool stream = false, int n_jobs = 1) noexcept;
+
+	/**
+	* @brief Backpropagation through the ew_sig_f function.
+	*
+	* @param path Pointer to path batch data (row-major), size = `batch_size * length * dimension`.
+	* @param decay Pointer to the diagonal blocks of the decay matrix, as in ew_sig_f.
+	* @param clock Pointer to the clock, as in ew_sig_f. May be null.
+	* @param path_out Pointer to the derivatives with respect to the paths (preallocated), of the size of `path`.
+	* @param decay_out Pointer to the derivatives with respect to the decay (preallocated), of the size of `decay`.
+	* @param clock_out Pointer to the derivatives with respect to the clock (preallocated), of the size of `clock`. Unused if `clock` is null.
+	* @param sig_derivs Pointer to the derivatives with respect to the signatures, of the size of the output of ew_sig_f.
+	* @param sig Pointer to the output of ew_sig_f. Only read with `stream`.
+	* @param batch_size Batch size of the paths.
+	* @param dimension Dimension of the paths.
+	* @param length Length of the paths.
+	* @param degree Truncation degree of the signature, at most 16.
+	* @param block_size Size `b` of the diagonal blocks of the decay. Must divide `d = dimension + (time_aug ? 1 : 0)`.
+	* @param batch_decay Whether every path has its own decay.
+	* @param batch_clock Whether every path has its own clock.
+	* @param dyadic_order Each segment is split into `2^dyadic_order` pieces on which the reweighted path is taken to be linear.
+	* @param time_aug Whether to add time augmentation (default = false).
+	* @param end_time End time for time augmentation and for the uniform clock (default = 1.0).
+	* @param scalar_term Whether the signatures include the leading 1 (default = true).
+	* @param n_jobs Number of threads to run in parallel. If n_jobs = 1, the computation is run serially. If set to -1, all
+	*				available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs) threads are used. For example
+	*				if n_jobs = -2, all threads but one are used (default = 1).
+	* @param stream Whether there is one signature per segment of the path instead of one per path (default = false).
+	* @return Status code (0 = success).
+	*/
+	[[nodiscard]] CPSIG_API int ew_sig_backprop_f(const float* path, const float* decay, const float* clock, float* path_out, float* decay_out, float* clock_out, const float* sig_derivs, const float* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug = false, float end_time = 1., bool scalar_term = true, bool stream = false, int n_jobs = 1) noexcept;
+	/** @copydoc ew_sig_backprop_f */
+	[[nodiscard]] CPSIG_API int ew_sig_backprop_d(const double* path, const double* decay, const double* clock, double* path_out, double* decay_out, double* clock_out, const double* sig_derivs, const double* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug = false, double end_time = 1., bool scalar_term = true, bool stream = false, int n_jobs = 1) noexcept;
+	/** @} */
+
 	/**
 	* @brief Returns the length of a truncated log signature.
 	*

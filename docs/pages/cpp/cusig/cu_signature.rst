@@ -30,3 +30,9 @@ sig_join_backprop_cuda
 
 .. doxygengroup:: sig_join_backprop_cuda_functions
    :content-only:
+
+ew_sig_cuda
+------------
+
+.. doxygengroup:: ew_sig_cuda_functions
+   :content-only:

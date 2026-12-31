@@ -79,6 +79,14 @@ _TARGETS = {
         "cpu": ("pysiglib_sig_backprop_cpu", "PySigLibSigBackpropCpu"),
         "cuda": ("pysiglib_sig_backprop_cuda", "PySigLibSigBackpropCuda"),
     },
+    "ew_sig": {
+        "cpu": ("pysiglib_ew_sig_cpu", "PySigLibEwSigCpu"),
+        "cuda": ("pysiglib_ew_sig_cuda", "PySigLibEwSigCuda"),
+    },
+    "ew_sig_backprop": {
+        "cpu": ("pysiglib_ew_sig_backprop_cpu", "PySigLibEwSigBackpropCpu"),
+        "cuda": ("pysiglib_ew_sig_backprop_cuda", "PySigLibEwSigBackpropCuda"),
+    },
     "sig_coef": {
         "cpu": ("pysiglib_sig_coef_cpu", "PySigLibSigCoefCpu"),
         "cuda": ("pysiglib_sig_coef_cuda", "PySigLibSigCoefCuda"),
@@ -473,6 +481,29 @@ def sig_backprop_ffi_call(path, sig_, cotangent, correction, degree, time_aug, l
                        method=np.int32(method), ps_split=np.uint64(ps_split), stream=np.bool_(stream))
     return _make_ffi_call("sig_backprop", (path, sig_, cotangent, correction), out_type, call_kwargs,
                           vmap_method="sequential" if correction.size else "broadcast_all")
+
+
+# ---------------------------------------------------------------------------
+# ew_sig
+# ---------------------------------------------------------------------------
+
+def _ew_sig_attributes(degree, time_aug, end_time, dyadic_order, n_jobs, stream):
+    return dict(degree=np.int64(degree), time_aug=np.bool_(time_aug), end_time=np.float64(end_time),
+                dyadic_order=np.int64(dyadic_order), n_jobs=np.int64(n_jobs), stream=np.bool_(stream))
+
+
+def ew_sig_ffi_call(path, blocks, clock, degree, time_aug, end_time, dyadic_order, n_jobs, stream):
+    _check_same_dtype(path, blocks, clock)
+    out_type = jax.ShapeDtypeStruct(_sig_shape(path.shape, degree, time_aug, False, stream), path.dtype)
+    return _make_ffi_call("ew_sig", (path, blocks, clock), out_type,
+                          _ew_sig_attributes(degree, time_aug, end_time, dyadic_order, n_jobs, stream))
+
+
+def ew_sig_backprop_ffi_call(path, blocks, clock, sig_, cotangent, degree, time_aug, end_time, dyadic_order, n_jobs, stream):
+    _check_same_dtype(path, blocks, clock, sig_, cotangent)
+    out_type = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (path, blocks, clock))
+    return _make_ffi_call("ew_sig_backprop", (path, blocks, clock, sig_, cotangent), out_type,
+                          _ew_sig_attributes(degree, time_aug, end_time, dyadic_order, n_jobs, stream))
 
 
 # ---------------------------------------------------------------------------

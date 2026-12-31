@@ -142,6 +142,8 @@ struct CudaApi {
     PYSIGLIB_DECL_CUDA_PAIR(transform_path_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(signature)
     PYSIGLIB_DECL_CUDA_PAIR(sig_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(ew_sig)
+    PYSIGLIB_DECL_CUDA_PAIR(ew_sig_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(sig_combine)
     PYSIGLIB_DECL_CUDA_PAIR(sig_combine_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(linear_sig)
@@ -280,6 +282,7 @@ int run_batched(const ArrayView& input, int n_jobs, Cpu cpu, Cuda cuda, Args... 
 
 // Module registration hooks implemented in separate translation units
 void bind_signature(nb::module_& m);
+void bind_ew_signature(nb::module_& m);
 void bind_log_sig(nb::module_& m);
 void bind_branched(nb::module_& m);
 void bind_kernels(nb::module_& m);

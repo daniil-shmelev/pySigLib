@@ -13,6 +13,7 @@ endif()
 add_executable(cusig_tests
     cu_test_batch_grid.cpp
     cu_test_signature.cpp
+    cu_test_ew_signature.cpp
     cu_test_prefix_suffix.cpp
     cu_test_sig_backprop.cpp
     cu_test_sig_coef.cpp
