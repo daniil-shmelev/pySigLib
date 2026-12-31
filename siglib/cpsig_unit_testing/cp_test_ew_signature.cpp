@@ -72,6 +72,8 @@ TEST(EwSignatureTest, Batches) {
 
 TEST(EwSignatureTest, FiniteDifferences) { check_finite_differences<CpuLibrary>(); }
 
+TEST(EwSignatureTest, LongPath) { check_long_path<CpuLibrary>(1e-9); }
+
 TEST(EwSignatureTest, InvalidArguments) {
 	double x[8] = {}, out[32];
 	auto call = [&](uint64_t dimension, uint64_t degree, uint64_t block, bool batch_clock, uint64_t dyadic_order) {

@@ -75,6 +75,8 @@ TEST(EwSignatureCudaTest, Batches) {
 
 TEST(EwSignatureCudaTest, FiniteDifferences) { check_finite_differences<CudaLibrary>(); }
 
+TEST(EwSignatureCudaTest, LongPath) { check_long_path<CudaLibrary>(1e-9); }
+
 TEST(EwSignatureCudaTest, InvalidArguments) {
 	double x[8] = {}, out[32];
 	auto call = [&](uint64_t dimension, uint64_t degree, uint64_t block, bool batch_clock, uint64_t dyadic_order) {

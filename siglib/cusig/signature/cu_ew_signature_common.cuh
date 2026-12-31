@@ -159,6 +159,12 @@ struct BlockWord {
 			f(offset(k + one) + i, position);
 		});
 	}
+
+	// The same for all prefixes that the word owns.
+	template<typename F>
+	__device__ __forceinline__ void each_owned(const F& f) const {
+		repeat(degree(), [&](auto k) { if (k >= first_owned) each_value(k, f); });
+	}
 };
 
 // The operations on the state of a block word. Arrays with one entry per position of the word hold
@@ -227,11 +233,13 @@ struct WordOps {
 		});
 	}
 
+	// s = F s, or with the transpose of F
+	template<bool Transpose>
 	__device__ __forceinline__ void apply_decay(T* s, const T* f, T* buffer) const {
 		repeat(w.degree(), [&](auto k) {
 			const auto level = k + one;
 			T* const x = s + w.offset(level);
-			repeat(level, [&](auto j) { apply<false>(f + j * Word::MATRIX, j % 2 ? buffer : x, j % 2 ? x : buffer, level, j); });
+			repeat(level, [&](auto j) { apply<Transpose>(f + j * Word::MATRIX, j % 2 ? buffer : x, j % 2 ? x : buffer, level, j); });
 			if (level % 2) unrolled(w.size(level), [&](uint32_t i) { x[i] = buffer[i]; });
 		});
 	}
@@ -251,12 +259,19 @@ __device__ __forceinline__ void load_decay(T* out, const BlockWord<N, B>& w, con
 	});
 }
 
+// The change of the clock over the segments begin to end, as far as the path has them.
+template<typename T>
+__device__ __forceinline__ T elapsed(const EwInputs<T>& in, uint64_t path, uint64_t begin, uint64_t end) {
+	if (in.clock == nullptr) return in.input.time_scale * T(end - begin);
+	const T* const clock = in.clock + path * in.layout.clock_stride;
+	return clock[min(end, in.layout.steps)] - clock[min(begin, in.layout.steps)];
+}
+
 // The change of the clock for a table.
 template<typename T>
 __device__ __forceinline__ T clock_step(const EwInputs<T>& in, uint64_t offset, uint64_t table) {
-	if (in.clock == nullptr) return in.input.time_scale;
-	const T* const at = in.clock + (offset + in.layout.table_path(table)) * in.layout.clock_stride + in.layout.table_step(table);
-	return at[1] - at[0];
+	const uint64_t step = in.layout.table_step(table);
+	return elapsed(in, offset + in.layout.table_path(table), step, step + 1);
 }
 
 // Calls single<b>() for a thread if b <= Max, or else team() for a CUDA block.
@@ -279,6 +294,35 @@ constexpr bool fits_thread(uint64_t block, int degree) {
 // Whether to compute signatures from a weighted path instead of block word by block word.
 template<typename T>
 bool uses_weighted_path(const EwInputs<T>& in) { return !in.rows.stream || !fits_thread(in.layout.block, in.degree); }
+
+constexpr uint64_t FULL_DEVICE = uint64_t(1) << 17;  // threads that keep a device busy
+
+// Into how many parts idle threads can split the work of `threads` threads, a power of two up to `limit`.
+inline uint64_t split_parts(uint64_t threads, uint64_t limit) {
+	uint64_t parts = 1;
+	while (2 * parts * threads <= FULL_DEVICE && 2 * parts <= limit) parts *= 2;
+	return parts;
+}
+
+// The logarithm of the number of spans to split `paths` paths into that are processed together.
+template<typename T>
+uint32_t choose_span_bits(const EwInputs<T>& in, uint64_t paths, bool backward) {
+	const EwLayout& layout = in.layout;
+	uint32_t bits = 0;
+	if (in.rows.stream) {
+		// The spans are taken twice, which needs idle threads and more than two spans
+		if (layout.steps < 256) return 0;
+		const uint64_t words = host_power(uses_weighted_path(in) ? layout.dimension : layout.blocks(), in.degree);
+		if (checked_cuda_size_mul(paths, words, "CUDA ew_sig") >= FULL_DEVICE / 4) return 0;
+		while ((uint64_t(128) << bits) <= layout.steps) ++bits;
+	}
+	else if (!backward) {
+		while ((uint64_t(1) << 2 * bits) <= layout.steps && (uint64_t(2) << bits) <= layout.steps) ++bits;  // about 2 sqrt(steps) spans
+		// The signatures of the spans should not be larger than the path
+		while (bits > 0 && (in.rows.size << bits) > layout.steps * layout.substeps * layout.dimension) --bits;
+	}
+	return bits;
+}
 
 // Calls run<N, B>() for the size B of the blocks, where N is the degree or 0 for the shared kernel.
 template<typename Run>
@@ -323,7 +367,8 @@ struct Arena {
 	T* next = nullptr;
 	size_t used = 0;
 
-	T* take(size_t values) {
+	T* take(size_t rows, size_t columns = 1) {
+		const size_t values = checked_cuda_size_mul(rows, columns, "CUDA ew_sig");
 		used = checked_cuda_size_add(used, values, "CUDA ew_sig");
 		return next == nullptr || values == 0 ? nullptr : std::exchange(next, next + values);
 	}
@@ -339,15 +384,18 @@ uint64_t chunk_size(uint64_t items, size_t values, uint64_t least = 1) {
 }
 
 // Splits `paths` into chunks for which Arrays(in, chunk, arena) fits the workspace, and calls
-// run(arrays, offset, count) for each of them after setup(arrays).
+// run(arrays, offset, count) for each of them after setup(arrays). Also chooses the spans of `in`.
 template<class Arrays, typename T, typename Setup, typename Run>
-void for_each_chunk(const EwInputs<T>& in, uint64_t paths, cudaStream_t stream, const Setup& setup, const Run& run) {
+void for_each_chunk(EwInputs<T>& in, uint64_t paths, cudaStream_t stream, const Setup& setup, const Run& run) {
 	auto size = [&](uint64_t count) {
 		Arena<T> arena;
 		Arrays(in, count, arena);
 		return arena.used;
 	};
-	const uint64_t chunk = chunk_size<T>(paths, size(2) - size(1));  // without what all paths share
+	auto largest = [&] { return chunk_size<T>(paths, size(2) - size(1)); };  // without what all paths share
+	in.span_bits = 0;
+	in.span_bits = choose_span_bits(in, largest(), Arrays::BACKWARD);
+	const uint64_t chunk = largest();
 	const Workspace<T> workspace(size(chunk), stream);
 	Arena<T> arena{ workspace.data() };
 	const Arrays arrays(in, chunk, arena);
@@ -358,6 +406,11 @@ void for_each_chunk(const EwInputs<T>& in, uint64_t paths, cudaStream_t stream, 
 template<typename T>
 void fill_zero(T* values, size_t count, cudaStream_t stream) {
 	if (count != 0) CUDA_CHECK(cudaMemsetAsync(values, 0, count * sizeof(T), stream));
+}
+
+template<typename T>
+void copy_values(const T* from, T* to, size_t count, cudaStream_t stream) {
+	CUDA_CHECK(cudaMemcpyAsync(to, from, count * sizeof(T), cudaMemcpyDeviceToDevice, stream));
 }
 
 // Calls launch(first, blocks) until all CUDA blocks have run.
@@ -375,6 +428,22 @@ void launch_threads(uint64_t threads, const Launch& launch) {
 
 __device__ __forceinline__ uint64_t thread_index(uint64_t first) {
 	return first + static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+}
+
+template<typename T>
+__global__ void ew_scalar_term_ker(T* out, uint64_t stride, uint64_t first, uint64_t count) {
+	const uint64_t index = thread_index(first);
+	if (index < count) out[index * stride] = T(1);
+}
+
+// Writes the scalar terms of the signatures of `paths` paths, if they have one.
+template<typename T>
+void write_scalar_terms(T* out, const SignatureRows& rows, uint64_t paths, cudaStream_t stream) {
+	if (rows.skip != 0) return;
+	const uint64_t count = paths * rows.count();
+	launch_threads(count, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+		ew_scalar_term_ker<T><<<grid, threads, 0, stream>>>(out, rows.width(), first, count);
+	});
 }
 
 // Sums values over the lanes of a warp that have the same key.

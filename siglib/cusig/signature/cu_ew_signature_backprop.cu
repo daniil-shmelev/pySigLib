@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #include "cusig.h"
-#include "signature/cu_ew_signature_common.cuh"
+#include "signature/cu_ew_signature_spans.cuh"
 #include "common/cu_macros.h"
 
 namespace cuda_ew {
@@ -112,16 +112,52 @@ struct BackwardArrays {
 	T* decay_grads;          // of F, [count, tables per path, blocks, block, block], or null if it is not used
 };
 
+// Adds the derivatives of the state after a segment to its gradient. The owners of a value share its gradient out.
+template<typename T, int N, int B>
+__device__ __forceinline__ void add_owned(T* grad, const T* values, const BlockWord<N, B>& w) {
+	w.each_owned([&](uint32_t i, uint64_t position) { grad[i] += values[position]; });
+}
+
+// The gradients of the states before the spans from the derivatives of the states in them.
+template<typename T, int N, int B>
+__global__ void ew_span_grads_ker(
+	EwLayout layout, SignatureRows rows, Spans spans, BackwardArrays<T> data, SigRows<T> out, int degree, uint64_t words, uint64_t first, uint64_t count
+) {
+	const uint64_t index = thread_index(first);
+	if (index >= count) return;
+	const BlockWord<N, B> w(index % words, layout, degree);
+	const WordOps<T, N, B> ops{ w };
+	const uint64_t task = index / words, batch = spans.path(task), begin = spans.begin(task), end = min(begin + spans.steps, layout.steps);
+	constexpr int CAPACITY = w.CAPACITY, STATE = level_offset(B, CAPACITY + 1);
+	T grad[STATE], buffer[STATE], decay[CAPACITY * B * B], z[CAPACITY * B];
+	unrolled(w.offset(w.degree() + one), [&](uint32_t i) { grad[i] = T(0); });
+	for (uint64_t step = end; step-- > begin;) {
+		add_owned(grad, data.derivs + batch * rows.stride() + rows.offset(step) - rows.skip, w);
+		for (uint64_t m = layout.substeps; m-- > 0;) {
+			ops.gather(z, data.increments + ((batch * layout.steps + step) * layout.substeps + m) * layout.dimension);
+			ops.pull_exp(grad, z, buffer);
+		}
+		if (step + 1 == end || layout.step_tables) load_decay(decay, w, data.tables, layout, layout.table(batch, step));
+		ops.template apply_decay<true>(grad, decay, buffer);
+	}
+	T* const row = out.at(task, 0) - 1;  // positions count the scalar term
+	repeat(w.degree(), [&](auto k) { w.each_value(k, [&](uint32_t i, uint64_t position) { myAtomicAdd(row + position, grad[i]); }); });
+}
+
+// `end_grads` holds the gradients of the states after the spans from outside of them, or is null for a single span.
+// The sums over a warp need all lanes to take the same steps. So the last spans also go through segments past the end
+// of the path, which stand for its last one. The gradients are still zero there, and so is all that they add.
 template<typename T, int N, int B>
 __global__ void ew_backward_ker(
-	EwLayout layout, SignatureRows rows, BackwardArrays<T> data, int degree_value,
+	EwLayout layout, SignatureRows rows, Spans spans, BackwardArrays<T> data, SigRows<const T> end_grads, int degree_value,
 	uint64_t words, uint64_t first, uint64_t count
 ) {
 	// All lanes take part in the sums over a warp. Those without a word contribute zeros.
-	const uint64_t index = thread_index(first), batch = index < count ? index / words : 0;
+	const uint64_t index = thread_index(first), task = index < count ? index / words : 0, batch = spans.path(task);
+	const uint64_t begin = spans.begin(task);
 	const BlockWord<N, B> w(index < count ? index % words : 0, layout, degree_value);
 	const WordOps<T, N, B> ops{ w };
-	const WordSums<N, B> sums(w, batch, layout.blocks());
+	const WordSums<N, B> sums(w, task, layout.blocks());
 	const auto degree = w.degree();
 	constexpr int CAPACITY = w.CAPACITY, STATE = level_offset(B, CAPACITY + 1), TOP = word_count(B, CAPACITY);
 	T grad[STATE], s[STATE], previous[STATE];  // the gradient, and the state after and before the segment
@@ -135,19 +171,19 @@ __global__ void ew_backward_ker(
 	data.states += batch * rows.stride();
 	data.derivs += batch * rows.stride();
 
-	auto load_state = [&](T* out, uint64_t step, auto top) {
-		const T* const row = data.states + rows.offset(step) - rows.skip;
+	auto load_state_before = [&](T* out, uint64_t segment, auto top) {
+		if (segment == 0) { unrolled(w.offset(top + one), [&](uint32_t i) { out[i] = T(0); }); return; }
+		const T* const row = data.states + rows.offset(min(segment, layout.steps) - 1) - rows.skip;
 		repeat(top, [&](auto k) { w.each_value(k, [&](uint32_t i, uint64_t position) { out[i] = row[position]; }); });
 	};
 	unrolled(w.offset(degree + one), [&](uint32_t i) { grad[i] = T(0); });
 	unrolled(CAPACITY * B * B, [&](uint32_t i) { decay_grad[i] = T(0); });
-	load_state(s, layout.steps - 1, degree - one);
+	load_state_before(s, begin + spans.steps, degree - one);
+	if (index < count && end_grads.data != nullptr) add_owned(grad, end_grads.at(task, 0) - 1, w);
 
-	for (uint64_t step = layout.steps; step-- > 0;) {
-		const T* const deriv = data.derivs + rows.offset(step) - rows.skip;
-		repeat(degree, [&](auto k) {
-			if (index < count && k >= w.first_owned) w.each_value(k, [&](uint32_t i, uint64_t position) { grad[i] += deriv[position]; });
-		});
+	for (uint64_t i = spans.steps; i-- > 0;) {
+		const uint64_t segment = begin + i, step = min(segment, layout.steps - 1);
+		if (index < count && segment == step) add_owned(grad, data.derivs + rows.offset(step) - rows.skip, w);
 
 		for (uint64_t m = substeps; m-- > 0;) {
 			const uint64_t offset = (step * substeps + m) * layout.dimension;
@@ -173,10 +209,8 @@ __global__ void ew_backward_ker(
 			});
 			sums.add(data.increment_grads + offset, z_grad, B);
 		}
-		if (step == 0) break;
-
-		if (step + 1 == layout.steps || layout.step_tables) load_decay(decay, w, data.tables, layout, layout.table(batch, step));
-		load_state(previous, step - 1, degree);
+		if (i + 1 == spans.steps || layout.step_tables) load_decay(decay, w, data.tables, layout, layout.table(batch, step));
+		load_state_before(previous, segment, degree);
 		repeat(degree, [&](auto k) {
 			const auto level = k + one;
 			T* const from = grad + w.offset(level);
@@ -199,7 +233,7 @@ __global__ void ew_backward_ker(
 			});
 			if (level % 2) unrolled(w.size(level), [&](uint32_t i) { from[i] = buffer[i]; });
 		});
-		if (layout.step_tables || step == 1) {
+		if (layout.step_tables || i == 0) {
 			sums.add(data.decay_grads + layout.step_tables * step * layout.decay_size(), decay_grad, B * B);
 			unrolled(CAPACITY * B * B, [&](uint32_t i) { decay_grad[i] = T(0); });
 		}
@@ -208,12 +242,28 @@ __global__ void ew_backward_ker(
 }
 
 template<typename T>
-void pull_states(const EwInputs<T>& in, const BackwardArrays<T>& data, uint64_t count, cudaStream_t stream) {
+void pull_states(const EwInputs<T>& in, const BackwardArrays<T>& data, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream) {
 	const EwLayout& layout = in.layout;
-	const uint64_t words = host_power(layout.blocks(), in.degree), total = checked_cuda_size_mul(count, words, "CUDA ew_sig_backprop");
+	const Spans spans = in.spans(count);
+	const uint64_t words = host_power(layout.blocks(), in.degree), total = checked_cuda_size_mul(spans.tasks(), words, "CUDA ew_sig_backprop"), width = in.rows.size - 1;
+	Arena<T> arena{ scratch };
+	const SpanScan<T> scan(in, offset, spans, true, arena, stream);
+	if (spans.bits != 0) {
+		compute_span_signatures(in, spans, data.tables, data.increments, scan.span_signatures(), stream);
+		scan.join();
+		fill_zero(scan.span_grads(), spans.tasks() * width, stream);
+		dispatch_word(layout.block, in.degree, [&]<int N, int B>() {
+			launch_threads(total, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+				ew_span_grads_ker<T, N, B><<<grid, threads, 0, stream>>>(
+					layout, in.rows, spans, data, one_row(scan.span_grads(), width, spans.tasks()), in.degree, words, first, total);
+			});
+		});
+		scan.ends(scan.edges);
+	}
 	dispatch_word(layout.block, in.degree, [&]<int N, int B>() {
 		launch_threads(total, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_backward_ker<T, N, B><<<grid, threads, 0, stream>>>(layout, in.rows, data, in.degree, words, first, total);
+			ew_backward_ker<T, N, B><<<grid, threads, 0, stream>>>(
+				layout, in.rows, spans, data, one_row<const T>(scan.edges, width, spans.tasks()), in.degree, words, first, total);
 		});
 	});
 }
@@ -240,21 +290,27 @@ __global__ void ew_path_grad_ker(EwInputs<T> in, BackwardArrays<T> data, T* __re
 	out[offset * in.input.stride + index] = result;
 }
 
-// Adds the gradients of the tables, [tables, blocks, 1 + substeps, block, block].
+// Adds the gradients of the tables, [tables, blocks, 1 + substeps, block, block]. `parts` threads share the segments
+// of an element.
 template<typename T>
-__global__ void ew_table_grad_ker(EwInputs<T> in, BackwardArrays<T> data, T* __restrict__ out, uint64_t offset, uint64_t first, uint64_t count) {
-	const uint64_t index = thread_index(first);
-	if (index >= count) return;
+__global__ void ew_table_grad_ker(EwInputs<T> in, BackwardArrays<T> data, T* __restrict__ out, uint64_t offset, uint64_t parts, uint64_t first, uint64_t count) {
+	const uint64_t thread = thread_index(first), index = thread % count, part = thread / count;
+	if (part >= parts) return;
 	const EwLayout& layout = in.layout;
 	const uint64_t rows = layout.path_tables(), segments = layout.step_tables ? 1 : layout.steps;
 	const uint64_t element = index % layout.table_size(), row = index / layout.table_size(), batch = row / rows, begin = row % rows;
 	const uint64_t b = layout.block, column = element % b, i = element / b % b, m = element / layout.matrix() % (1 + layout.substeps);
 	const uint64_t block = element / (layout.matrix() * (1 + layout.substeps));
 	T sum = T(0);
-	if (m == 0) sum = data.decay_grads == nullptr ? T(0) : data.decay_grads[row * layout.decay_size() + (block * b + i) * b + column];
-	else for (uint64_t step = begin; step < begin + segments; ++step)
-		sum = fma(data.increment_grads[((batch * layout.steps + step) * layout.substeps + m - 1) * layout.dimension + block * b + i],
-			in.increment(offset + batch, step, block * b + column), sum);
+	if (m == 0) sum = data.decay_grads == nullptr || part != 0 ? T(0) : data.decay_grads[row * layout.decay_size() + (block * b + i) * b + column];
+	else {
+		const T* grad = data.increment_grads + ((batch * layout.steps + begin + part) * layout.substeps + m - 1) * layout.dimension + block * b + i;
+		const uint64_t stride = parts * layout.substeps * layout.dimension;
+		const uint32_t terms = static_cast<uint32_t>((segments - part + parts - 1) / parts);
+#pragma unroll 4
+		for (uint32_t t = 0; t < terms; ++t, grad += stride)
+			sum = fma(*grad, in.increment(offset + batch, begin + part + t * parts, block * b + column), sum);
+	}
 	myAtomicAdd(out + layout.table(batch, begin) * layout.table_size() + element, sum);
 }
 
@@ -291,23 +347,22 @@ struct TableBackward {
 
 template<typename T>
 struct GradientArrays {
+	static constexpr bool BACKWARD = true;
 	T *tables, *table_grads, *increments, *increment_grads, *decay_grads, *scratch;
 	size_t increment_values, decay_values;  // per path
 
 	GradientArrays(const EwInputs<T>& in, uint64_t count, Arena<T>& arena) {
-		const char* const name = "CUDA ew_sig_backprop";
 		const EwLayout& layout = in.layout;
 		const bool weighted = uses_weighted_path(in);
 		const uint64_t table_count = layout.tables(count);
-		const size_t table_values = checked_cuda_size_mul(table_count, layout.table_size(), name);
-		increment_values = checked_cuda_size_mul(layout.steps * layout.substeps, layout.dimension, name);
+		increment_values = checked_cuda_size_mul(layout.steps * layout.substeps, layout.dimension, "CUDA ew_sig_backprop");
 		decay_values = weighted ? 0 : layout.path_tables() * layout.decay_size();
-		tables = arena.take(table_values);
-		table_grads = arena.take(table_values);
-		increments = arena.take(count * increment_values);
-		increment_grads = arena.take(count * increment_values);
-		decay_grads = weighted ? nullptr : arena.take(count * decay_values);
-		scratch = arena.take(std::max(table_scratch<T>(layout, table_count, true), weighted ? weighted_scratch(in, count, true) : 0));
+		tables = arena.take(table_count, layout.table_size());
+		table_grads = arena.take(table_count, layout.table_size());
+		increments = arena.take(count, increment_values);
+		increment_grads = arena.take(count, increment_values);
+		decay_grads = arena.take(count, decay_values);
+		scratch = arena.take(std::max(table_scratch<T>(layout, table_count, true), weighted ? weighted_scratch(in, count, true) : SpanScan<T>::values(in, count, true)));
 	}
 };
 
@@ -317,7 +372,7 @@ void ew_sig_backprop_cuda_(
 	uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock,
 	uint64_t dyadic_order, bool time_aug, T end_time, bool scalar_term, bool stream
 ) {
-	const auto in = make_inputs(path, decay, clock, dimension, length, degree, block_size, batch_decay, batch_clock,
+	auto in = make_inputs(path, decay, clock, dimension, length, degree, block_size, batch_decay, batch_clock,
 		dyadic_order, time_aug, end_time, scalar_term, stream);
 	const char* const name = "CUDA ew_sig_backprop";
 	const cudaStream_t cuda_stream = cusig_active_stream();
@@ -351,15 +406,16 @@ void ew_sig_backprop_cuda_(
 		else {
 			fill_zero(arrays.increment_grads, count * arrays.increment_values, cuda_stream);
 			fill_zero(arrays.decay_grads, count * arrays.decay_values, cuda_stream);
-			pull_states(in, data, count, cuda_stream);
+			pull_states(in, data, offset, count, arrays.scratch, cuda_stream);
 		}
 
 		const uint64_t values = count * in.input.stride, table_values = count * layout.path_tables() * layout.table_size();
 		launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
 			ew_path_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, path_out, offset, first, values);
 		});
-		launch_threads(table_values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_table_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, arrays.table_grads, offset, first, table_values);
+		const uint64_t parts = split_parts(table_values, layout.step_tables ? 1 : layout.steps);
+		launch_threads(table_values * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+			ew_table_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, arrays.table_grads, offset, parts, first, table_values);
 		});
 		if (own_tables) pull_tables(arrays, offset, count);
 		else if (offset + count == batch_size) pull_tables(arrays, 0, 1);

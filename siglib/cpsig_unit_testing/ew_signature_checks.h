@@ -129,6 +129,30 @@ void check_batches(double tolerance) {
 		}
 }
 
+// The last signature alone, and its gradients, agree with those of all signatures for a path that the GPU splits.
+template<template<typename> class Library>
+void check_long_path(double tolerance) {
+	for (const uint64_t block : { 1, 2, 4 })
+		for (const uint64_t length : { 130, 300 }) {
+			auto p = make_problem<double>(2, 4, length, 2, block, false, true, false);
+			for (double& x : p.path) x *= 0.1;
+			for (double& t : p.clock) t *= 5. / static_cast<double>(length);
+			auto all = p;
+			all.stream = true;
+			std::vector<double> derivs(p.values()), all_derivs(all.values());
+			const size_t width = derivs.size() / 2, stride = all_derivs.size() / 2;
+			for (size_t i = 0; i < derivs.size(); ++i) all_derivs[(i / width + 1) * stride - width + i % width] = derivs[i] = noise(i);
+			const auto sig = Library<double>::ew_sig(p), all_sig = Library<double>::ew_sig(all);
+			std::vector<double> last;
+			for (size_t b = 1; b <= 2; ++b) last.insert(last.end(), all_sig.begin() + b * stride - width, all_sig.begin() + b * stride);
+			expect_near(last, sig, tolerance);
+			const auto grads = Library<double>::ew_sig_backprop(p, sig, derivs), all_grads = Library<double>::ew_sig_backprop(all, all_sig, all_derivs);
+			expect_near(all_grads.path, grads.path, tolerance);
+			expect_near(all_grads.decay, grads.decay, tolerance);
+			expect_near(all_grads.clock, grads.clock, tolerance);
+		}
+}
+
 template<template<typename> class Library>
 void check_finite_differences() {
 	for (const uint64_t block : { 1, 2, 4 })

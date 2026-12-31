@@ -384,23 +384,49 @@ def test_cuda_states_larger_than_a_thread(dimension, block, degree, stream, cloc
 
 
 @skip_no_cuda
-@pytest.mark.parametrize("clock", ["uniform", "shared"])
-def test_cuda_long_path_with_large_blocks(clock):
-    path, decay, clock = _inputs((2,), 500, 5, 5, clock, strength=20.)
-    _check_cuda(.2 * path, decay, clock, 3, stream=True)
-
-
-@skip_no_cuda
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("clock", CLOCKS)
-@pytest.mark.parametrize("dimension,degree,length", [(6, 2, 160), (6, 3, 160), (5, 2, 1100), (5, 3, 1100)])
-def test_cuda_last_signature_of_long_path(dimension, degree, length, clock, dtype):
-    path, decay, clock = _inputs((3,), length, dimension, 1 if dimension == 5 else 2, clock)
-    _check_cuda(.2 * path, decay, clock, degree, dtype, 1e-9 if dtype == torch.float64 else 2e-3)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("dimension,block,degree,length", [
+    (6, 2, 2, 130), (6, 2, 3, 300), (5, 1, 2, 1100), (5, 1, 3, 1100), (4, 2, 5, 260),
+    (5, 5, 3, 500), (9, 9, 2, 700), (4, 4, 4, 260), (2, 2, 2, 8194)])
+def test_cuda_long_paths(dimension, block, degree, length, stream, clock, dtype):
+    """These are split into spans of time, the last of which are shorter or, for the longest path, empty."""
+    tol = 1e-9 if dtype == torch.float64 else 2e-3
+    for i, strength in enumerate([1., 20.]):
+        path, decay, times = _inputs((3,), length, dimension, block, clock, strength=strength)
+        _check_cuda(.2 * path, decay, times, degree, dtype, tol, stream=stream, scalar_term=i == 0)
 
 
 @skip_no_cuda
-@pytest.mark.parametrize("block,degree,length", [(2, 3, 8), (4, 4, 8), (2, 2, 160), (2, 3, 160)])
+@pytest.mark.parametrize("block,clock", [(2, "uniform"), (2, "batched"), (4, "shared")])
+def test_cuda_long_paths_in_many_chunks(block, clock):
+    path, decay, clock = _inputs((150,), 600, 8, block, clock)
+    _check_cuda(.2 * path, decay, clock, 3, tol=1e-8, stream=True)
+
+
+@skip_no_cuda
+def test_cuda_smaller_last_chunk():
+    """The last chunk has fewer paths than the others, and sums them in more parts."""
+    path = .02 * torch.randn(2341, 1976, 7, dtype=torch.float32, device="cuda")
+    decay = torch.ones(7, dtype=torch.float32, device="cuda")
+    expected = torch.cat([torch_api.ew_sig(part, decay, 4) for part in path.split(600)])
+    torch.testing.assert_close(torch_api.ew_sig(path, decay, 4), expected, rtol=1e-3, atol=1e-3)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dimension,block,degree", [(2, 1, 3), (2, 2, 2), (9, 9, 2)])
+def test_cuda_long_paths_with_extreme_decay(dimension, block, degree, dtype, stream):
+    path, decay, _ = _inputs((2,), 257, dimension, block, "uniform")
+    decay = torch.ones_like(decay) if block == 1 else torch.eye(block, dtype=decay.dtype).expand(decay.shape)
+    clock = torch.linspace(0, 1e10, 257, dtype=torch.float64)
+    _check_cuda(path, decay, clock, degree, dtype, 1e-9 if dtype == torch.float64 else 1e-3, stream=stream)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("block,degree,length", [(2, 3, 8), (4, 4, 8), (2, 2, 160), (2, 3, 160), (4, 4, 160), (4, 2, 300)])
 @pytest.mark.parametrize("stream", [False, True])
 def test_cuda_graph_replay(stream, block, degree, length):
     """A captured graph also holds for a decay and a clock other than those it was captured with."""

@@ -14,7 +14,7 @@
  * ========================================================================= */
 
 #include "cusig.h"
-#include "signature/cu_ew_signature_common.cuh"
+#include "signature/cu_ew_signature_spans.cuh"
 #include "common/cu_macros.h"
 
 namespace cuda_ew {
@@ -43,86 +43,109 @@ void compute_tables(const EwInputs<T>& in, T* tables, uint64_t offset, uint64_t 
 	launch_tables<T, ew_flow::FORWARD_SCRATCH>(in.layout, in.layout.tables(count), scratch, TableForward<T>{ in, tables, offset }, stream);
 }
 
+// A thread takes a channel of a segment.
 template<typename T>
 __global__ void ew_increments_ker(EwInputs<T> in, const T* __restrict__ tables, T* __restrict__ out, uint64_t offset, uint64_t first, uint64_t count) {
 	const uint64_t index = thread_index(first);
 	if (index >= count) return;
 	const EwLayout& layout = in.layout;
-	const uint64_t b = layout.block, channel = index % layout.dimension, m = index / layout.dimension % layout.substeps;
-	const uint64_t segment = index / (layout.dimension * layout.substeps), batch = segment / layout.steps, step = segment % layout.steps;
+	const uint64_t channel = index % layout.dimension, segment = index / layout.dimension, batch = segment / layout.steps, step = segment % layout.steps;
+	const uint32_t b = static_cast<uint32_t>(layout.block), substeps = static_cast<uint32_t>(layout.substeps);
 	const uint64_t block = channel / b;
-	const T* const row = table_block(tables, layout, layout.table(batch, step), block) + ((m + 1) * b + channel % b) * b;
-	T sum = T(0);
-	for (uint64_t c = 0; c < b; ++c) sum = fma(row[c], in.increment(offset + batch, step, block * b + c), sum);
-	out[index] = sum;
+	const T* row = table_block(tables, layout, layout.table(batch, step), block) + layout.matrix() + channel % b * b;
+	out += segment * substeps * layout.dimension + channel;
+	for (uint32_t m = 0; m < substeps; ++m, row += layout.matrix(), out += layout.dimension) {
+		T sum = T(0);
+		for (uint32_t c = 0; c < b; ++c) sum = fma(row[c], in.increment(offset + batch, step, block * b + c), sum);
+		*out = sum;
+	}
 }
 
 template<typename T>
 void compute_increments(const EwInputs<T>& in, const T* tables, T* increments, uint64_t offset, uint64_t count, cudaStream_t stream) {
-	const uint64_t values = count * in.layout.steps * in.layout.substeps * in.layout.dimension;
-	launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-		ew_increments_ker<T><<<grid, threads, 0, stream>>>(in, tables, increments, offset, first, values);
+	const uint64_t channels = count * in.layout.steps * in.layout.dimension;
+	launch_threads(channels, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+		ew_increments_ker<T><<<grid, threads, 0, stream>>>(in, tables, increments, offset, first, channels);
 	});
 }
 
+// Computes the states of the spans from the `starts` before them, or from empty ones if that is null. Writes the states
+// of all segments to `out`, or if that is null only those after the spans to `ends`.
 template<typename T, int N, int B>
 __global__ void ew_forward_ker(
-	EwLayout layout, SignatureRows rows, const T* __restrict__ tables, const T* __restrict__ increments, T* __restrict__ out,
-	int degree, uint64_t words, uint64_t first, uint64_t count
+	EwLayout layout, SignatureRows rows, Spans spans, const T* __restrict__ tables, const T* __restrict__ increments,
+	SigRows<const T> starts, SigRows<T> ends, T* __restrict__ out, int degree, uint64_t words, uint64_t first, uint64_t count
 ) {
 	const uint64_t index = thread_index(first);
 	if (index >= count) return;
 	const BlockWord<N, B> w(index % words, layout, degree);
 	const WordOps<T, N, B> ops{ w };
-	const uint64_t batch = index / words;
+	const uint64_t task = index / words, batch = spans.path(task), begin = spans.begin(task), end = min(begin + spans.steps, layout.steps);
 	constexpr int CAPACITY = w.CAPACITY;
 	T s[level_offset(B, CAPACITY + 1)], buffer[word_count(B, CAPACITY)], z[CAPACITY * B], decay[CAPACITY * B * B];
-	out += batch * rows.stride();
-	increments += batch * layout.steps * layout.substeps * layout.dimension;
-	unrolled(w.offset(w.degree() + one), [&](uint32_t i) { s[i] = T(0); });
-	for (uint64_t step = 0; step < layout.steps; ++step) {
-		if (step == 1 || (step > 1 && layout.step_tables)) load_decay(decay, w, tables, layout, layout.table(batch, step));
-		if (step > 0) ops.apply_decay(s, decay, buffer);
+	const bool writes = out != nullptr;
+	increments += (batch * layout.steps + begin) * layout.substeps * layout.dimension;
+	const T* const start = starts.data == nullptr ? nullptr : starts.at(task, 0) - 1;  // positions count the scalar term
+	repeat(w.degree(), [&](auto k) { w.each_value(k, [&](uint32_t i, uint64_t position) { s[i] = start == nullptr ? T(0) : start[position]; }); });
+	auto store = [&](T* row) { w.each_owned([&](uint32_t i, uint64_t position) { row[position] = s[i]; }); };
+	for (uint64_t step = begin; step < end; ++step) {
+		if (step == begin || layout.step_tables) load_decay(decay, w, tables, layout, layout.table(batch, step));
+		if (step > 0) ops.template apply_decay<false>(s, decay, buffer);
 		for (uint64_t m = 0; m < layout.substeps; ++m, increments += layout.dimension) {
 			ops.gather(z, increments);
 			ops.template multiply_exp<1>(s, z, w.degree());
 		}
-		T* const row = out + rows.offset(step) - rows.skip;
-		repeat(w.degree(), [&](auto k) {
-			if (k >= w.first_owned) w.each_value(k, [&](uint32_t i, uint64_t position) { row[position] = s[i]; });
-		});
+		if (!writes) continue;
+		T* const row = out + batch * rows.stride() + rows.offset(step) - rows.skip;
+		store(row);
 		if (rows.skip == 0 && w.first_owned == 0 && w.letters[0] == 0) row[0] = T(1);
 	}
+	if (!writes) store(ends.at(task, 0) - 1);
 }
 
 template<typename T>
-void compute_states(const EwInputs<T>& in, const T* tables, const T* increments, T* out, uint64_t count, cudaStream_t stream) {
+void run_spans(
+	const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, const T* starts, T* ends, T* out, cudaStream_t stream
+) {
 	const EwLayout& layout = in.layout;
-	const uint64_t words = host_power(layout.blocks(), in.degree), total = checked_cuda_size_mul(count, words, "CUDA ew_sig");
+	const uint64_t words = host_power(layout.blocks(), in.degree), total = checked_cuda_size_mul(spans.tasks(), words, "CUDA ew_sig"), width = in.rows.size - 1;
 	dispatch_word(layout.block, in.degree, [&]<int N, int B>() {
 		launch_threads(total, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_forward_ker<T, N, B><<<grid, threads, 0, stream>>>(layout, in.rows, tables, increments, out, in.degree, words, first, total);
+			ew_forward_ker<T, N, B><<<grid, threads, 0, stream>>>(layout, in.rows, spans, tables, increments,
+				one_row(starts, width, spans.tasks()), one_row(ends, width, spans.tasks()), out, in.degree, words, first, total);
 		});
 	});
 }
 
-// The signature of a path without segments.
 template<typename T>
-__global__ void ew_identity_ker(T* out, uint64_t width, bool scalar_term, uint64_t first, uint64_t count) {
-	const uint64_t index = thread_index(first);
-	if (index < count) out[index] = scalar_term && index % width == 0 ? T(1) : T(0);
+void compute_span_signatures(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, T* out, cudaStream_t stream) {
+	run_spans<T>(in, spans, tables, increments, nullptr, out, nullptr, stream);
+}
+
+template<typename T>
+void compute_states(const EwInputs<T>& in, const T* tables, const T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream) {
+	const Spans spans = in.spans(count);
+	Arena<T> arena{ scratch };
+	const SpanScan<T> scan(in, offset, spans, false, arena, stream);
+	if (spans.bits != 0) {
+		compute_span_signatures(in, spans, tables, increments, scan.span_signatures(), stream);
+		scan.join();
+		scan.starts();
+	}
+	run_spans<T>(in, spans, tables, increments, scan.edges, nullptr, out, stream);
 }
 
 template<typename T>
 struct ForwardArrays {
+	static constexpr bool BACKWARD = false;
 	T *tables, *increments, *scratch;
 
 	ForwardArrays(const EwInputs<T>& in, uint64_t count, Arena<T>& arena) {
 		const EwLayout& layout = in.layout;
 		const uint64_t table_count = layout.tables(count);
-		tables = arena.take(checked_cuda_size_mul(table_count, layout.table_size(), "CUDA ew_sig"));
-		increments = arena.take(checked_cuda_size_mul(count * layout.steps * layout.substeps, layout.dimension, "CUDA ew_sig"));
-		scratch = arena.take(std::max(table_scratch<T>(layout, table_count, false), uses_weighted_path(in) ? weighted_scratch(in, count, false) : 0));
+		tables = arena.take(table_count, layout.table_size());
+		increments = arena.take(count * layout.steps * layout.substeps, layout.dimension);
+		scratch = arena.take(std::max(table_scratch<T>(layout, table_count, false), uses_weighted_path(in) ? weighted_scratch(in, count, false) : SpanScan<T>::values(in, count, false)));
 	}
 };
 
@@ -132,16 +155,15 @@ void ew_sig_cuda_(
 	uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug, T end_time,
 	bool scalar_term, bool stream
 ) {
-	const auto in = make_inputs(path, decay, clock, dimension, length, degree, block_size, batch_decay, batch_clock,
+	auto in = make_inputs(path, decay, clock, dimension, length, degree, block_size, batch_decay, batch_clock,
 		dyadic_order, time_aug, end_time, scalar_term, stream);
 	const cudaStream_t cuda_stream = cusig_active_stream();
 	const EwLayout& layout = in.layout;
 	const uint64_t values = checked_cuda_size_mul(batch_size, in.rows.stride(), "CUDA ew_sig");
 	if (values == 0) return;
 	if (layout.steps == 0 || degree == 0) {
-		launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_identity_ker<T><<<grid, threads, 0, cuda_stream>>>(out, in.rows.width(), scalar_term, first, values);
-		});
+		fill_zero(out, values, cuda_stream);
+		write_scalar_terms(out, in.rows, batch_size, cuda_stream);
 		check_cuda_kernel_launch();
 		return;
 	}
@@ -154,14 +176,15 @@ void ew_sig_cuda_(
 		if (own_tables) compute_tables(in, arrays.tables, offset, count, arrays.scratch, cuda_stream);
 		compute_increments(in, arrays.tables, arrays.increments, offset, count, cuda_stream);
 		if (uses_weighted_path(in)) compute_weighted_states(in, arrays.increments, rows, offset, count, arrays.scratch, cuda_stream);
-		else compute_states(in, arrays.tables, arrays.increments, rows, count, cuda_stream);
+		else compute_states(in, arrays.tables, arrays.increments, rows, offset, count, arrays.scratch, cuda_stream);
 	});
 	check_cuda_kernel_launch();
 }
 
 #define INSTANTIATE_EW(T) \
 	template void compute_tables(const EwInputs<T>&, T*, uint64_t, uint64_t, T*, cudaStream_t); \
-	template void compute_increments(const EwInputs<T>&, const T*, T*, uint64_t, uint64_t, cudaStream_t);
+	template void compute_increments(const EwInputs<T>&, const T*, T*, uint64_t, uint64_t, cudaStream_t); \
+	template void compute_span_signatures(const EwInputs<T>&, const Spans&, const T*, const T*, T*, cudaStream_t);
 INSTANTIATE_EW(float)
 INSTANTIATE_EW(double)
 #undef INSTANTIATE_EW

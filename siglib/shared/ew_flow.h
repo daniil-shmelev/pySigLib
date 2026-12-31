@@ -76,7 +76,7 @@ namespace ew_flow {
 // The Taylor degree for phi on matrices of norm at most 1/2, accurate to machine precision.
 template<typename T>
 constexpr int TAYLOR_DEGREE = sizeof(T) == 4 ? 7 : 13;
-constexpr int MAX_DOUBLINGS = 24;
+constexpr int MAX_DOUBLINGS = 64;
 
 // Matrices of scratch space.
 constexpr uint64_t FORWARD_SCRATCH = 4, BACKWARD_SCRATCH = 10;

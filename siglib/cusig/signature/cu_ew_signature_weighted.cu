@@ -14,23 +14,28 @@
  * ========================================================================= */
 
 #include "cusig.h"
-#include "signature/cu_ew_signature_transform.cuh"
+#include "signature/cu_ew_signature_spans.cuh"
 #include "common/cu_macros.h"
 #include "signature_method.h"
 
 #include <numeric>
+#include <optional>
 #include <vector>
 
 // The EWS as a signature of a weighted path, for the last signature alone and for decay blocks whose state
 // does not fit in a thread.
 //
-// The segments are split into windows. Let E_t = exp(-tau_t A) with the time tau_t from the end of segment
-// t to that of its window. In a window, R_t = E_t S_t is a plain signature: it follows R <- R * exp(y) with
-// the weighted increments y = E_t W_m dX. So a window takes the steps of the signature kernels, one
-// thread per word, and S_t = E_t^-1 R_t afterwards. The next window starts from its own E applied to S_e.
+// The last signature alone is that of one weighted path, whose increments are discounted to its end:
+// y = E_t W_m dX with E_t = exp(-tau_t A) and the time tau_t from the end of segment t to that of the path. The spans
+// of this path are ordinary signatures and their product is the result.
 //
-// The windows are short enough for E^-1 not to amplify rounding errors. The last signature alone needs
-// no E^-1, and is the signature of one weighted path.
+// For all signatures, every span is split into windows and tau_t ends with the window. In a window, R_t = E_t S_t
+// is a plain signature: it follows R <- R * exp(y). So a window takes the steps of the signature kernels, one
+// thread per word, and S_t = E_t^-1 R_t afterwards. The next window starts from its own E applied to S_e. The
+// windows are short enough for E^-1 not to amplify rounding errors.
+//
+// A first pass over the spans, each from an empty state, gives their signatures and with them the states that they
+// start from. The second pass starts from those and writes the output. The gradients work the same way backwards.
 namespace cuda_ew {
 
 namespace {
@@ -40,7 +45,7 @@ namespace {
 constexpr double MAX_SPREAD = 10., MAX_DECAY = 20.;
 
 struct Window {
-	uint64_t begin, end;  // segments
+	uint64_t begin, end;  // segments of every span
 };
 
 // ---------------------------------------------------------------------------
@@ -77,15 +82,17 @@ struct DecayRates {
 	}
 };
 
+// The largest cost of a segment over the spans of all groups
 template<typename T>
-__global__ void ew_costs_ker(EwInputs<T> in, const T* rates, T* costs, uint64_t offset, uint64_t groups, uint64_t first) {
+__global__ void ew_costs_ker(EwInputs<T> in, Frames<T> frames, const T* rates, T* costs, uint64_t offset, uint64_t first) {
 	const uint64_t step = thread_index(first);
 	const EwLayout& layout = in.layout;
-	if (step >= layout.steps) return;
+	if (step >= frames.spans.steps) return;
 	T cost = T(0);
-	for (uint64_t group = 0; group < groups; ++group) {
-		const T h = fabs(clock_step(in, offset, layout.table(group, step)));
-		const T* const row = rates + (layout.decay_stride ? group * layout.blocks() : 0);
+	for (uint64_t group = 0; group < frames.groups; ++group) {
+		const uint64_t task = group * frames.tasks, path = frames.spans.path(task), point = frames.spans.begin(task) + step;
+		const T h = fabs(elapsed(in, offset + path, point, point + 1));
+		const T* const row = rates + (layout.decay_stride ? path * layout.blocks() : 0);
 		for (uint64_t block = 0; block < layout.blocks(); ++block) {
 			const T value = h * row[block];
 			if (!(value <= cost)) cost = value;  // keeps a NaN
@@ -116,35 +123,36 @@ __global__ void ew_windows_ker(const T* costs, uint32_t* ends, uint64_t steps) {
 
 // Values of space to choose the windows.
 template<typename T>
-size_t window_values(const EwLayout& layout, uint64_t groups) {
-	return (layout.decay_stride ? groups : 1) * layout.blocks() + layout.steps;
+size_t window_values(const EwLayout& layout, const Spans& spans) {
+	return (layout.decay_stride ? spans.paths : 1) * layout.blocks() + spans.steps;
 }
 
-// Chooses windows that suit the paths of all groups. Path `offset` is in group 0.
+// Chooses windows that suit all spans of all paths. Path `offset` is in group 0.
 template<typename T>
 std::vector<Window> make_windows(const EwInputs<T>& in, const Frames<T>& frames, T* values, T* scratch, uint64_t offset, cudaStream_t stream) {
 	const EwLayout& layout = in.layout;
-	std::vector<uint32_t> ends(layout.steps);
+	const uint64_t steps = frames.spans.steps;
+	std::vector<uint32_t> ends(steps);
 	cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
 	CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
 	if (capture != cudaStreamCaptureStatusNone) {
 		// The windows of a captured graph cannot depend on the decay
-		ew_windows_ker<T><<<1, 1, 0, stream>>>(nullptr, frames.ends, layout.steps);
+		ew_windows_ker<T><<<1, 1, 0, stream>>>(nullptr, frames.ends, steps);
 		std::iota(ends.begin(), ends.end(), 0u);
 	}
 	else {
-		const uint64_t decays = layout.decay_stride ? frames.groups : 1;
+		const uint64_t decays = layout.decay_stride ? frames.spans.paths : 1;
 		T* const costs = values + decays * layout.blocks();
 		launch_tables<T, ew_flow::FORWARD_SCRATCH>(layout, decays, scratch, DecayRates<T>{ in, values, offset }, stream);
-		launch_threads(layout.steps, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_costs_ker<T><<<grid, threads, 0, stream>>>(in, values, costs, offset, frames.groups, first);
+		launch_threads(steps, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+			ew_costs_ker<T><<<grid, threads, 0, stream>>>(in, frames, values, costs, offset, first);
 		});
-		ew_windows_ker<T><<<1, 1, 0, stream>>>(costs, frames.ends, layout.steps);
-		CUDA_CHECK(cudaMemcpyAsync(ends.data(), frames.ends, layout.steps * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+		ew_windows_ker<T><<<1, 1, 0, stream>>>(costs, frames.ends, steps);
+		CUDA_CHECK(cudaMemcpyAsync(ends.data(), frames.ends, steps * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
 		CUDA_CHECK(cudaStreamSynchronize(stream));
 	}
 	std::vector<Window> windows;
-	for (uint64_t begin = 0; begin < layout.steps; begin = windows.back().end) windows.push_back({ begin, ends[begin] + uint64_t(1) });
+	for (uint64_t begin = 0; begin < steps; begin = windows.back().end) windows.push_back({ begin, ends[begin] + uint64_t(1) });
 	return windows;
 }
 
@@ -152,22 +160,28 @@ std::vector<Window> make_windows(const EwInputs<T>& in, const Frames<T>& frames,
 // Matrices
 // ---------------------------------------------------------------------------
 
-// Block `block` of row `row` of the frames, [groups, steps].
+// Block `block` of row `row` of the frames, [groups, steps]. For the last segment of a window, tau is the duration
+// of the next one. After the last window of a span that is the first one, because all spans have the same windows.
 template<typename T>
 struct FrameRow {
 	uint64_t step, index;
+	bool used;
 	uint64_t decay, begin, end;  // positions in the decays, and of the times between which tau_t is in the clocks
 	T tau;
 
 	__device__ __forceinline__ FrameRow(const EwInputs<T>& in, const Frames<T>& frames, uint64_t offset, uint64_t row, uint64_t block) {
 		const EwLayout& layout = in.layout;
-		const uint64_t group = row / layout.steps, path = offset + group;
-		step = row % layout.steps;
+		const Spans& spans = frames.spans;
+		const uint64_t group = row / spans.steps, task = group * frames.tasks, path = offset + spans.path(task);
+		step = row % spans.steps;
 		index = frames.index(group, step, block);
+		const uint64_t next = step + 1 < spans.steps ? step + 1 : 0;
+		used = next != 0 || spans.bits != 0;
+		const uint64_t from = used ? next : spans.steps, to = used ? frames.end(frames.last(step) ? next : step) + 1 : from;
 		decay = path * layout.decay_stride + block * layout.matrix();
-		begin = path * layout.clock_stride + step + 1;
-		end = path * layout.clock_stride + frames.target(step) + 1;
-		tau = in.clock == nullptr ? in.input.time_scale * T(end - begin) : in.clock[end] - in.clock[begin];
+		begin = path * layout.clock_stride + min(spans.begin(task) + from, layout.steps);
+		end = path * layout.clock_stride + min(spans.begin(task) + to, layout.steps);
+		tau = elapsed(in, path, spans.begin(task) + from, spans.begin(task) + to);
 	}
 };
 
@@ -200,7 +214,7 @@ struct FramesBackward {
 	template<class Ops>
 	__device__ void operator()(const Ops& ops, uint64_t row, uint64_t block, T* scratch) const {
 		const FrameRow<T> at(in, frames, offset, row, block);
-		if (at.step + 1 == in.layout.steps) return;
+		if (!at.used) return;
 		const T* const decay = in.decay + at.decay;
 		T* const grad = frames.gradient(at.index);
 		T* const contraction = frames.contraction(at.index);
@@ -230,133 +244,175 @@ struct FramesBackward {
 // The weighted path
 // ---------------------------------------------------------------------------
 
-// The increments of the weighted paths, [count, 1 + pieces, dimension]. Row 0 is only used by their points,
+// The increments of the weighted paths, [tasks, 1 + pieces, dimension]. Row 0 is only used by their points,
 // which start at zero.
 template<typename T>
 struct WeightedPath {
 	T* points;
 	uint64_t dimension, pieces;
+	Spans spans;
+	T* totals;  // to sum over the spans in parts, [parts, tasks, dimension]
 
+	__host__ __device__ uint64_t channels() const { return spans.tasks() * dimension; }
+	// Summing in parts takes two passes, which needs idle threads
+	uint64_t sum_parts() const { return channels() < FULL_DEVICE / 4 ? split_parts(channels(), spans.steps) : 1; }
+	// The size of `totals` for this many paths or fewer, which can have more parts
+	uint64_t most_totals() const { return std::min(channels() * spans.steps, std::max(channels(), FULL_DEVICE)); }
 	__host__ __device__ uint64_t stride() const { return (1 + pieces) * dimension; }
-	__host__ __device__ T* increments(uint64_t path) const { return points + path * stride() + dimension; }
+	__host__ __device__ T* increments(uint64_t task) const { return points + task * stride() + dimension; }
 };
 
-// Between the increments z = W_m dX, [count, steps, substeps, dimension], and y = E z: writes y, or with
-// Transpose the gradient of z from that of y.
-template<typename T, bool Transpose>
-__global__ void ew_weight_ker(Frames<T> frames, T* __restrict__ z, WeightedPath<T> path, uint64_t first, uint64_t count) {
-	const uint64_t index = thread_index(first);
-	if (index >= count) return;
-	const EwLayout& layout = frames.layout;
-	const uint64_t b = layout.block, channel = index % layout.dimension, i = channel % b;
-	const uint64_t segment = index / (layout.dimension * layout.substeps), step = segment % layout.steps, batch = segment / layout.steps;
-	T* const y = path.increments(batch) + index % (path.pieces * path.dimension);
-	T& out = Transpose ? z[index] : *y;
-	const T* const in = (Transpose ? y : z + index) - i;  // the values of the block
-	if (frames.last(step)) { out = in[i]; return; }
-	const T* const matrix = frames.to_end(frames.index(frames.group(batch), step, channel / b));
-	T sum = T(0);
-	for (uint64_t c = 0; c < b; ++c) sum = fma(matrix[Transpose ? c * b + i : i * b + c], in[c], sum);
-	out = sum;
-}
+// Idle threads split the spans further, into parts of equal length. A thread takes a channel of a part, so that the
+// lanes of a warp read neighbouring values.
+struct Part {
+	uint64_t channel, task, index;
+	uint64_t begin, end;  // segments of the span
+	bool exists;
 
-template<bool Transpose, typename T>
-void weight_increments(const Frames<T>& frames, T* z, const WeightedPath<T>& path, uint64_t count, cudaStream_t stream) {
-	const uint64_t values = count * path.pieces * path.dimension;
-	launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-		ew_weight_ker<T, Transpose><<<grid, threads, 0, stream>>>(frames, z, path, first, values);
-	});
-}
-
-// Writes the gradients of the matrices E_t in y = E_t z.
-template<typename T>
-__global__ void ew_weight_grad_ker(Frames<T> frames, const T* __restrict__ z, WeightedPath<T> path_grads, uint64_t first, uint64_t count) {
-	const uint64_t index = thread_index(first);
-	if (index >= count) return;
-	const EwLayout& layout = frames.layout;
-	const uint64_t b = layout.block, element = index % layout.matrix(), i = element / b, c = element % b, matrix = index / layout.matrix();
-	const uint64_t block = matrix % layout.blocks(), row = matrix / layout.blocks(), step = row % layout.steps, group = row / layout.steps;
-	const uint64_t begin = step * layout.substeps, end = begin + layout.substeps;
-	T sum = T(0);
-	if (!frames.last(step)) for (uint64_t path = group; path < group + frames.paths; ++path) {
-		const T* const from_y = path_grads.increments(path) + block * b + i;
-		const T* const from_z = z + path * path_grads.pieces * layout.dimension + block * b + c;
-		for (uint64_t m = begin; m < end; ++m) sum = fma(from_y[m * layout.dimension], from_z[m * layout.dimension], sum);
+	__device__ __forceinline__ Part(uint64_t first, uint64_t channels, uint64_t dimension, uint64_t steps, uint64_t parts) {
+		const uint64_t thread = thread_index(first), length = (steps + parts - 1) / parts;
+		index = thread / channels;
+		exists = index < parts;
+		channel = thread % channels % dimension;
+		task = thread % channels / dimension;
+		begin = min(index * length, steps);
+		end = min(begin + length, steps);
 	}
-	frames.gradient(matrix)[element] = sum;
-}
+};
 
-// Turns the increments into the points of the path, or with Transpose the gradient of the points into that
-// of the increments. A warp sums up a channel.
-template<typename T, bool Transpose>
-__global__ void ew_accumulate_ker(WeightedPath<T> path, uint64_t first, uint64_t count) {
-	const uint64_t index = first / 32 + static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
-	if (index >= count) return;
-	const int lane = threadIdx.x & 31;
-	T* const values = path.increments(index / path.dimension) + index % path.dimension;
-	if (!Transpose && lane == 0) *(values - path.dimension) = T(0);
+enum class Weighting { increments, points, gradient };
+
+// Between the increments z = W_m dX, [count, steps, substeps, dimension], and y = E z: writes y, or the points of the
+// path with these increments, or the gradient of z from that of y. The spans of the frames can be longer than those
+// of the path. The path stays constant after its end. The points take a single part.
+template<typename T, Weighting MODE>
+__global__ void ew_weight_ker(Frames<T> frames, T* __restrict__ z, WeightedPath<T> y, uint64_t parts, uint64_t first) {
+	const Part part(first, y.channels(), y.dimension, y.spans.steps, parts);
+	if (!part.exists) return;
+	constexpr bool GRADIENT = MODE == Weighting::gradient;
+	const EwLayout& layout = frames.layout;
+	const uint64_t path = y.spans.path(part.task), begin = y.spans.begin(part.task);
+	const uint32_t b = static_cast<uint32_t>(layout.block), i = static_cast<uint32_t>(part.channel % b), substeps = static_cast<uint32_t>(layout.substeps);
+	const uint64_t group = frames.spans.task(path, begin) / frames.tasks, offset = begin % frames.spans.steps;
+	T* from = z + (path * layout.steps + begin + part.begin) * substeps * layout.dimension + part.channel;
+	T* to = y.increments(part.task) + part.begin * substeps * layout.dimension + part.channel;
+	if (part.index == 0 && !GRADIENT) *(to - layout.dimension) = T(0);
 	T total = T(0);
-	for (uint64_t begin = 0; begin < path.pieces; begin += 32) {
-		const uint64_t i = begin + lane;
-		T* const at = i < path.pieces ? values + (Transpose ? path.pieces - 1 - i : i) * path.dimension : nullptr;
-		T value = at ? *at : T(0);
-		for (int shift = 1; shift < 32; shift <<= 1) {
-			const T other = __shfl_up_sync(0xffffffff, value, shift);
-			if (lane >= shift) value += other;
+	for (uint64_t step = part.begin; step < part.end; ++step) {
+		const bool exists = begin + step < layout.steps, last = frames.last(offset + step);
+		if (GRADIENT && !exists) return;
+		const T* const matrix = frames.to_end(frames.index(group, offset + step, part.channel / b)) + (GRADIENT ? i : i * b);
+		for (uint32_t m = 0; m < substeps; ++m, from += layout.dimension, to += layout.dimension) {
+			const T* const in = (GRADIENT ? to : from) - i;  // the values of the block
+			T value = T(0);
+			if (exists && last) value = in[i];
+			else if (exists) for (uint32_t c = 0; c < b; ++c) value = fma(matrix[GRADIENT ? c * b : c], in[c], value);
+			total = MODE == Weighting::points ? total + value : value;
+			*(GRADIENT ? from : to) = total;
 		}
-		value += total;
-		if (at) *at = value;
-		total = __shfl_sync(0xffffffff, value, 31);
 	}
 }
 
-template<bool Transpose, typename T>
-void accumulate(const WeightedPath<T>& path, uint64_t count, cudaStream_t stream) {
-	const uint64_t channels = count * path.dimension;
-	launch_threads(channels * 32, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-		ew_accumulate_ker<T, Transpose><<<grid, threads, 0, stream>>>(path, first, channels);
+template<Weighting MODE, typename T>
+void weight_increments(const Frames<T>& frames, T* z, const WeightedPath<T>& y, cudaStream_t stream) {
+	const uint64_t channels = y.channels(), parts = MODE == Weighting::points ? 1 : split_parts(channels, y.spans.steps);
+	launch_threads(channels * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+		ew_weight_ker<T, MODE><<<grid, threads, 0, stream>>>(frames, z, y, parts, first);
 	});
 }
 
-void check_call(int code) {
-	if (code != 0) throw coded_runtime_error(code, cusig_last_error_message());
+// Replaces the values of all pieces by their sums from the start of the span, or from its end with REVERSE. The sums
+// start from the totals of the parts before, which another pass with TOTALS writes first.
+template<typename T, bool REVERSE, bool TOTALS>
+__global__ void ew_accumulate_ker(WeightedPath<T> path, uint64_t parts, uint64_t first) {
+	const Part part(first, path.channels(), path.dimension, path.spans.steps, parts);
+	if (!part.exists) return;
+	const uint64_t substeps = path.pieces / path.spans.steps;
+	T* const values = path.increments(part.task) + part.channel + (REVERSE ? path.pieces - 1 : 0) * path.dimension;
+	auto part_total = [&](uint64_t i) -> T& { return path.totals[(i * path.spans.tasks() + part.task) * path.dimension + part.channel]; };
+	T total = T(0);
+	if (!TOTALS) for (uint64_t i = 0; i < part.index; ++i) total += part_total(i);
+	for (uint64_t i = part.begin * substeps; i < part.end * substeps; ++i) {
+		T* const value = REVERSE ? values - i * path.dimension : values + i * path.dimension;
+		total += *value;
+		if (!TOTALS) *value = total;
+	}
+	if (TOTALS) part_total(part.index) = total;
 }
 
-// The method for `sig`. Its automatic choice is made for shorter paths than the weighted ones, which have
-// several pieces per segment. For long paths, prefix-suffix is up to 17 times as fast in the forward pass of
-// degree 2, and more in the backward pass of degree 3, unless the batch keeps the device busy.
-template<typename T>
-int path_method(const WeightedPath<T>& path, int degree, uint64_t count, bool backward) {
-	const bool prefix_suffix = degree == (backward ? 3 : 2) && path.pieces >= 512
-		&& count * path.dimension <= std::min<uint64_t>(path.pieces, 1024);
-	return prefix_suffix ? signature_method::prefix_suffix : signature_method::automatic;
+template<bool REVERSE, typename T>
+void accumulate(const WeightedPath<T>& path, cudaStream_t stream) {
+	const uint64_t parts = path.sum_parts();
+	auto pass = [&]<bool TOTALS>() {
+		launch_threads(path.channels() * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+			ew_accumulate_ker<T, REVERSE, TOTALS><<<grid, threads, 0, stream>>>(path, parts, first);
+		});
+	};
+	if (parts > 1) pass.template operator()<true>();
+	pass.template operator()<false>();
 }
 
+// Writes the points of the weighted path.
 template<typename T>
-void path_signature(const EwInputs<T>& in, const WeightedPath<T>& path, T* out, uint64_t count) {
-	const auto call = [] { if constexpr (std::is_same_v<T, float>) return signature_cuda_f; else return signature_cuda_d; }();
-	check_call(call(path.points, out, count, path.dimension, path.pieces + 1, in.degree, false, false, T(1),
-		in.rows.skip == 0, nullptr, 0, 0, 0, path_method(path, in.degree, count, false), 0, false));
+void weight_points(const Frames<T>& frames, T* z, const WeightedPath<T>& y, cudaStream_t stream) {
+	if (y.sum_parts() == 1) return weight_increments<Weighting::points>(frames, z, y, stream);
+	weight_increments<Weighting::increments>(frames, z, y, stream);
+	accumulate<false>(y, stream);
 }
 
+// Adds the gradients of the matrices E_t in y = E_t z. `parts` threads share the paths of a group.
 template<typename T>
-void path_signature_backprop(const EwInputs<T>& in, const WeightedPath<T>& path, const WeightedPath<T>& grads, const T* derivs, const T* sig, uint64_t count) {
-	const auto call = [] { if constexpr (std::is_same_v<T, float>) return sig_backprop_cuda_f; else return sig_backprop_cuda_d; }();
-	check_call(call(path.points, grads.points, derivs, sig, count, path.dimension, path.pieces + 1, in.degree, false, false, T(1),
-		in.rows.skip == 0, nullptr, 0, 0, 0, path_method(path, in.degree, count, true), 0, false));
+__global__ void ew_weight_grad_ker(Frames<T> frames, const T* __restrict__ z, WeightedPath<T> y_grads, uint64_t parts, uint64_t first) {
+	const EwLayout& layout = frames.layout;
+	const uint64_t matrix_size = layout.matrix(), elements = frames.count() * matrix_size;
+	const uint64_t thread = thread_index(first), index = thread % elements, part = thread / elements;
+	if (part >= parts) return;
+	const uint64_t b = layout.block, element = index % matrix_size, matrix = index / matrix_size;
+	const uint64_t row = matrix / layout.blocks(), step = row % frames.spans.steps, group = row / frames.spans.steps;
+	if (frames.last(step)) return;
+	const uint64_t z_channel = matrix % layout.blocks() * b + element % b, y_channel = matrix % layout.blocks() * b + element / b;
+	const uint32_t size = static_cast<uint32_t>(layout.substeps * layout.dimension), dimension = static_cast<uint32_t>(layout.dimension);
+	T sum = T(0);
+	const uint64_t paths = min(frames.tasks, frames.spans.paths), z_stride = parts * layout.steps * size, y_stride = parts * y_grads.stride();
+	const uint32_t terms = static_cast<uint32_t>((paths - part + parts - 1) / parts);
+	for (uint64_t task = group * frames.tasks; task < (group + 1) * frames.tasks; task += paths) {
+		const uint64_t path = frames.spans.path(task) + part, segment = frames.spans.begin(task) + step;
+		if (segment >= layout.steps) continue;
+		const T* from_z = z + (path * layout.steps + segment) * size + z_channel;
+		const T* from_y = y_grads.increments(y_grads.spans.task(path, segment)) + segment % y_grads.spans.steps * size + y_channel;
+#pragma unroll 4
+		for (uint32_t i = 0; i < terms; ++i, from_z += z_stride, from_y += y_stride)
+			for (uint32_t m = 0; m < size; m += dimension) sum = fma(from_y[m], from_z[m], sum);
+	}
+	myAtomicAdd(frames.gradient(matrix) + element, sum);
+}
+
+// The signatures of all spans
+template<typename T>
+void path_signature(const EwInputs<T>& in, const WeightedPath<T>& path, T* out) {
+	check_call(for_type<T>(signature_cuda_f, signature_cuda_d)(path.points, out, path.spans.tasks(), path.dimension, path.pieces + 1, in.degree, false, false, T(1),
+		in.rows.skip == 0, nullptr, 0, 0, 0, signature_method::automatic, 0, false));
+}
+
+// The prefix-suffix method takes the segments of long paths side by side, so this needs no spans. Above degree 3 it
+// waits for the device, which a captured graph cannot do, so there `sig` chooses.
+template<typename T>
+void path_signature_backprop(const EwInputs<T>& in, const WeightedPath<T>& path, const WeightedPath<T>& grads, const T* derivs, const T* sig) {
+	check_call(for_type<T>(sig_backprop_cuda_f, sig_backprop_cuda_d)(path.points, grads.points, derivs, sig, path.spans.tasks(), path.dimension, path.pieces + 1, in.degree, false, false, T(1),
+		in.rows.skip == 0, nullptr, 0, 0, 0, in.degree <= 3 ? signature_method::prefix_suffix : signature_method::automatic, 0, false));
 }
 
 // ---------------------------------------------------------------------------
 // Signatures of the windows
 // ---------------------------------------------------------------------------
 
-// A thread takes a word of a path.
+// A thread takes a word of a task.
 struct WordGrid {
 	int chunk;       // pieces of the path to keep in shared memory, or 0 to read them in place
 	uint64_t words;
-	uint64_t first, count;  // paths
+	uint64_t first, count;  // tasks
 
-	__device__ __forceinline__ uint64_t path() const { return first + cuda_batch_index(); }
+	__device__ __forceinline__ uint64_t task() const { return first + cuda_batch_index(); }
 	__device__ __forceinline__ uint64_t word() const { return static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; }
 };
 
@@ -382,15 +438,16 @@ struct IncrementChunks {
 	}
 };
 
-// Writes the rows R_t of a window from the state before it, which is null for the first one.
+// Computes the states R_t of a window from the state before it, or from an empty one if `start` is null. Writes the
+// last one to `ends`, and all of them to `rows` unless that is null.
 template<typename T, int N>
 __global__ __launch_bounds__(128)
-void ew_window_forward_ker(WordGrid grid, WeightedPath<T> increments, int substeps, SigRows<const T> start, SigRows<T> rows) {
+void ew_window_forward_ker(WordGrid grid, WeightedPath<T> increments, int substeps, SigRows<const T> start, SigRows<T> rows, SigRows<T> ends) {
 	if (cuda_batch_index() >= grid.count) return;
-	const uint64_t path = grid.path();
+	const uint64_t task = grid.task();
 	const int dimension = static_cast<int>(increments.dimension), total = static_cast<int>(rows.steps) * substeps;
 	extern __shared__ double smem[];
-	const IncrementChunks<T> y{ increments.increments(path) + rows.first * substeps * dimension, reinterpret_cast<T*>(smem), dimension, grid.chunk };
+	const IncrementChunks<T> y{ increments.increments(task) + rows.first * substeps * dimension, reinterpret_cast<T*>(smem), dimension, grid.chunk };
 
 	const bool active = grid.word() < grid.words;
 	cuda_sig_stream::WordPrefixes<N> w;
@@ -398,9 +455,10 @@ void ew_window_forward_ker(WordGrid grid, WeightedPath<T> increments, int subste
 	cuda_horner::static_for<N>([&]<int K>() { s[K] = T(0); });
 	if (active) {
 		w.init(grid.word(), dimension, 0);
-		if (start.data != nullptr) cuda_horner::static_for<N>([&]<int K>() { s[K] = start.at(path, start.first)[w.index[K]]; });
+		if (start.data != nullptr) cuda_horner::static_for<N>([&]<int K>() { s[K] = start.at(task, start.first)[w.index[K]]; });
 	}
-	T* row = rows.at(path, rows.first);
+	T* row = rows.data == nullptr ? nullptr : rows.at(task, rows.first);
+	uint64_t left = row == nullptr ? 0 : rows.existing(task);
 	const int block_steps = grid.chunk ? grid.chunk : total;
 	int next = substeps;
 	for (int begin = 0; begin < total; begin += block_steps) {
@@ -411,31 +469,36 @@ void ew_window_forward_ker(WordGrid grid, WeightedPath<T> increments, int subste
 			T z[N];
 			y.template gather<N>(z, w, begin, i);
 			cuda_horner::horner_prefix_step_<T, N>(s, z);
-			if (begin + i + 1 != next) continue;
+			if (left == 0 || begin + i + 1 != next) continue;
 			next += substeps;
 			cuda_horner::static_for<N>([&]<int K>() {
 				if (K >= w.first_owned) row[w.index[K]] = s[K];
 			});
 			row += rows.step_stride;
+			--left;
 		}
 	}
+	if (active) cuda_horner::static_for<N>([&]<int K>() {
+		if (K >= w.first_owned) ends.at(task, ends.first)[w.index[K]] = s[K];
+	});
 }
 
-// Adds the gradients of the increments and of the state before the window, if that is not null. `states` holds
-// the rows R_t without their last level.
+// Adds the gradients of the state before the window and, unless they are null, of the increments, given those of the
+// state after the window from outside of it. `states` holds the rows R_t without their last level.
 template<typename T, int N>
 __global__ __launch_bounds__(128)
 void ew_window_backward_ker(
 	WordGrid grid, WeightedPath<T> increments, int substeps, SigRows<const T> states, SigRows<const T> derivs,
-	WeightedPath<T> increment_grads, SigRows<T> start_grads
+	SigRows<const T> end_grads, WeightedPath<T> increment_grads, SigRows<T> start_grads
 ) {
 	if (cuda_batch_index() >= grid.count) return;
-	const uint64_t path = grid.path(), first_piece = derivs.first * substeps;
+	const uint64_t task = grid.task(), first_piece = derivs.first * substeps;
 	const int dimension = static_cast<int>(increments.dimension), total = static_cast<int>(derivs.steps) * substeps, chunk = grid.chunk;
 	extern __shared__ double smem[];
-	const IncrementChunks<T> y{ increments.increments(path) + first_piece * dimension, reinterpret_cast<T*>(smem), dimension, chunk };
+	const IncrementChunks<T> y{ increments.increments(task) + first_piece * dimension, reinterpret_cast<T*>(smem), dimension, chunk };
 	T* const chunk_grads = y.shared + chunk * dimension;
-	T* const out = increment_grads.increments(path) + first_piece * dimension;
+	const bool writes = increment_grads.points != nullptr;
+	T* const out = increment_grads.increments(task) + first_piece * dimension;
 
 	const bool active = grid.word() < grid.words;
 	cuda_sig_stream::WordPrefixes<N> w;
@@ -443,9 +506,13 @@ void ew_window_backward_ker(
 	WarpSum sums[N];  // over the words with the same letter
 	cuda_horner::static_for<N>([&]<int K>() { sums[K].init(active ? w.letters[K] : dimension + threadIdx.x); });
 	T s[N], adj[N];
-	cuda_horner::static_for<N>([&]<int K>() { s[K] = adj[K] = T(0); });
+	cuda_horner::static_for<N>([&]<int K>() {
+		s[K] = T(0);
+		adj[K] = active && K >= w.first_owned ? end_grads.at(task, end_grads.first)[w.index[K]] : T(0);
+	});
 	const int block_steps = chunk ? chunk : total;
-	uint64_t step = derivs.first + derivs.steps;  // the segment after the current one
+	const uint64_t end_step = derivs.first + derivs.steps;
+	const T *state = states.at(task, end_step), *deriv = derivs.at(task, end_step);  // of the segment after the current one
 	for (int end = total; end > 0; end -= block_steps) {
 		const int begin = max(end - block_steps, 0), size = end - begin;
 		__syncthreads();
@@ -455,9 +522,8 @@ void ew_window_backward_ker(
 			T pg[N];
 			if (active) {
 				if ((begin + i + 1) % substeps == 0) {
-					--step;
-					const T* const state = states.at(path, step);
-					const T* const deriv = derivs.at(path, step);
+					state -= states.step_stride;
+					deriv -= derivs.step_stride;
 					cuda_horner::static_for<N>([&]<int K>() {
 						if (K >= w.first_owned) adj[K] += deriv[w.index[K]];
 						if (K < N - 1) s[K] = state[w.index[K]];
@@ -469,43 +535,48 @@ void ew_window_backward_ker(
 				cuda_horner::horner_prefix_pullback_<T, N>(s, z, adj, pg);
 			}
 			else cuda_horner::static_for<N>([&]<int K>() { pg[K] = T(0); });
+			if (!writes) continue;
 			T* const to = chunk ? chunk_grads + i * dimension : out + static_cast<uint64_t>(begin + i) * dimension;
 			cuda_horner::static_for<N>([&]<int K>() {
 				for (int r = 0; r < sums[K].rounds; ++r) sums[K].step(pg[K], r);
 				if (active && sums[K].last) myAtomicAdd(to + w.letters[K], pg[K]);
 			});
 		}
-		if (!chunk) continue;
+		if (!chunk || !writes) continue;
 		__syncthreads();
 		for (int j = threadIdx.x; j < size * dimension; j += blockDim.x) myAtomicAdd(&out[static_cast<uint64_t>(begin) * dimension + j], chunk_grads[j]);
 	}
-	if (start_grads.data != nullptr && active) cuda_horner::static_for<N>([&]<int K>() {
-		myAtomicAdd(start_grads.at(path, start_grads.first) + w.index[K], adj[K]);
+	if (active) cuda_horner::static_for<N>([&]<int K>() {
+		myAtomicAdd(start_grads.at(task, start_grads.first) + w.index[K], adj[K]);
 	});
 }
 
 // Calls launch<N>(blocks, threads, bytes of shared memory, grid) for a window, where N is the degree. A chunk
 // of the path has `arrays` arrays in shared memory.
 template<typename T, typename Launch>
-void launch_window(const EwInputs<T>& in, const Window& window, uint64_t count, int arrays, const Launch& launch) {
+void launch_window(const EwInputs<T>& in, const Window& window, uint64_t tasks, int arrays, const Launch& launch) {
 	const EwLayout& layout = in.layout;
 	cuda_sig_stream::dispatch_degree(in.degree, [&]<int N>() {
 		const uint64_t words = host_power(layout.dimension, N);
 		const unsigned int threads = cuda_sig_stream::sig_stream_block(words);
 		const size_t row_bytes = arrays * layout.dimension * sizeof(T);
 		const int chunk = cuda_sig_stream::sig_stream_chunk(static_cast<int>((window.end - window.begin) * layout.substeps), row_bytes);
-		for (uint64_t offset = 0; offset < count;) {
-			const auto batch = make_cuda_batch_grid_chunk((words + threads - 1) / threads, count, offset);
+		for (uint64_t offset = 0; offset < tasks;) {
+			const auto batch = make_cuda_batch_grid_chunk((words + threads - 1) / threads, tasks, offset);
 			launch.template operator()<N>(batch.grid, threads, chunk * row_bytes, WordGrid{ chunk, words, batch.offset, batch.size });
 			offset += batch.size;
 		}
 	});
 }
 
+// Copies the signatures before every span, with zeros before the first one.
 template<typename T>
-__global__ void ew_scalar_term_ker(T* out, uint64_t stride, uint64_t first, uint64_t count) {
+__global__ void ew_starts_ker(SigRows<const T> rows, SigRows<T> starts, uint64_t width, uint64_t first, uint64_t count) {
 	const uint64_t index = thread_index(first);
-	if (index < count) out[index * stride] = T(1);
+	if (index >= count) return;
+	const uint64_t task = index / width, value = index % width, begin = rows.spans.begin(task);
+	const bool exists = begin != 0 && begin <= rows.length;
+	starts.at(task, starts.first)[value] = exists ? (rows.at(task, 0) - rows.step_stride)[value] : T(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -514,93 +585,167 @@ __global__ void ew_scalar_term_ker(T* out, uint64_t stride, uint64_t first, uint
 
 template<typename T>
 struct WeightedArrays {
+	Spans spans;
+	uint64_t width, lower_width;  // of a signature, and without its last level
 	Frames<T> frames;
 	T *window_values, *scratch;
-	WeightedPath<T> path;
-	T* start;  // of a window, [count, width] for the `width` values of a signature
+	WeightedPath<T> path, path_grads;
 
-	// For the gradients:
-	WeightedPath<T> path_grads;
-	T* states;       // R_t without its last level, [count, steps, lower_width]
-	T* state_grads;  // [count, steps, width]
-	T* partial;      // the start of a window with 1 to degree - 1 letters transformed, [degree - 1, count, width]
-	uint64_t width, lower_width;
+	SpanTree<T> tree;  // for the last signature alone, if there are several spans
 
-	WeightedArrays(const EwInputs<T>& in, uint64_t count, bool backward, Arena<T>& arena) {
+	// For all signatures
+	std::optional<SpanScan<T>> scan;
+	T* edges[2]; // the states or gradients on the two sides of a window, [tasks, width]
+	T* states;       // R_t without its last level, [tasks, steps, lower_width]
+	T* state_grads;  // [tasks, steps, width]
+	T* partial;      // the state before a window with 1 to degree - 1 letters transformed, [degree - 1, tasks, width]
+
+	WeightedArrays(const EwInputs<T>& in, uint64_t offset, uint64_t count, bool backward, Arena<T>& arena, cudaStream_t cuda_stream) {
 		const EwLayout& layout = in.layout;
 		const bool stream = in.rows.stream;
-		const uint64_t pieces = layout.steps * layout.substeps;
+		auto take = [&](bool needed, uint64_t rows, uint64_t columns) {
+			return arena.take(needed ? rows : 0, columns);
+		};
+		spans = in.spans(count);
 		width = in.rows.size - 1;
 		lower_width = host_sig_length(layout.dimension, in.degree - 1) - 1;
-		auto take = [&](bool needed, uint64_t rows, uint64_t columns) {
-			return arena.take(needed ? checked_cuda_size_mul(rows, columns, "CUDA ew_sig") : 0);
-		};
+		const uint64_t tasks = spans.tasks(), pieces = spans.steps * layout.substeps;
 
-		frames = { layout, layout.batch_tables ? count : 1, layout.batch_tables ? 1 : count, stream, nullptr, nullptr, nullptr };
-		frames.matrices = take(true, frames.count(), (2 + stream) * layout.matrix());
+		const Spans frame_spans = stream ? spans : Spans::make(0, layout.steps, count);
+		const uint64_t sharing = layout.batch_tables ? 1 : layout.step_tables ? count : frame_spans.tasks();
+		frames = { layout, frame_spans, frame_spans.tasks() / sharing, sharing, stream, nullptr, nullptr, nullptr };
+		frames.matrices = take(true, frames.count(), frames.spacing());
 		frames.grads = take(backward, frames.count(), 2 * layout.matrix());
-		frames.ends = reinterpret_cast<uint32_t*>(take(stream, layout.steps, 1));
-		window_values = take(stream, cuda_ew::window_values<T>(layout, frames.groups), 1);
-		scratch = arena.take(table_scratch<T>(layout, frames.groups * layout.steps, backward));
-		path = { take(true, count, (1 + pieces) * layout.dimension), layout.dimension, pieces };
-		path_grads = { take(backward, count, path.stride()), layout.dimension, pieces };
-		start = take(stream, count, width);
-		states = take(stream && backward, count * layout.steps, lower_width);
-		state_grads = take(stream && backward, count * layout.steps, width);
-		partial = take(stream && backward, (in.degree - 1) * count, width);
+		frames.ends = reinterpret_cast<uint32_t*>(take(stream, frame_spans.steps, 1));
+		window_values = take(stream, cuda_ew::window_values<T>(layout, spans), 1);
+		scratch = arena.take(table_scratch<T>(layout, frames.rows(), backward));
+		path = { take(true, tasks, (1 + pieces) * layout.dimension), layout.dimension, pieces, spans, nullptr };
+		path_grads = { take(backward, tasks, path.stride()), layout.dimension, pieces, spans, nullptr };
+		path.totals = path_grads.totals = take(!stream, path.most_totals(), 1);
+
+		tree = { take(!stream && spans.bits != 0, 2 * tasks, in.rows.width()), count * in.rows.width() };
+
+		if (stream) scan.emplace(in, offset, spans, backward, arena, cuda_stream);
+		for (T*& edge : edges) edge = take(stream, tasks, width);
+		states = take(stream && backward, tasks * spans.steps, lower_width);
+		state_grads = take(stream && backward, tasks * spans.steps, width);
+		partial = take(stream && backward, (in.degree - 1) * tasks, width);
 	}
+
+	SigRows<T> row(T* data, uint64_t step) const { return one_row(data, width, spans.tasks(), step); }
 };
 
 // Computes the matrices of all segments and the weighted path. Returns the windows, if there are any.
 template<typename T>
-std::vector<Window> weight_path(const EwInputs<T>& in, const WeightedArrays<T>& arrays, T* increments, uint64_t offset, uint64_t count, cudaStream_t stream) {
+std::vector<Window> weight_path(const EwInputs<T>& in, const WeightedArrays<T>& arrays, T* increments, uint64_t offset, cudaStream_t stream) {
 	const Frames<T>& frames = arrays.frames;
 	std::vector<Window> windows;
 	if (in.rows.stream) windows = make_windows(in, frames, arrays.window_values, arrays.scratch, offset, stream);
-	launch_tables<T, ew_flow::FORWARD_SCRATCH>(in.layout, frames.groups * in.layout.steps, arrays.scratch, FramesForward<T>{ in, frames, offset }, stream);
-	weight_increments<false>(frames, increments, arrays.path, count, stream);
+	launch_tables<T, ew_flow::FORWARD_SCRATCH>(in.layout, frames.rows(), arrays.scratch, FramesForward<T>{ in, frames, offset }, stream);
+	if (in.rows.stream) weight_increments<Weighting::increments>(frames, increments, arrays.path, stream);
+	else weight_points(frames, increments, arrays.path, stream);
 	return windows;
+}
+
+// The segment before a window, whose matrix leads to the end of the window.
+template<typename T>
+uint64_t segment_before(const WeightedArrays<T>& arrays, const Window& window) {
+	return (window.begin == 0 ? arrays.spans.steps : window.begin) - 1;
+}
+
+// Takes all spans from the states `starts`, or from empty ones if that is null, to the states after them, which are
+// written to `ends`. Also writes the states R_t to `rows` unless that is null.
+template<typename T>
+void run_windows(
+	const EwInputs<T>& in, const WeightedArrays<T>& arrays, const std::vector<Window>& windows, const T* starts, const SigRows<T>& rows, T* ends,
+	cudaStream_t stream
+) {
+	const uint64_t tasks = arrays.spans.tasks();
+	for (const Window& window : windows) {
+		const uint64_t before = segment_before(arrays, window);
+		const T* const state = window.begin == 0 ? starts : ends;
+		const SigRows<T> start = arrays.row(state == nullptr ? nullptr : arrays.edges[0], before);
+		if (state != nullptr) transform_rows<false>(Transform<T>::across(arrays.frames), one_row(state, arrays.width, tasks, before), start, in.degree, stream);
+		launch_window(in, window, tasks, 1, [&]<int N>(dim3 blocks, unsigned int threads, size_t shared, const WordGrid& grid) {
+			ew_window_forward_ker<T, N><<<blocks, threads, shared, stream>>>(
+				grid, arrays.path, static_cast<int>(in.layout.substeps), start, rows.part(window.begin, window.end), arrays.row(ends, 0));
+		});
+	}
+}
+
+// Takes the gradients edges[0] of the states after all spans back to the states before them, which end up in edges[0]
+// again. With `gradients`, also adds those of the weighted path and of the matrices from one window to the next.
+template<typename T>
+void pull_windows(
+	const EwInputs<T>& in, WeightedArrays<T>& arrays, const std::vector<Window>& windows, const SigRows<const T>& sig, bool gradients, cudaStream_t stream
+) {
+	const Frames<T>& frames = arrays.frames;
+	const uint64_t steps = arrays.spans.steps, tasks = arrays.spans.tasks(), width = arrays.width;
+	const int degree = in.degree;
+	const auto across = Transform<T>::across(frames);
+	const SigRows<T> states = task_rows(arrays.states, arrays.lower_width, steps, tasks), state_grads = task_rows(arrays.state_grads, width, steps, tasks);
+	WeightedPath<T> path_grads = arrays.path_grads;
+	if (!gradients) path_grads.points = nullptr;
+
+	for (auto window = windows.rbegin(); window != windows.rend(); ++window) {
+		const uint64_t before = segment_before(arrays, *window);
+		const SigRows<T> grads = arrays.row(arrays.edges[1], before);
+		fill_zero(grads.data, tasks * width, stream);
+		launch_window(in, *window, tasks, 2, [&]<int N>(dim3 blocks, unsigned int threads, size_t shared, const WordGrid& grid) {
+			ew_window_backward_ker<T, N><<<blocks, threads, shared, stream>>>(
+				grid, arrays.path, static_cast<int>(in.layout.substeps), states.part(window->begin, window->end), state_grads.part(window->begin, window->end),
+				arrays.row(arrays.edges[0], 0), path_grads, grads);
+		});
+		std::swap(arrays.edges[0], arrays.edges[1]);
+		if (window->begin == 0 && arrays.spans.bits == 0) break;
+
+		if (gradients) {
+			// The transform took one letter at a time
+			auto partial = [&](int axis) { return arrays.row(arrays.partial + (axis - 1) * tasks * width, before); };
+			auto input = [&](int axis) -> SigRows<const T> {
+				if (axis != 0) return partial(axis);
+				if (window->begin == 0) return arrays.row(arrays.scan->edges, before);
+				return sig.part(before, window->begin);
+			};
+			for (int axis = 1; axis < degree; ++axis) transform_axis<false>(across, input(axis - 1), partial(axis), degree, axis - 1, stream);
+			for (int axis = degree; axis-- > 0;) {
+				contract_axis(across, grads, input(axis), frames.contraction(0), degree, axis, stream);
+				transform_axis<true>(across, grads, grads, degree, axis, stream);
+			}
+		}
+		else transform_rows<true>(across, grads, grads, degree, stream);
+	}
 }
 
 // Replaces the gradients of the weighted path by those of its increments and adds those of the matrices of
 // the segments to `frames`, given the gradients of the signatures of all segments.
 template<typename T>
-void pull_windows(
-	const EwInputs<T>& in, const WeightedArrays<T>& arrays, const std::vector<Window>& windows, const SigRows<const T>& sig,
-	const SigRows<const T>& derivs, uint64_t count, cudaStream_t stream
+void pull_rows(
+	const EwInputs<T>& in, WeightedArrays<T>& arrays, const std::vector<Window>& windows, const SigRows<const T>& sig,
+	const SigRows<const T>& derivs, cudaStream_t stream
 ) {
 	const Frames<T>& frames = arrays.frames;
-	const uint64_t steps = in.layout.steps, width = arrays.width;
-	const int degree = in.degree, substeps = static_cast<int>(in.layout.substeps);
-	const Transform<T> weight{ frames, false, false }, unweight{ frames, true, false }, carry{ frames, false, true };
-	const SigRows<T> states{ arrays.states, steps * arrays.lower_width, arrays.lower_width, 0, steps };
-	const SigRows<T> state_grads{ arrays.state_grads, steps * width, width, 0, steps };
+	const uint64_t steps = arrays.spans.steps, tasks = arrays.spans.tasks(), values = tasks * arrays.width;
+	const auto weight = Transform<T>::within(frames, false), unweight = Transform<T>::within(frames, true);
+	transform_rows<false>(weight, sig, task_rows(arrays.states, arrays.lower_width, steps, tasks), in.degree - 1, stream);
+	for (int axis = 0; axis < in.degree; ++axis)
+		contract_axis(unweight, derivs, sig, frames.contraction(0), in.degree, axis, stream);
+	transform_rows<true>(unweight, derivs, task_rows(arrays.state_grads, arrays.width, steps, tasks), in.degree, stream);
 
-	transform_rows<false>(weight, sig, states, degree - 1, count, stream);
-	for (int axis = 0; axis < degree; ++axis) contract_axis(unweight, derivs, sig, degree, axis, stream);
-	transform_rows<true>(unweight, derivs, state_grads, degree, count, stream);
-
-	for (auto window = windows.rbegin(); window != windows.rend(); ++window) {
-		const uint64_t before = window->begin - 1;  // the segment that the window starts from
-		const SigRows<T> start_grads{ window->begin ? arrays.start : nullptr, width, 0, before, 1 };
-		if (window->begin != 0) fill_zero(arrays.start, count * width, stream);
-		launch_window(in, *window, count, 2, [&]<int N>(dim3 blocks, unsigned int threads, size_t shared, const WordGrid& grid) {
-			ew_window_backward_ker<T, N><<<blocks, threads, shared, stream>>>(
-				grid, arrays.path, substeps, states.part(window->begin, window->end), state_grads.part(window->begin, window->end),
-				arrays.path_grads, start_grads);
+	fill_zero(arrays.edges[0], values, stream);
+	if (arrays.spans.bits != 0) {
+		const SpanScan<T>& scan = *arrays.scan;
+		pull_windows(in, arrays, windows, sig, false, stream);
+		copy_values(arrays.edges[0], scan.span_grads(), values, stream);
+		run_windows<T>(in, arrays, windows, nullptr, SigRows<T>{}, scan.span_signatures(), stream);
+		scan.join();
+		scan.ends(arrays.edges[0]);
+		launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+			ew_starts_ker<T><<<grid, threads, 0, stream>>>(sig, arrays.row(scan.edges, 0), arrays.width, first, values);
 		});
-		if (window->begin == 0) break;
-
-		// The start came from the last row of the window before, one letter at a time
-		auto partial = [&](int axis) { return SigRows<T>{ arrays.partial + (axis - 1) * count * width, width, 0, before, 1 }; };
-		auto input = [&](int axis) -> SigRows<const T> { if (axis == 0) return sig.part(before, window->begin); return partial(axis); };
-		for (int axis = 1; axis < degree; ++axis) transform_axis<false>(carry, input(axis - 1), partial(axis), degree, axis - 1, count, stream);
-		for (int axis = degree; axis-- > 0;) {
-			contract_axis(carry, start_grads, input(axis), degree, axis, stream);
-			const bool done = axis == 0;
-			transform_axis<true>(carry, start_grads, done ? state_grads.part(before, window->begin) : start_grads, degree, axis, count, stream, done);
-		}
 	}
+	fill_zero(arrays.path_grads.points, tasks * arrays.path_grads.stride(), stream);
+	pull_windows(in, arrays, windows, sig, true, stream);
 }
 
 }  // namespace
@@ -608,36 +753,30 @@ void pull_windows(
 template<typename T>
 size_t weighted_scratch(const EwInputs<T>& in, uint64_t count, bool backward) {
 	Arena<T> arena;
-	WeightedArrays<T>(in, count, backward, arena);
+	WeightedArrays<T>(in, 0, count, backward, arena, nullptr);
 	return arena.used;
 }
 
 template<typename T>
 void compute_weighted_states(const EwInputs<T>& in, T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream) {
 	Arena<T> arena{ scratch };
-	const WeightedArrays<T> arrays(in, count, false, arena);
-	const std::vector<Window> windows = weight_path(in, arrays, increments, offset, count, stream);
+	const WeightedArrays<T> arrays(in, offset, count, false, arena, stream);
+	const Spans& spans = arrays.spans;
+	const std::vector<Window> windows = weight_path(in, arrays, increments, offset, stream);
 	if (!in.rows.stream) {
-		accumulate<false>(arrays.path, count, stream);
-		path_signature(in, arrays.path, out, count);
+		path_signature(in, arrays.path, spans.bits == 0 ? out : arrays.tree.at(spans.count()));
+		multiply_spans(arrays.tree, spans, out, in.layout.dimension, in.degree, in.rows.skip == 0);
 		return;
 	}
-	const Transform<T> unweight{ arrays.frames, true, false }, carry{ arrays.frames, false, true };
-	const SigRows<T> rows = output_rows(out, in.rows);
-	for (const Window& window : windows) {
-		const SigRows<T> start{ window.begin ? arrays.start : nullptr, arrays.width, 0, window.begin - 1, 1 };
-		if (window.begin != 0) transform_rows<false>(carry, rows.part(window.begin - 1, window.begin), start, in.degree, count, stream);
-		launch_window(in, window, count, 1, [&]<int N>(dim3 blocks, unsigned int threads, size_t shared, const WordGrid& grid) {
-			ew_window_forward_ker<T, N><<<blocks, threads, shared, stream>>>(
-				grid, arrays.path, static_cast<int>(in.layout.substeps), start, rows.part(window.begin, window.end));
-		});
+	if (spans.bits != 0) {
+		run_windows<T>(in, arrays, windows, nullptr, SigRows<T>{}, arrays.scan->span_signatures(), stream);
+		arrays.scan->join();
+		arrays.scan->starts();
 	}
-	if (windows.size() != in.layout.steps) transform_rows<false>(unweight, rows, rows, in.degree, count, stream);
-	if (in.rows.skip != 0) return;
-	const uint64_t ones = count * in.rows.count();
-	launch_threads(ones, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-		ew_scalar_term_ker<T><<<grid, threads, 0, stream>>>(out, in.rows.width(), first, ones);
-	});
+	const SigRows<T> rows = output_rows(out, in.rows, spans);
+	run_windows(in, arrays, windows, arrays.scan->edges, rows, arrays.edges[1], stream);
+	if (windows.size() != spans.steps) transform_rows<false>(Transform<T>::within(arrays.frames, true), rows, rows, in.degree, stream);
+	write_scalar_terms(out, in.rows, count, stream);
 }
 
 template<typename T>
@@ -646,26 +785,24 @@ void pull_weighted_states(
 	uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream
 ) {
 	Arena<T> arena{ scratch };
-	const WeightedArrays<T> arrays(in, count, true, arena);
+	WeightedArrays<T> arrays(in, offset, count, true, arena, stream);
+	const Spans& spans = arrays.spans;
 	const Frames<T>& frames = arrays.frames;
 	const uint64_t elements = frames.count() * in.layout.matrix();
-	const std::vector<Window> windows = weight_path(in, arrays, increments, offset, count, stream);
+	const std::vector<Window> windows = weight_path(in, arrays, increments, offset, stream);
 	fill_zero(frames.grads, 2 * elements, stream);
-	if (in.rows.stream) {
-		fill_zero(arrays.path_grads.points, count * arrays.path_grads.stride(), stream);
-		pull_windows(in, arrays, windows, output_rows(sig, in.rows), output_rows(derivs, in.rows), count, stream);
-	}
+	if (in.rows.stream) pull_rows(in, arrays, windows, output_rows(sig, in.rows, spans), output_rows(derivs, in.rows, spans), stream);
 	else {
-		accumulate<false>(arrays.path, count, stream);
-		path_signature_backprop(in, arrays.path, arrays.path_grads, derivs, sig, count);
-		accumulate<true>(arrays.path_grads, count, stream);
+		path_signature_backprop(in, arrays.path, arrays.path_grads, derivs, sig);
+		accumulate<true>(arrays.path_grads, stream);
 	}
-	launch_threads(elements, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-		ew_weight_grad_ker<T><<<grid, threads, 0, stream>>>(frames, increments, arrays.path_grads, first, elements);
+	const uint64_t parts = split_parts(elements, std::min(frames.tasks, arrays.spans.paths));
+	launch_threads(elements * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+		ew_weight_grad_ker<T><<<grid, threads, 0, stream>>>(frames, increments, arrays.path_grads, parts, first);
 	});
-	launch_tables<T, ew_flow::BACKWARD_SCRATCH>(in.layout, frames.groups * in.layout.steps, arrays.scratch,
+	launch_tables<T, ew_flow::BACKWARD_SCRATCH>(in.layout, frames.rows(), arrays.scratch,
 		FramesBackward<T>{ in, frames, decay_out, clock_out, offset }, stream);
-	weight_increments<true>(frames, increment_grads, arrays.path_grads, count, stream);
+	weight_increments<Weighting::gradient>(frames, increment_grads, arrays.path_grads, stream);
 }
 
 #define INSTANTIATE_EW_WEIGHTED(T) \

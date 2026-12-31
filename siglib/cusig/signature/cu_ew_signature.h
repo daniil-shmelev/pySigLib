@@ -20,6 +20,25 @@
 
 namespace cuda_ew {
 
+// Splits every path into 2^bits spans of time, which are processed side by side like the paths of a batch.
+// A task is a span of a path. The spans are ordered by their reversed bits, so that the two halves of a list of
+// tasks are the first and the second spans of all pairs of neighbours, see cu_ew_signature_spans.cuh. The last
+// spans can reach past the end of the path.
+struct Spans {
+	uint32_t bits;
+	uint64_t steps;  // segments per span
+	uint64_t paths;
+
+	static Spans make(uint32_t bits, uint64_t steps, uint64_t paths) { return { bits, (steps + (uint64_t(1) << bits) - 1) >> bits, paths }; }
+
+	__host__ __device__ uint64_t count() const { return uint64_t(1) << bits; }
+	__host__ __device__ uint64_t tasks() const { return paths << bits; }
+	__device__ __forceinline__ uint64_t reversed(uint64_t i) const { return bits == 0 ? 0 : __brevll(i) >> (64 - bits); }
+	__device__ __forceinline__ uint64_t path(uint64_t task) const { return task % paths; }
+	__device__ __forceinline__ uint64_t begin(uint64_t task) const { return reversed(task / paths) * steps; }  // its first segment
+	__device__ __forceinline__ uint64_t task(uint64_t path, uint64_t step) const { return reversed(step / steps) * paths + path; }
+};
+
 template<typename T>
 struct EwInputs {
 	const T* path;
@@ -29,6 +48,9 @@ struct EwInputs {
 	EwLayout layout;
 	SignatureRows rows;
 	int degree;
+	uint32_t span_bits;  // chosen by for_each_chunk()
+
+	Spans spans(uint64_t paths) const { return Spans::make(span_bits, layout.steps, paths); }
 
 	__device__ __forceinline__ T increment(uint64_t batch, uint64_t step, uint64_t channel) const {
 		return input.template increment<false>(nullptr, path + batch * input.stride, static_cast<int>(step), static_cast<int>(channel));
@@ -44,7 +66,7 @@ EwInputs<T> make_inputs(
 	const auto rows = SignatureRows::make(length, false, host_sig_length(layout.dimension, degree), scalar_term, stream);
 	const size_t stride = checked_cuda_size_mul(length, dimension, "CUDA ew_sig");
 	const T time_step = rows.steps ? end_time / static_cast<T>(rows.steps) : T(0);
-	return { path, decay, clock, { dimension, stride, time_aug, false, time_step }, layout, rows, static_cast<int>(degree) };
+	return { path, decay, clock, { dimension, stride, time_aug, false, time_step }, layout, rows, static_cast<int>(degree), 0 };
 }
 
 // The stages of the forward pass, for the paths offset to offset + count.
@@ -56,6 +78,10 @@ void compute_tables(const EwInputs<T>& in, T* tables, uint64_t offset, uint64_t 
 // Writes the increments W_m dX as [count, steps, substeps, dimension].
 template<typename T>
 void compute_increments(const EwInputs<T>& in, const T* tables, T* increments, uint64_t offset, uint64_t count, cudaStream_t stream);
+
+// Writes the signatures of all spans of the paths, each on its own, for small decay blocks.
+template<typename T>
+void compute_span_signatures(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, T* out, cudaStream_t stream);
 
 // Writes the signatures, [count, rows.stride()], for decay blocks of any size, or the gradients of the
 // increments given the signatures `sig`. These do not use F, so the gradients of the decay and the clock
