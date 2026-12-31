@@ -408,7 +408,9 @@ struct Restricted {
         previous_gram = {};
         previous_order = 0;
         for (size_t sweep = 0; sweep < 250000;) {
-            sweep += quadratic_sweeps(gram, corr, k, std::min<size_t>(256, 250000 - sweep), feature_tol, intercept_tol);
+            const auto count = quadratic_sweeps(gram, corr, k, std::min<size_t>(256, 250000 - sweep), feature_tol, intercept_tol);
+            b.metrics.coordinate_sweeps += count;
+            sweep += count;
             refresh(false);
             if (intercept_error <= intercept_tol && active_error <= feature_tol) {
                 remember_gram(gram, k);
@@ -450,7 +452,7 @@ struct Restricted {
         const double inner_tol = std::max(feature_tol, .025 * old_error);
         const double tol_val = old_value + 8 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(old_value));
         try {
-            quadratic_sweeps(gram, corr, k, 32, inner_tol, std::max(intercept_tol, inner_tol));
+            b.metrics.coordinate_sweeps += quadratic_sweeps(gram, corr, k, 32, inner_tol, std::max(intercept_tol, inner_tol));
             save_iterate(trial.data);
             for (double step = 1.; step >= 1. / 128; step *= .5) {
                 if (step < 1.) {
@@ -492,6 +494,7 @@ struct Restricted {
             if (sweeps == 250000) return false;
             if (allow_newton && newton_fails < 3 && sweeps && sweeps < 128 && k >= 3) {
                 if (proximal_newton(k, curvature, tau * fraction, intercept_tol * fraction)) {
+                    ++b.metrics.newton_steps;
                     newton_fails = 0;
                     ++sweeps;
                     continue;
@@ -504,6 +507,7 @@ struct Restricted {
                 for (auto& t : terms) coordinate(t.beta, &t.column, t.max_abs, curvature);
             }
             sweeps += count;
+            b.metrics.coordinate_sweeps += count;
             refresh(false, curvature);
         }
     }
@@ -604,11 +608,21 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
         bool converged = false;
         double inactive = 0, raw_inactive = 0;
         for (;;) {
+            auto& metrics = b.metrics;
+            const auto sweep_start = metrics.coordinate_sweeps;
+            const auto check_start = b.checks;
+            if (o.history) b.budget->begin_phase();
             auto start = Clock::now();
             const double inner_tol = updates >= o.max_iter ? certificate_tol : tau;
             bool solved = s.solve(inner_tol, std::max(o.tolerance, inner_tol));
-            b.stats.solve_seconds += elapsed(start);
+            const double solve_seconds = elapsed(start);
+            b.stats.solve_seconds += solve_seconds;
+            if (o.history) b.budget->end_phase(metrics.peak_working_set_bytes);
             size_t before = s.terms.size();
+            const auto sweeps = metrics.coordinate_sweeps - sweep_start;
+            ++metrics.restricted_solves;
+            metrics.max_coordinate_sweeps = std::max(metrics.max_coordinate_sweeps, sweeps);
+            metrics.peak_working_set_size = std::max<uint64_t>(metrics.peak_working_set_size, before);
             std::erase_if(s.terms, [](const Term& t) { return !t.beta; });
             b.stats.drops += before - s.terms.size();
             ActiveWords active;
@@ -663,6 +677,11 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 if (pool_capacity) pool = found.candidates;
             }
             double query_seconds = separation_seconds + elapsed(start);
+            const auto record_iteration = [&](double seconds) {
+                if (o.history)
+                    b.history.push_back({target, updates, before, s.terms.size(), sweeps, b.checks - check_start,
+                                         s.value, solve_seconds, seconds});
+            };
             if (last || found.candidates.empty()) {
                 if (o.single_precision) {
                     s.refresh(true);
@@ -691,11 +710,20 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 converged = solved && (share || b.stats.numerical_failures == failures) &&
                             s.intercept_error <= o.tolerance && s.active_error <= certificate_tol && raw_inactive <= s.alpha + certificate_tol;
                 if (!solved) ++b.stats.numerical_failures;
-                b.stats.certification_seconds += separation_seconds + elapsed(start);
+                const double certification_seconds = separation_seconds + elapsed(start);
+                b.stats.certification_seconds += certification_seconds;
                 ++b.stats.certificate_passes;
+                if (o.report) {
+                    const auto reason = converged ? SigLassoStop::converged :
+                        !solved ? SigLassoStop::restricted_solve_failed :
+                        updates >= o.max_iter ? SigLassoStop::max_iter : SigLassoStop::certificate_failed;
+                    b.certificates[target] = {s.intercept_error, s.active_error, std::max(0., raw_inactive - s.alpha), reason};
+                }
+                record_iteration(certification_seconds);
                 break;
             }
             b.stats.search_seconds += query_seconds;
+            record_iteration(query_seconds);
             start = Clock::now();
             const size_t count = std::min(admission_limit, found.candidates.size());
             for (size_t j = 0; j < count; ++j) {

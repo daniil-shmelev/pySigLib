@@ -57,6 +57,7 @@ struct GpuQueryParams {
     uint64_t d;
     uint32_t n_targets;
     uint32_t single_mode;
+    uint32_t count_bounds;
     double rounding;
     double slack;
     double tiny;
@@ -1315,6 +1316,13 @@ __global__ void screen_prefix_skip_pairs_kernel(
     }
 }
 
+// Use the high word of the existing append counter to count partial groups.
+__device__ __forceinline__ uint32_t append_group(uint32_t* counter, uint64_t group, const GpuQueryParams& qp) {
+    if (!qp.count_bounds) return atomicAdd(counter, 1u);
+    const auto partial = static_cast<unsigned long long>((group + 1) * kGroupWidth > qp.d);
+    return static_cast<uint32_t>(atomicAdd(reinterpret_cast<unsigned long long*>(counter), 1ull + (partial << 32)));
+}
+
 // T2b: Screen (pref m, second-letter block/channel b) pairs (float4 + Pure FP32 + inline group expansion!)
 template<bool SingleTarget>
 __global__ void screen_second_letters_kernel(
@@ -1410,7 +1418,7 @@ __global__ void screen_second_letters_kernel(
 
     if (threadIdx.x == 0) {
         if (survived) {
-            const uint32_t pos = atomicAdd(surv_count, 1u);
+            const uint32_t pos = n_blocks != qp.d ? append_group(surv_count, b, qp) : atomicAdd(surv_count, 1u);
             surv_mb[pos] = {m, b};
         } else if (qp.single_mode) {
             atomic_max_double(omitted_d, max_pruned);
@@ -1905,7 +1913,7 @@ __global__ void screen_first_letter_groups_warp_kernel(
 
     if (lane == 0) {
         if (mask) {
-            const uint32_t pos = atomicAdd(surv_count, 1u);
+            const uint32_t pos = append_group(surv_count, grp, qp);
             surv_row_grp[pos] = {slot, static_cast<uint32_t>(grp)};
         } else if (qp.single_mode) {
             atomic_max_double(omitted_d, max_pruned);
@@ -2072,7 +2080,7 @@ __global__ void screen_first_letter_groups_block_kernel(
 
     if (threadIdx.x == 0) {
         if (s_tmask) {
-            const uint32_t pos = atomicAdd(surv_count, 1u);
+            const uint32_t pos = append_group(surv_count, grp, qp);
             surv_row_grp[pos] = {slot, static_cast<uint32_t>(grp)};
         } else if (qp.single_mode) {
             atomic_max_double(omitted_d, max_pruned);

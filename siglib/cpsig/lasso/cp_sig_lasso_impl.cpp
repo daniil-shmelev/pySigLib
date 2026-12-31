@@ -1928,6 +1928,13 @@ public:
 
     void terminal_query(const siglasso::Probe& task, const siglasso::Array& residual, double alpha,
         const siglasso::ActiveWords& active, size_t capacity, siglasso::SearchResult& result) override {
+        if (options.count_bounds) terminal_query_impl<true>(task, residual, alpha, active, capacity, result);
+        else terminal_query_impl<false>(task, residual, alpha, active, capacity, result);
+    }
+
+    template<bool Count>
+    void terminal_query_impl(const siglasso::Probe& task, const siglasso::Array& residual, double alpha,
+        const siglasso::ActiveWords& active, size_t capacity, siglasso::SearchResult& result) {
         const auto& node = *task.node;
         const size_t n = options.samples, l = options.length - 1, d = options.dimension;
         const size_t k = node.word.size(), levels = (proposal_degree ? proposal_degree : options.degree) - k;
@@ -2101,10 +2108,12 @@ public:
 
         bool skip_pairs = false;
         if (levels == 2) {
+            if constexpr (Count) ++bounds[k + 1].whole;
             const bool has_tail = root_tail != nullptr;
             if (excluded(bound_dot_cutoff(root_norm, operators, n, raw_limit(2)), 2) ||
                 (!has_tail && individual(operators, root_norm, 2)) ||
                 (has_tail && tail_pair_excluded(root_norm, root_tail, 2))) {
+                if constexpr (Count) ++bounds[k + 1].pruned;
                 if (!need_deg1) { ++stats.terminal_pruned; return; }
                 skip_pairs = true;
             }
@@ -2138,9 +2147,11 @@ public:
                 const size_t span = hi - lo;
                 if (hi <= first) { block += 2 * span - 1; continue; }
                 if (span >= 4) {
+                    if constexpr (Count) ++bounds[k + q - 1].groups;
                     const auto index = norm_index(block);
                     const double cval = coarse(group, index);
                     if (excluded(cval, q) || refine(index, cval)) {
+                        if constexpr (Count) ++bounds[k + q - 1].pruned;
                         block += 2 * span - 1; continue;
                     }
                 }
@@ -2193,7 +2204,11 @@ public:
         };
 
         const auto screen_a = [&](size_t q, const double* factors, const double* norm_vec, const float* pre_proj, auto&& on_survive) {
-            if (excluded(bound_dot_cutoff(first_norm, norm_vec, n, raw_limit(q)), q) || individual(norm_vec, first_norm, q)) return;
+            if constexpr (Count) ++bounds[k + q - 1].whole;
+            if (excluded(bound_dot_cutoff(first_norm, norm_vec, n, raw_limit(q)), q) || individual(norm_vec, first_norm, q)) {
+                if constexpr (Count) ++bounds[k + q - 1].pruned;
+                return;
+            }
             const auto group = grouped_norm(norm_vec);
             const float* proj_ptr = pre_proj;
             size_t hot_target = 0;
@@ -2207,13 +2222,21 @@ public:
                 return target_scaled_cut_ ? true : excluded(maximum, q);
             };
             screened_channels(task.low, task.high, task.block, group, q, projection, [&](size_t low, size_t high) {
+                if constexpr (Count) bounds[k + q - 1].singletons += high - low;
                 for (size_t a = low; a < high; ++a) {
                     word[k] = a;
                     const double cval = coarse(group, a);
-                    if (excluded(cval, q) || (!active.empty() && active.count(word)) ||
-                        excluded(bound_dot_cutoff(terminal_sample_norms_.data + a * n, norm_vec, n, raw_limit(q)), q) ||
+                    if (excluded(cval, q)) {
+                        if constexpr (Count) ++bounds[k + q - 1].pruned;
+                        continue;
+                    }
+                    if (!active.empty() && active.count(word)) continue;
+                    if (excluded(bound_dot_cutoff(terminal_sample_norms_.data + a * n, norm_vec, n, raw_limit(q)), q) ||
                         (!leaf_has_proj && individual(norm_vec, terminal_sample_norms_.data + a * n, q)) ||
-                        projection(a, cval)) continue;
+                        projection(a, cval)) {
+                        if constexpr (Count) ++bounds[k + q - 1].pruned;
+                        continue;
+                    }
                     on_survive(a);
                 }
             });
@@ -2371,6 +2394,10 @@ public:
                 const size_t tile_stride = d * l * tw;
                 const size_t dx0_ch_off = implicit_lin ? node.word[0] * l * tw : 0;
                 const bool fuse_proj = use_tiled && leaf_boxes_.owner != nullptr;
+                if constexpr (Count) {
+                    bounds[k + 1].singletons += high - low;
+                    bounds[k + 1].pruned += high - low;
+                }
                 for (size_t b = low; b < high; ++b) {
                     if (excluded(coarse(group, b), 2)) continue;
                     if (excluded(bound_dot_cutoff(terminal_sample_norms_.data + b * n, operators, n, raw_limit(2)), 2)) continue;
@@ -2478,6 +2505,7 @@ public:
                         }
                     }
                     if (excluded(bound_dot_cutoff(first_norm, norm_b, n, raw_limit(2)), 2) || individual(norm_b, first_norm, 2)) continue;
+                    if constexpr (Count) --bounds[k + 1].pruned;
                     b_ids[nb] = b; b_prods[nb] = prod_b; b_norms[nb] = norm_b; b_projs[nb] = proj_b;
                     if (++nb == max_b_batch) flush_b_batch();
                 }
@@ -2908,7 +2936,13 @@ public:
                 const double est = bound(rprobe, residual, thresh) * (1. + 1e-10);
                 const double bnd = est >= 0 && std::isfinite(est) ? siglasso::guard(est) : std::numeric_limits<double>::infinity();
                 ++stats.block_queries;
-                if (bnd < thresh) { result.omitted = std::max(result.omitted, bnd); ++stats.pruned; continue; }
+                if (options.count_bounds) ++bounds[0].singletons;
+                if (bnd < thresh) {
+                    result.omitted = std::max(result.omitted, bnd);
+                    ++stats.pruned;
+                    if (options.count_bounds) ++bounds[0].pruned;
+                    continue;
+                }
                 auto node = child(root, low);
                 moments(*node);
                 ++stats.cache_misses; ++stats.constructed; ++stats.evaluated;
@@ -2949,7 +2983,7 @@ public:
         spawn_batch_threads(active_workers, static_cast<int>(active_workers), [&](size_t begin, size_t end) {
             for (size_t worker_id = begin; worker_id < end; ++worker_id) {
                 auto& worker = *search_workers_[worker_id];
-                worker.stats = {};
+                worker.reset_stats();
                 worker.proposal_degree = proposal_degree;
                 worker.highest_degree_only = highest_degree_only;
                 worker.shared_cutoff = cut_ptr;
@@ -2985,6 +3019,7 @@ public:
         for (size_t j = 0; j < active_workers; ++j) {
             const auto& worker = *search_workers_[j];
             stats.constructed += worker.stats.constructed;
+            for (size_t i = 0; i < bounds.size(); ++i) bounds[i].merge(worker.bounds[i]);
             stats.evaluated += worker.stats.evaluated; stats.pruned += worker.stats.pruned; stats.block_queries += worker.stats.block_queries;
             stats.cache_hits += worker.stats.cache_hits; stats.cache_misses += worker.stats.cache_misses;
             stats.terminal_queries += worker.stats.terminal_queries; stats.terminal_pruned += worker.stats.terminal_pruned;
@@ -3041,7 +3076,7 @@ public:
 static siglasso::SearchOptions search_options(const SigLassoOptions* options, uint32_t flags,
         const uint64_t* letters, const uint64_t* offsets, uint64_t words, bool predict) {
     const bool exact_deg = !predict && (flags & 0x100u) != 0;
-    if ((flags & ~0x100u) != 0 || (predict && flags != 0))
+    if ((flags & ~(0x100u | SIG_LASSO_REPORT | SIG_LASSO_HISTORY | SIG_LASSO_COUNT_BOUNDS)) != 0 || (predict && flags != 0))
         throw std::invalid_argument("Invalid Lasso flags");
     if (!options || !options->samples || !options->length || !options->dimension || !options->targets ||
         !options->degree || options->degree > 170)
@@ -3057,6 +3092,9 @@ static siglasso::SearchOptions search_options(const SigLassoOptions* options, ui
     }
     siglasso::SearchOptions result(*options, predict);
     result.exact_degree = exact_deg;
+    result.report = flags & SIG_LASSO_REPORT;
+    result.history = flags & SIG_LASSO_HISTORY;
+    result.count_bounds = flags & (SIG_LASSO_COUNT_BOUNDS | SIG_LASSO_HISTORY);
     const int64_t jobs = options->n_jobs < 0 ? int64_t(get_max_threads()) + 1 + options->n_jobs : options->n_jobs;
     if (jobs < 1 || jobs > std::numeric_limits<int>::max()) throw std::invalid_argument("Invalid n_jobs");
     result.n_jobs = static_cast<int>(jobs);
@@ -3153,7 +3191,7 @@ static void fit_penalties(const T* path, const T* y, const double* grid, size_t 
     size_t scale_degree = 1;
     for (size_t j = 0; j < steps; ++j) {
         const auto started = siglasso::Clock::now();
-        if (backend) backend->stats = {};
+        if (backend) backend->reset_stats();
         for (;;) {
             try {
                 if (!backend) {

@@ -17,6 +17,7 @@
 
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <optional>
 
 namespace pysiglib_nb {
@@ -62,7 +63,7 @@ uint64_t validate_packed_words(
     return n_words;
 }
 
-nb::dict build_stats_dict(const SigLassoStats& s) {
+nb::dict build_stats_dict(const SigLassoStats& s, const SigLassoMetrics& metrics, bool history) {
     nb::dict d;
     d["columns"] = s.columns;
     d["evaluated"] = s.evaluated;
@@ -90,6 +91,17 @@ nb::dict build_stats_dict(const SigLassoStats& s) {
     d["terminal_correlations"] = s.terminal_correlations;
     d["output_bytes"] = s.output_bytes;
     d["output_seconds"] = s.output_seconds;
+    d["peak_working_set_size"] = metrics.peak_working_set_size;
+    d["restricted_solves"] = metrics.restricted_solves;
+    d["coordinate_sweeps"] = metrics.coordinate_sweeps;
+    d["max_coordinate_sweeps"] = metrics.max_coordinate_sweeps;
+    d["newton_steps"] = metrics.newton_steps;
+    d["peak_host_bytes"] = metrics.peak_host_bytes;
+    d["peak_device_bytes"] = metrics.peak_device_bytes;
+    if (history) {
+        d["peak_search_bytes"] = metrics.peak_search_bytes;
+        d["peak_working_set_bytes"] = metrics.peak_working_set_bytes;
+    }
     return d;
 }
 
@@ -97,6 +109,10 @@ template <typename T>
 struct LassoHostBuffers {
     SigLassoShape shape{};
     SigLassoStats stats{};
+    SigLassoMetrics metrics{};
+    std::vector<uint64_t> by_degree, per_search;
+    std::vector<SigLassoCertificate> certificates;
+    std::vector<SigLassoIteration> history;
     std::vector<uint64_t> letters;
     std::vector<uint64_t> offsets;
     std::vector<uint64_t> converged;
@@ -117,6 +133,7 @@ struct LassoFitContext {
     uint64_t samples = 0;
     bool single_target = true;
     bool return_signatures = false;
+    bool return_history = false;
     bool has_memory_limit = false;
     bool is_cuda = false;
     ArrayView cuda_coef;
@@ -138,6 +155,17 @@ int allocate_trampoline(void* raw_ctx, const SigLassoShape* shape, SigLassoOutpu
     try {
         buf.shape = *shape;
         buf.stats = shape->stats;
+        const auto& report = *reinterpret_cast<const SigLassoReport*>(shape);
+        buf.metrics = report.metrics;
+        if (report.degree) {
+            buf.by_degree.assign(report.checks_by_degree, report.checks_by_degree + report.degree);
+            buf.per_search.clear();
+            if (shape->stats.search_passes)
+                buf.per_search.assign(report.checks_per_search, report.checks_per_search + shape->stats.search_passes);
+        }
+        buf.certificates.assign(report.certificates, report.certificates + shape->targets);
+        if (report.history_size)
+            buf.history.assign(report.history, report.history + report.history_size);
         buf.letters.resize(shape->letters);
         buf.offsets.resize(shape->words + 1);
         buf.converged.resize(shape->targets);
@@ -232,7 +260,52 @@ nb::dict build_fit_result(LassoFitContext<T>& ctx) {
     result["words"] = std::move(words);
     result["converged"] = std::move(conv_np);
     result["n_iter"] = std::move(iter_np);
-    result["stats"] = build_stats_dict(buf.stats);
+    auto stats = build_stats_dict(buf.stats, buf.metrics, ctx.return_history);
+    if (!buf.by_degree.empty()) {
+        const auto& metrics = buf.metrics;
+        stats["group_checks"] = metrics.group_checks;
+        stats["singleton_checks"] = metrics.singleton_checks;
+        stats["whole_checks"] = metrics.whole_checks;
+        stats["bound_checks"] = metrics.group_checks + metrics.singleton_checks + metrics.whole_checks;
+        stats["bounds_pruned"] = metrics.bounds_pruned;
+        stats["bound_checks_by_degree"] = buf.by_degree;
+        stats["bound_checks_per_search"] = buf.per_search;
+    }
+    result["stats"] = std::move(stats);
+    nb::list certificates, reasons;
+    const auto upper = [](double value) {
+        T out = static_cast<T>(value);
+        return out < value ? std::nextafter(out, std::numeric_limits<T>::infinity()) : out;
+    };
+    for (const auto& c : buf.certificates) {
+        certificates.append(nb::make_tuple(upper(c.intercept), upper(c.active), upper(c.inactive)));
+        switch (c.reason) {
+            case SigLassoStop::converged: reasons.append("converged"); break;
+            case SigLassoStop::max_iter: reasons.append("max_iter"); break;
+            case SigLassoStop::restricted_solve_failed: reasons.append("restricted_solve_failed"); break;
+            case SigLassoStop::certificate_failed: reasons.append("certificate_failed"); break;
+        }
+    }
+    result["certificates"] = std::move(certificates);
+    result["termination_reason"] = std::move(reasons);
+    if (ctx.return_history) {
+        nb::dict history;
+        auto column = [&](const char* key, auto field) {
+            nb::list values;
+            for (const auto& row : buf.history) values.append(row.*field);
+            history[key] = std::move(values);
+        };
+        column("target", &SigLassoIteration::target);
+        column("iteration", &SigLassoIteration::iteration);
+        column("working_set_size", &SigLassoIteration::working_set_size);
+        column("support_size", &SigLassoIteration::support_size);
+        column("coordinate_sweeps", &SigLassoIteration::coordinate_sweeps);
+        column("objective", &SigLassoIteration::objective);
+        column("solve_seconds", &SigLassoIteration::solve_seconds);
+        column("search_seconds", &SigLassoIteration::search_seconds);
+        if (n_targets == 1) column("bound_checks", &SigLassoIteration::bound_checks);
+        result["history"] = std::move(history);
+    }
 
     if (ctx.is_cuda) {
         result["coef"] = std::move(ctx.cuda_coef.owner);
@@ -363,6 +436,7 @@ nb::object sig_lasso_fit(
     options.intercept = fit_intercept ? 1u : 0u;
     options.single_precision = (pv.arr.dtype == DType::F32) ? 1u : 0u;
     options.loss = loss_code;
+    native_mode |= SIG_LASSO_REPORT;
 
     const uint64_t* letters_ptr = letters.size() ? letters.data() : nullptr;
     const uint64_t* offsets_ptr = offsets.data();
@@ -374,6 +448,7 @@ nb::object sig_lasso_fit(
         ctx.samples = pv.batch_size;
         ctx.single_target = single_target;
         ctx.return_signatures = return_signatures;
+        ctx.return_history = native_mode & SIG_LASSO_HISTORY;
         ctx.has_memory_limit = (memory_limit != 0);
         ctx.is_cuda = (pv.arr.device == DeviceKind::CUDA);
         ctx.visit_fn = visit_fn;

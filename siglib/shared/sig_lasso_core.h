@@ -80,11 +80,39 @@ class Budget {
     const size_t limit_;
     mutable std::mutex mutex_;
     std::atomic<size_t> used_{0}, peak_{0};
+    std::atomic<size_t> phase_peak_{0};
+    bool tracking_phase_ = false;
+    // CUDA allocations and releases are issued on the solver thread.
+    size_t device_used_ = 0, device_peak_ = 0, host_peak_ = 0;
+
+    void record(size_t next, size_t device_bytes) noexcept {
+        if (device_bytes || device_peak_) {
+            if (!device_peak_) host_peak_ = peak_.load(std::memory_order_relaxed);
+            device_used_ += device_bytes;
+            device_peak_ = std::max(device_peak_, device_used_);
+            host_peak_ = std::max(host_peak_, next - device_used_);
+        }
+        if (tracking_phase_) {
+            size_t current = phase_peak_.load(std::memory_order_relaxed);
+            while (next > current && !phase_peak_.compare_exchange_weak(current, next, std::memory_order_relaxed)) {}
+        }
+    }
 public:
     explicit Budget(size_t limit) : limit_(limit) {}
-    void acquire(size_t bytes) {
+    void begin_phase() noexcept {
+        phase_peak_.store(used_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        tracking_phase_ = true;
+    }
+    void end_phase(uint64_t& high) noexcept {
+        tracking_phase_ = false;
+        high = std::max<uint64_t>(high, phase_peak_.load(std::memory_order_relaxed));
+    }
+    size_t device_peak() const noexcept { return device_peak_; }
+    size_t host_peak() const noexcept { return device_peak_ ? host_peak_ : peak(); }
+    void acquire(size_t bytes, size_t device_bytes = 0) {
         if (!limit_) {
             const size_t next = used_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+            record(next, device_bytes);
             size_t current = peak_.load(std::memory_order_relaxed);
             while (next > current && !peak_.compare_exchange_weak(current, next, std::memory_order_relaxed)) {}
             return;
@@ -93,10 +121,12 @@ public:
         const size_t u = used_.load(std::memory_order_relaxed);
         if (bytes > limit_ - u) throw BudgetExceeded();
         const size_t next = u + bytes;
+        record(next, device_bytes);
         used_.store(next, std::memory_order_relaxed);
         if (next > peak_.load(std::memory_order_relaxed)) peak_.store(next, std::memory_order_relaxed);
     }
-    void release(size_t bytes) noexcept {
+    void release(size_t bytes, size_t device_bytes = 0) noexcept {
+        if (device_bytes) device_used_ -= device_bytes;
         if (!limit_) { used_.fetch_sub(bytes, std::memory_order_relaxed); return; }
         std::lock_guard lock(mutex_);
         used_.store(used_.load(std::memory_order_relaxed) - bytes, std::memory_order_relaxed);
@@ -112,9 +142,9 @@ public:
         const size_t u = used_.load(std::memory_order_relaxed);
         return u >= limit_ ? 0 : limit_ - u;
     }
-    std::shared_ptr<void> reserve(size_t bytes, const std::shared_ptr<Budget>& self) {
-        acquire(bytes);
-        return std::shared_ptr<void>(nullptr, [self, bytes](void*) { self->release(bytes); });
+    std::shared_ptr<void> reserve(size_t bytes, const std::shared_ptr<Budget>& self, size_t device_bytes = 0) {
+        acquire(bytes, device_bytes);
+        return std::shared_ptr<void>(nullptr, [self, bytes, device_bytes](void*) { self->release(bytes, device_bytes); });
     }
 };
 
@@ -244,6 +274,7 @@ struct SearchOptions : SigLassoOptions {
     bool selected_only;
     bool accelerate_solver;
     bool exact_degree = false;
+    bool report = false, history = false, count_bounds = false, cuda = false;
     size_t response_batch_size = 1;
     size_t subtree_workers = 1;
 
@@ -254,12 +285,56 @@ struct SearchOptions : SigLassoOptions {
 
 struct Result;
 
+struct BoundCounts {
+    uint64_t groups = 0, singletons = 0, whole = 0, pruned = 0;
+    uint64_t total() const { return groups + singletons + whole; }
+    void merge(const BoundCounts& rhs) {
+        groups += rhs.groups;
+        singletons += rhs.singletons;
+        whole += rhs.whole;
+        pruned += rhs.pruned;
+    }
+};
+
 class Backend {
 public:
     const SearchOptions options;
     Clock::time_point started = Clock::now();
     std::shared_ptr<Budget> budget;
     SigLassoStats stats{};
+    SigLassoMetrics metrics{};
+    std::vector<BoundCounts> bounds;
+    std::vector<uint64_t> checks_per_search;
+    std::vector<SigLassoCertificate> certificates;
+    std::vector<SigLassoIteration> history;
+    uint64_t checks = 0;
+
+    void reset_stats() {
+        stats = {};
+        metrics = {};
+        checks = 0;
+        checks_per_search.clear();
+        history.clear();
+        std::fill(bounds.begin(), bounds.end(), BoundCounts{});
+    }
+
+    struct SearchPass {
+        Backend& backend;
+        explicit SearchPass(Backend& b) : backend(b) {
+            ++b.stats.search_passes;
+            if (b.options.count_bounds) b.checks_per_search.push_back(0);
+            if (b.options.history) b.budget->begin_phase();
+        }
+        ~SearchPass() {
+            auto& b = backend;
+            if (b.options.history) b.budget->end_phase(b.metrics.peak_search_bytes);
+            if (!b.options.count_bounds) return;
+            uint64_t total = 0;
+            for (const auto& level : b.bounds) total += level.total();
+            b.checks_per_search.back() = total - b.checks;
+            b.checks = total;
+        }
+    };
     bool highest_degree_only = false;
     std::atomic<double>* shared_cutoff = nullptr;
     std::function<bool(const Word&, const double*)> visit_column;
@@ -275,6 +350,8 @@ public:
         : options(o), budget(shared_budget ? std::move(shared_budget) : std::make_shared<Budget>(o.memory_limit)),
           highest_degree_only(o.exact_degree) {
         if (o.degree > 170) throw std::out_of_range("sig_lasso degree exceeds the finite factorial range");
+        if (o.count_bounds) bounds.resize(o.degree);
+        if (o.report && !is_worker && !o.selected_only) certificates.resize(o.targets);
         weights.resize(o.degree + 1, 1.0);
         for (size_t k = 1; k <= o.degree; ++k) weights[k] = weights[k - 1] * static_cast<double>(k);
         if (!is_worker)
@@ -345,8 +422,31 @@ struct Result {
     size_t targets = 0;
 };
 
-inline SigLassoOutput allocate_output(const Result& result, SigLassoAllocator allocate, void* context) {
-    SigLassoShape shape{result.words.size(), 0, result.targets, result.stats};
+inline SigLassoOutput allocate_output(const Backend& backend, const Result& result, SigLassoAllocator allocate, void* context) {
+    SigLassoReport report{};
+    auto& shape = report.shape;
+    shape = {result.words.size(), 0, result.targets, result.stats};
+    std::array<uint64_t, 170> by_degree;
+    if (backend.options.report) {
+        auto& metrics = report.metrics;
+        metrics = backend.metrics;
+        metrics.peak_host_bytes = backend.budget->host_peak();
+        metrics.peak_device_bytes = backend.budget->device_peak();
+        report.degree = backend.bounds.size();
+        for (size_t j = 0; j < report.degree; ++j) {
+            const auto& level = backend.bounds[j];
+            by_degree[j] = level.total();
+            metrics.group_checks += level.groups;
+            metrics.singleton_checks += level.singletons;
+            metrics.whole_checks += level.whole;
+            metrics.bounds_pruned += level.pruned;
+        }
+        if (report.degree) report.checks_by_degree = by_degree.data();
+        report.checks_per_search = backend.checks_per_search.data();
+        report.certificates = backend.certificates.data();
+        report.history_size = backend.history.size();
+        report.history = backend.history.data();
+    }
     for (const auto& word : result.words) shape.letters += word.size();
     SigLassoOutput output{};
     if (!allocate) throw std::invalid_argument("sig_lasso requires an output allocator");
@@ -372,9 +472,10 @@ inline bool export_result(Backend& backend, Result& result, SigLassoAllocator al
     const size_t scalars = multiply(result.words.size(), backend.options.samples + result.targets) + 4 * result.targets;
     backend.stats.output_bytes = multiply(scalars, backend.options.single_precision ? sizeof(float) : sizeof(double))
         + multiply(letters + result.words.size() + 1 + 2 * result.targets, sizeof(uint64_t));
-    auto output_storage = backend.account(backend.stats.output_bytes);
+    const size_t device_bytes = backend.options.cuda ? multiply(scalars, backend.options.single_precision ? sizeof(float) : sizeof(double)) : 0;
+    auto output_storage = backend.budget->reserve(backend.stats.output_bytes, backend.budget, device_bytes);
     result.stats = backend.stats;
-    const auto output = allocate_output(result, allocate, context);
+    const auto output = allocate_output(backend, result, allocate, context);
     backend.export_result(result, output);
     backend.stats.output_seconds = elapsed(started);
     backend.stats.peak_bytes = backend.budget->peak();
@@ -415,11 +516,11 @@ public:
     }
 
     SearchResult query(const Array& residual, double alpha, const ActiveWords& active, size_t capacity) override {
+        Backend::SearchPass pass(b_);
         prediction_path_.clear();
         SearchResult result;
         if (!b_.parallel_search(root_, residual, alpha, active, capacity, result))
             result = query_block(residual, alpha, active, capacity, 0, b_.options.dimension, 0);
-        ++b_.stats.search_passes;
         return result;
     }
 
@@ -452,7 +553,13 @@ public:
             const double estimate = b_.bound(task, residual, threshold) * (1. + 1e-10);
             const double bound = estimate >= 0 && std::isfinite(estimate) ? guard(estimate) : std::numeric_limits<double>::infinity();
             ++b_.stats.block_queries;
+            if (b_.options.count_bounds) {
+                auto& level = b_.bounds[task.node->word.size()];
+                if (task.high - task.low == 1) ++level.singletons;
+                else ++level.groups;
+            }
             if (bound < threshold) {
+                if (b_.options.count_bounds) ++b_.bounds[task.node->word.size()].pruned;
                 result.omitted = std::max(result.omitted, bound);
                 ++b_.stats.pruned;
                 continue;

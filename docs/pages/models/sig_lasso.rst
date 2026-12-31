@@ -119,11 +119,51 @@ subtree workers, down to one response and one subtree at a time. Each response
 retains its own optimality check. A fit that still exceeds the limit raises
 ``MemoryError``.
 
-``kkt_violation_`` gives the maximum stationarity error or a conservative upper
-bound. Squared fits also return a primal-dual gap in ``dual_gap_``. Each target
-has its own diagnostics and penalty. ``stats_`` includes the native workspace
-peak in bytes and the preparation, search, restricted solve and certification
-times in seconds.
+Fit diagnostics
+---------------
+
+Each target has its own ``kkt_violation_``, the maximum of ``intercept_violation_``,
+``active_kkt_violation_`` and ``inactive_kkt_violation_bound_``. The last component
+can be conservative when the search excludes a branch using an upper bound.
+Squared fits also return a primal-dual gap in ``dual_gap_``. The stopping reason
+``termination_reason_`` is one of ``"converged"``, ``"max_iter"``,
+``"restricted_solve_failed"`` or ``"certificate_failed"``, or a tuple in target order.
+
+The dictionary ``stats_`` reports work across all targets, counting a shared search once.
+
+* ``peak_working_set_size`` counts terms before zero coefficients are dropped.
+  ``restricted_solves`` includes the final solve for each target.
+  ``coordinate_sweeps`` and ``max_coordinate_sweeps`` give the total and maximum
+  per solve, respectively. ``newton_steps`` counts accepted proximal Newton steps.
+* ``peak_bytes`` tracks the combined native workspace and output budget.
+  ``peak_host_bytes`` and ``peak_device_bytes`` can occur at different times.
+  These peaks exclude allocator caches and Python objects, and cover the
+  lifetime of the shared workspace up to the current penalty. Times are in seconds.
+
+Set ``count_bounds=True`` to collect the following additional statistics in ``stats_``.
+
+* ``bound_checks`` sums ``group_checks`` (channel groups), ``singleton_checks``
+  (individual channels) and ``whole_checks`` (entire terminal rows or blocks of pairs).
+  A check counts one screening decision, including any refinements. Padding and
+  direct correlations are excluded. ``bounds_pruned`` counts successful exclusions.
+  The search strategies differ between CPU and CUDA, so counts can differ too.
+* ``bound_checks_by_degree[k - 1]`` counts checks at depth ``k``, assigning terminal
+  checks to the degree being screened. ``bound_checks_per_search`` gives the same
+  total split across ``search_passes``, including certification and any penalty
+  calibration. A search can evaluate correlations without checking any bounds.
+
+Setting ``return_history=True`` also enables bound counting.
+In this case ``history_`` contains one entry per restricted solve
+in each of the lists ``target``, ``iteration`` (both zero-based), ``working_set_size``,
+``support_size``, ``objective``, ``coordinate_sweeps``, ``solve_seconds`` and
+``search_seconds``. Single-target fits also record ``bound_checks`` per iteration.
+Calibration precedes the first iteration. The additional ``stats_`` entries
+``peak_working_set_bytes`` and ``peak_search_bytes`` measure total live workspace
+during restricted solves and searches, respectively. Both include resident data.
+By default ``history_`` is ``None``.
+
+With either option, ``sig_lasso_path`` stores ``alpha``, ``stats``, ``history`` and
+``termination_reason`` for every visited penalty in ``path_stats_``.
 
 Selecting the degree and penalty by cross-validation
 ----------------------------------------------------
@@ -180,6 +220,11 @@ the best mean. ``alpha``, ``words`` and ``refit_status`` in each candidate
 describe its full-data fit when attempted. Fit statistics in ``model.stats_``
 describe the selected full-data refit. ``native_fits`` counts the distinct
 native fit steps across folds and refits.
+
+With ``count_bounds=True`` or ``return_history=True``, each candidate includes ``fold_diagnostics`` in fold
+order and ``refit_diagnostics`` for an attempted refit. Each record contains
+``degree``, ``stats``, ``history`` and ``termination_reason``. When candidates reuse
+a certificate, the diagnostics describe the shared fit at its original degree.
 
 Positive ``n_jobs`` can distribute independent folds across the worker
 budget. With an explicit ``memory_limit``, folds run sequentially. Held-out

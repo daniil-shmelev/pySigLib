@@ -43,6 +43,40 @@ struct SigLassoShape {
     SigLassoStats stats;
 };
 
+// Optional extended allocator payload. The original shape and output ABI are unchanged.
+inline constexpr uint32_t SIG_LASSO_REPORT = 0x200u;
+inline constexpr uint32_t SIG_LASSO_HISTORY = 0x400u;
+inline constexpr uint32_t SIG_LASSO_COUNT_BOUNDS = 0x800u;
+
+struct SigLassoMetrics {
+    uint64_t group_checks, singleton_checks, whole_checks, bounds_pruned;
+    uint64_t peak_working_set_size, restricted_solves, coordinate_sweeps, max_coordinate_sweeps, newton_steps;
+    uint64_t peak_host_bytes, peak_device_bytes, peak_search_bytes, peak_working_set_bytes;
+};
+
+enum class SigLassoStop : uint32_t { converged, max_iter, restricted_solve_failed, certificate_failed };
+
+struct SigLassoCertificate {
+    double intercept, active, inactive;
+    SigLassoStop reason;
+};
+
+struct SigLassoIteration {
+    uint64_t target, iteration, working_set_size, support_size, coordinate_sweeps, bound_checks;
+    double objective, solve_seconds, search_seconds;
+};
+
+// With SIG_LASSO_REPORT the shape points to the first member of this structure.
+// All arrays are host views valid only during the allocator callback.
+struct SigLassoReport {
+    SigLassoShape shape;
+    SigLassoMetrics metrics;
+    uint64_t degree, history_size;
+    const uint64_t *checks_by_degree, *checks_per_search;
+    const SigLassoCertificate* certificates;
+    const SigLassoIteration* history;
+};
+
 struct SigLassoOutput {
     uint64_t *letters, *offsets, *converged, *iterations;
     void *coefficients, *intercepts, *objectives, *gaps, *kkt;

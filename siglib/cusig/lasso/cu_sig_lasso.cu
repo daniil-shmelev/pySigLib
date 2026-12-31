@@ -246,12 +246,23 @@ class LassoCUDA final : public siglasso::Backend {
         out[1] = pinned_->counters[1];
     }
 
+    uint32_t read_groups(const uint32_t* counter, uint64_t tasks, siglasso::BoundCounts* level) {
+        if (!level) return read_u32(counter);
+        uint32_t counts[2];
+        read_u32x2(counter, counts);
+        level->groups += tasks;
+        level->pruned += tasks - counts[0];
+        const uint64_t padding = n_groups_ * kGroupWidth - options.dimension;
+        level->singletons += uint64_t(counts[0]) * kGroupWidth - uint64_t(counts[1]) * padding;
+        return counts[0];
+    }
+
 public:
     template<typename T>
     DevBuf<T> alloc_dev(size_t count) {
         if (!count) return {};
         const size_t bytes = siglasso::multiply(count, sizeof(T));
-        budget->acquire(bytes);
+        budget->acquire(bytes, bytes);
         const size_t alloc_bytes = (bytes + 255ull) & ~255ull;
         size_t cap = alloc_bytes;
         void* p = pool_->acquire_cached(alloc_bytes, cap);
@@ -263,7 +274,7 @@ public:
                 err = pool_->allocate(&p, alloc_bytes);
             }
             if (err != cudaSuccess) {
-                budget->release(bytes);
+                budget->release(bytes, bytes);
                 if (err == cudaErrorMemoryAllocation) {
                     (void)cudaGetLastError();
                     throw siglasso::BudgetExceeded();
@@ -277,7 +288,7 @@ public:
             count,
             std::shared_ptr<void>(p, [account = budget, bytes, cap, pool = pool_](void* ptr) {
                 pool->release_block(ptr, cap);
-                account->release(bytes);
+                account->release(bytes, bytes);
             })
         };
     }
@@ -817,6 +828,7 @@ public:
         qp.d = options.dimension;
         qp.n_targets = static_cast<uint32_t>(qctx.n_targets);
         qp.single_mode = qctx.single_mode ? 1u : 0u;
+        qp.count_bounds = options.count_bounds;
         qp.rounding = siglasso::terminal_roundoff(options.degree, n, l);
         qp.slack = qp.rounding * std::max(qctx.terminal_caps[0], qctx.terminal_caps[1]) / static_cast<double>(n) + 1e-15;
         qp.tiny = 32.0 * static_cast<double>(n + 1) * static_cast<double>(l + 1) * std::numeric_limits<double>::min();
@@ -911,6 +923,7 @@ public:
         const bool use_warp_t4 = (n <= 4096);
         GpuQueryParams qp = make_qp(qctx, deg);
 
+        auto* level = options.count_bounds ? &bounds[deg - 1] : nullptr;
         DevBuf<uint32_t> d_alive_mb;
         uint32_t m_alive = static_cast<uint32_t>(m_in);
         if (!compacted) {
@@ -927,6 +940,10 @@ public:
             }
             check_cuda_kernel_launch();
             m_alive = read_u32(qctx.counters_d.get());
+            if (level) {
+                level->whole += m_in;
+                level->pruned += m_in - m_alive;
+            }
             if (!m_alive) return;
         }
 
@@ -1006,13 +1023,14 @@ public:
             }
         }
 
+        const auto before_letters = level ? level->singletons : 0;
         if (!used_gemm_t4) {
             DevBuf<PairU32> d_surv_grp;
             uint64_t total_t4_tasks = 0;
             if (use_groups_) {
                 const uint64_t n_grp_tasks = static_cast<uint64_t>(m_alive) * n_groups_;
                 d_surv_grp = alloc_dev<PairU32>(n_grp_tasks);
-                CUDA_CHECK(cudaMemsetAsync(qctx.counters_d.get(), 0, sizeof(uint32_t), stream_));
+                CUDA_CHECK(cudaMemsetAsync(qctx.counters_d.get(), 0, 2 * sizeof(uint32_t), stream_));
                 const uint32_t* t4a_alive = compacted ? nullptr : d_alive_mb.get();
                 if (use_warp_t4) {
                     const unsigned int g_warp = ceil_div_u32(n_grp_tasks, 8);
@@ -1045,7 +1063,7 @@ public:
                     }
                 }
                 check_cuda_kernel_launch();
-                const uint32_t n_surv_grp = read_u32(qctx.counters_d.get());
+                const uint32_t n_surv_grp = read_groups(qctx.counters_d.get(), n_grp_tasks, level);
                 if (!n_surv_grp) return;
                 total_t4_tasks = static_cast<uint64_t>(n_surv_grp) * 2;
             } else {
@@ -1097,6 +1115,10 @@ public:
         read_u32x2(qctx.counters_d.get(), t4_cnts);
         const uint32_t n_tiles = t4_cnts[0];
         const uint32_t n_pairs = t4_cnts[1];
+        if (level) {
+            if (used_gemm_t4 || !use_groups_) level->singletons += uint64_t(m_alive) * d;
+            level->pruned += level->singletons - before_letters - n_pairs;
+        }
         if (!n_tiles) return;
 
         stats.terminal_correlations += n_pairs;
@@ -1394,6 +1416,11 @@ public:
         check_cuda_kernel_launch();
 
         const uint32_t n_alive_prefs = read_u32(qctx.counters_d.get());
+        auto* level = options.count_bounds ? &bounds[k_term + 1] : nullptr;
+        if (level) {
+            level->whole += b_p;
+            level->pruned += b_p - n_alive_prefs;
+        }
         if (!n_alive_prefs) {
             if (corr_before == stats.terminal_correlations) stats.terminal_pruned += b_p;
             return;
@@ -1402,10 +1429,11 @@ public:
         // T2b: Screen second letters b (inline group expansion — zero intermediate expansion kernel!)
         DevBuf<PairU32> d_surv_mb;
         uint32_t n_surv_mb = 0;
+        const auto before_letters = level ? level->singletons : 0;
         if (use_groups_) {
             const uint64_t n_grp_tasks = static_cast<uint64_t>(n_alive_prefs) * n_groups_;
             auto d_surv_grp = alloc_dev<PairU32>(n_grp_tasks);
-            CUDA_CHECK(cudaMemsetAsync(qctx.counters_d.get(), 0, sizeof(uint32_t), stream_));
+            CUDA_CHECK(cudaMemsetAsync(qctx.counters_d.get(), 0, 2 * sizeof(uint32_t), stream_));
             if (single_t) {
                 screen_second_letters_kernel<true><<<static_cast<unsigned int>(n_grp_tasks), kBlockSize, 0, stream_>>>(
                     d_ops_f.get(), d_maxI_f.get(), d_maxJ_f.get(), d_root_norm_.get(),
@@ -1422,7 +1450,7 @@ public:
                     d_surv_grp.get(), qctx.counters_d.get(), qctx.omitted_d.get());
             }
             check_cuda_kernel_launch();
-            const uint32_t n_surv_grp = read_u32(qctx.counters_d.get());
+            const uint32_t n_surv_grp = read_groups(qctx.counters_d.get(), n_grp_tasks, level);
             if (n_surv_grp > 0) {
                 const uint64_t n_leaf_tasks = static_cast<uint64_t>(n_surv_grp) * kGroupWidth;
                 d_surv_mb = alloc_dev<PairU32>(n_leaf_tasks);
@@ -1447,6 +1475,7 @@ public:
             }
         } else {
             const uint64_t n_mb_tasks = static_cast<uint64_t>(n_alive_prefs) * d;
+            if (level) level->singletons += n_mb_tasks;
             d_surv_mb = alloc_dev<PairU32>(n_mb_tasks);
             CUDA_CHECK(cudaMemsetAsync(qctx.counters_d.get(), 0, sizeof(uint32_t), stream_));
             if (single_t) {
@@ -1468,6 +1497,7 @@ public:
             n_surv_mb = read_u32(qctx.counters_d.get());
         }
 
+        if (level) level->pruned += level->singletons - before_letters - n_surv_mb;
         d_ops_f = {}; d_maxI_f = {}; d_maxJ_f = {}; d_alive_prefs = {};
         if (!n_surv_mb) {
             if (corr_before == stats.terminal_correlations) stats.terminal_pruned += b_p;
@@ -1518,6 +1548,10 @@ public:
                 }
                 check_cuda_kernel_launch();
                 const uint32_t m_alive = read_u32(qctx.counters_d.get());
+                if (level) {
+                    level->whole += chunk;
+                    level->pruned += chunk - m_alive;
+                }
                 if (!m_alive) continue;
 
                 run_first_letter_stage<true>(
@@ -1545,6 +1579,7 @@ public:
     // ---- Screen children of an internal level (or root) using compact_bound ----
     std::vector<PairU32> screen_internal_level(
         QueryContext& qctx,
+        size_t depth,
         const float* moments_f,
         const float* moment_l2_f,
         size_t p_count,
@@ -1589,6 +1624,10 @@ public:
             uint32_t cnts[2]{0, 0};
             read_u32x2(qctx.counters_d.get(), cnts);
             stats.pruned += cnts[1];
+            if (options.count_bounds) {
+                bounds[depth].groups += n_grp_tasks;
+                bounds[depth].pruned += cnts[1];
+            }
             const uint32_t n_surv_grp = cnts[0];
             if (n_surv_grp > 0) {
                 const uint64_t n_leaf = static_cast<uint64_t>(n_surv_grp) * kGroupWidth;
@@ -1608,6 +1647,10 @@ public:
             pruned_cnt = cnts[1];
         }
         stats.pruned += pruned_cnt;
+        if (options.count_bounds) {
+            bounds[depth].singletons += uint64_t(n_surv) + pruned_cnt;
+            bounds[depth].pruned += pruned_cnt;
+        }
 
         std::vector<PairU32> out(n_surv);
         if (n_surv > 0) {
@@ -1748,7 +1791,7 @@ public:
             child_lvl.val_d = {}; // Free immediately
 
             // Screen grandchildren of child_lvl
-            auto surv_next = screen_internal_level(qctx, child_lvl.moments_f.get(), child_lvl.moment_l2_f.get(),
+            auto surv_next = screen_internal_level(qctx, ck, child_lvl.moments_f.get(), child_lvl.moment_l2_f.get(),
                                                    cnt, n_planes, 0, n_planes);
             child_lvl.moments_f = {};
             child_lvl.moment_l2_f = {};
@@ -1793,7 +1836,7 @@ public:
 
     // ---- Unified GPU B&B Search Driver ----
     void run_gpu_search(QueryContext& qctx, const double* const* host_res_ptrs) {
-        ++stats.search_passes;
+        SearchPass pass(*this);
         const size_t n = options.samples, l = options.length - 1, d = options.dimension;
         if (l == 0) return;
 
@@ -1891,7 +1934,7 @@ public:
             // sdeg >= 3: screen root children first
             const size_t first_pl = highest_degree_only ? (root_planes_ == 1 ? 0 : (options.degree - 1)) : 0;
             const size_t stop_pl = highest_degree_only ? (first_pl + 1) : sdeg;
-            auto surv1 = screen_internal_level(qctx, d_root_moments_.get(), d_root_l2_.get(),
+            auto surv1 = screen_internal_level(qctx, 0, d_root_moments_.get(), d_root_l2_.get(),
                                                1, root_planes_, first_pl, stop_pl);
             const size_t term_depth = sdeg - 2;
             if (term_depth == 1) {
@@ -2193,7 +2236,7 @@ siglasso::SearchOptions search_options_cuda(
     const uint64_t* letters, const uint64_t* offsets, uint64_t words, bool predict
 ) {
     const bool exact_deg = !predict && (flags & 0x100u) != 0;
-    if ((flags & ~0x100u) != 0 || (predict && flags != 0))
+    if ((flags & ~(0x100u | SIG_LASSO_REPORT | SIG_LASSO_HISTORY | SIG_LASSO_COUNT_BOUNDS)) != 0 || (predict && flags != 0))
         throw std::invalid_argument("Invalid Lasso flags");
     if (!options || !options->samples || !options->length || !options->dimension || !options->targets ||
         !options->degree || options->degree > 170)
@@ -2209,6 +2252,10 @@ siglasso::SearchOptions search_options_cuda(
     }
     siglasso::SearchOptions result(*options, predict);
     result.exact_degree = exact_deg;
+    result.report = flags & SIG_LASSO_REPORT;
+    result.history = flags & SIG_LASSO_HISTORY;
+    result.count_bounds = flags & (SIG_LASSO_COUNT_BOUNDS | SIG_LASSO_HISTORY);
+    result.cuda = true;
     result.n_jobs = 1;
     result.subtree_workers = 1;
     if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= 8) {
@@ -2307,7 +2354,7 @@ void fit_penalties_cuda(
     size_t scale_degree = 1;
     for (size_t j = 0; j < steps; ++j) {
         const auto started = siglasso::Clock::now();
-        if (backend) backend->stats = {};
+        if (backend) backend->reset_stats();
         for (;;) {
             try {
                 if (!backend) {

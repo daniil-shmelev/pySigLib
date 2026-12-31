@@ -112,8 +112,12 @@ def _fit_lasso(
     visit=None,
     relative=False,
     exact_degree=False,
+    count_bounds=False,
+    return_history=False,
 ):
     check_type(exact_degree, "exact_degree", bool)
+    check_type(count_bounds, "count_bounds", bool)
+    check_type(return_history, "return_history", bool)
     if not isinstance(loss, str) or loss not in _LOSSES:
         raise ValueError("loss must be 'squared', 'logistic', 'poisson' or 'huber'")
     for name, value in (("degree", degree), ("max_iter", max_iter)):
@@ -172,7 +176,7 @@ def _fit_lasso(
     if not np.isfinite(tol) or tol <= 0:
         raise ValueError("tol must be finite and positive")
 
-    native_flags = 0x100 if exact_degree else 0
+    native_flags = (0x100 if exact_degree else 0) | (0x400 if return_history else 0) | (0x800 if count_bounds else 0)
 
     dictionary_size = aug_dim**degree if exact_degree else sum(aug_dim**k for k in range(1, degree + 1))
 
@@ -202,6 +206,9 @@ def _fit_lasso(
             dual_gap=(raw["dual_gap"][0] if single else raw["dual_gap"]) if loss == "squared" else None,
             loss=loss,
             kkt_violation=raw["kkt_violation"][0] if single else raw["kkt_violation"],
+            certificates=raw["certificates"],
+            termination_reason=raw["termination_reason"][0] if single else tuple(raw["termination_reason"]),
+            history=raw.get("history"),
             converged=passed[0] if single else passed,
             n_iter=updates[0] if single else updates,
             stats=stats,
@@ -402,6 +409,9 @@ class _BaseSigLasso(_BaseEstimator):
         self.objective_ = result["objective"]
         self.dual_gap_ = result["dual_gap"]
         self.kkt_violation_ = result["kkt_violation"]
+        self._certificates = result["certificates"]
+        self.termination_reason_ = result["termination_reason"]
+        self.history_ = result["history"]
         self.converged_ = result["converged"]
         self.n_iter_ = result["n_iter"]
         self.stats_ = result["stats"]
@@ -413,6 +423,31 @@ class _BaseSigLasso(_BaseEstimator):
         self._time_aug_ = result["time_aug"]
         self._lead_lag_ = result["lead_lag"]
         self._end_time_ = result["end_time"]
+
+    def _certificate_component(self, index):
+        self._check_is_fitted()
+        ref = self.kkt_violation_
+        if isinstance(self._certificates, list):
+            if isinstance(ref, torch.Tensor):
+                self._certificates = ref.new_tensor(self._certificates)
+            else:
+                self._certificates = np.asarray(self._certificates, dtype=ref.dtype)
+        return self._certificates[0, index] if ref.ndim == 0 else self._certificates[:, index]
+
+    @property
+    def intercept_violation_(self):
+        """Absolute stationarity error for the intercept, or zero for a fixed intercept."""
+        return self._certificate_component(0)
+
+    @property
+    def active_kkt_violation_(self):
+        """Maximum stationarity error on the selected support."""
+        return self._certificate_component(1)
+
+    @property
+    def inactive_kkt_violation_bound_(self):
+        """Upper bound on the largest KKT violation outside the selected support."""
+        return self._certificate_component(2)
 
     def decision_function(self, X, *, n_jobs=None, memory_limit=None):
         """Evaluate the linear predictor ``intercept_ + Phi(X) @ coef_`` on paths.
@@ -700,6 +735,10 @@ class SigLasso(_BaseSigLasso):
     :type max_words: int | None
     :param exact_degree: If True, restrict selection to words of length exactly ``degree``.
     :type exact_degree: bool
+    :param count_bounds: Include bound checks by type, degree and search in ``stats_``.
+    :type count_bounds: bool
+    :param return_history: Retain per-iteration diagnostics, bound counts and memory peaks by phase.
+    :type return_history: bool
     """
 
     def __init__(
@@ -719,6 +758,8 @@ class SigLasso(_BaseSigLasso):
         n_jobs=1,
         max_words=None,
         exact_degree=False,
+        count_bounds=False,
+        return_history=False,
     ):
         self.degree = degree
         self.alpha = alpha
@@ -734,6 +775,8 @@ class SigLasso(_BaseSigLasso):
         self.n_jobs = n_jobs
         self.max_words = max_words
         self.exact_degree = exact_degree
+        self.count_bounds = count_bounds
+        self.return_history = return_history
 
     def fit(self, X, y):
         """Fit the signature Lasso model on paths ``X`` and responses ``y``.
@@ -765,6 +808,8 @@ class SigLasso(_BaseSigLasso):
             end_time=self.end_time,
             n_jobs=self.n_jobs,
             exact_degree=self.exact_degree,
+            count_bounds=self.count_bounds,
+            return_history=self.return_history,
         )
         if self.max_words is not None and len(result["words"]) > self.max_words:
             raise ValueError(
@@ -772,6 +817,7 @@ class SigLasso(_BaseSigLasso):
                 f"exceeding max_words={self.max_words}"
             )
         self._apply_fit_result(result)
+        self.path_stats_ = None
         return self
 
 
@@ -826,6 +872,10 @@ class SigLassoCV(_BaseSigLasso):
     :type end_time: float
     :param n_jobs: Number of CPU threads (``1`` serial, ``-1`` all available).
     :type n_jobs: int
+    :param count_bounds: Include bound counts in the statistics for each fold and full-data refit.
+    :type count_bounds: bool
+    :param return_history: Retain per-iteration diagnostics and bound counts for each fold and full-data refit.
+    :type return_history: bool
     """
 
     def __init__(
@@ -848,6 +898,8 @@ class SigLassoCV(_BaseSigLasso):
         lead_lag=False,
         end_time=1.0,
         n_jobs=1,
+        count_bounds=False,
+        return_history=False,
     ):
         self.degrees = degrees
         self.alpha = alpha
@@ -866,6 +918,8 @@ class SigLassoCV(_BaseSigLasso):
         self.lead_lag = lead_lag
         self.end_time = end_time
         self.n_jobs = n_jobs
+        self.count_bounds = count_bounds
+        self.return_history = return_history
 
     def fit(self, X, y):
         """Select degree and penalty by K-fold cross-validation and refit on all data.
@@ -909,6 +963,8 @@ class SigLassoCV(_BaseSigLasso):
             lead_lag=self.lead_lag,
             end_time=self.end_time,
             n_jobs=self.n_jobs,
+            count_bounds=self.count_bounds,
+            return_history=self.return_history,
         )
         best, cv_results = cross_validate_lasso(
             X,
@@ -947,6 +1003,8 @@ def sig_lasso_path(
     end_time=1.0,
     n_jobs=1,
     exact_degree=False,
+    count_bounds=False,
+    return_history=False,
 ):
     """Select a sparse signature Lasso estimator by walking a warm-started penalty grid.
 
@@ -996,6 +1054,10 @@ def sig_lasso_path(
     :type n_jobs: int
     :param exact_degree: If True, restrict selection to words of length exactly ``degree``.
     :type exact_degree: bool
+    :param count_bounds: Include bound counts in the statistics for every visited penalty.
+    :type count_bounds: bool
+    :param return_history: Retain per-iteration diagnostics and bound counts for every visited penalty.
+    :type return_history: bool
     :return: Fitted :class:`SigLasso` estimator at the selected grid step.
     :rtype: SigLasso
     """
@@ -1015,9 +1077,12 @@ def sig_lasso_path(
         raise ValueError("relative must be a bool or 'target'")
 
     best = None
+    path_stats = [] if count_bounds or return_history else None
 
     def _visit(index, model, scale_degree, available):
         nonlocal best
+        if path_stats is not None:
+            path_stats.append({key: model[key] for key in ("alpha", "stats", "history", "termination_reason")})
         n_w = len(model["words"])
         if max_words is not None and n_w > max_words:
             if best is None:
@@ -1046,6 +1111,8 @@ def sig_lasso_path(
         visit=_visit,
         relative=rel_mode,
         exact_degree=exact_degree,
+        count_bounds=count_bounds,
+        return_history=return_history,
     )
 
     estimator = SigLasso(
@@ -1063,6 +1130,9 @@ def sig_lasso_path(
         n_jobs=n_jobs,
         max_words=max_words,
         exact_degree=exact_degree,
+        count_bounds=count_bounds,
+        return_history=return_history,
     )
     estimator._apply_fit_result(best)
+    estimator.path_stats_ = path_stats
     return estimator

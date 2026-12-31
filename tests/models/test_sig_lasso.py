@@ -58,6 +58,8 @@ def test_equal_scores_on_independent_columns(degree, jobs, limit):
             degree, alpha, max_iter=1, n_jobs=jobs, memory_limit=limit
         ).fit(paths, y)
     assert not first.converged_
+    assert first.termination_reason_ == "max_iter"
+    assert first.inactive_kkt_violation_bound_ > 0
     assert first.words_ == [(j,) for j in range(16)]
 
     model = SigLasso(
@@ -186,6 +188,10 @@ def test_signature_search_arguments():
     assert model.stats_["engine"] == "tree"
     with pytest.raises(TypeError):
         SigLasso(2, 0.1, exact_degree="yes").fit(x, y)
+    with pytest.raises(TypeError):
+        SigLasso(2, 0.1, count_bounds=1).fit(x, y)
+    with pytest.raises(TypeError):
+        SigLasso(2, 0.1, return_history="yes").fit(x, y)
 
 
 def test_reordered_tree_on_wide_transformed_paths():
@@ -462,6 +468,98 @@ def test_pickle_round_trip(backend):
 
 
 CUDA_AVAILABLE = pysiglib.BUILT_WITH_CUDA and torch.cuda.is_available()
+
+
+def test_cpu_bound_checks_on_identical_channels():
+    x = np.ones((32, 2, 3))
+    x[:, 0, :] = 0
+    model = SigLasso(2, 0.2, fit_intercept=False, count_bounds=True).fit(x, np.ones(len(x)))
+    stats = model.stats_
+    passes = stats["search_passes"]
+    assert passes > 0 and model.history_ is None
+    # Each screen has one whole check and three singleton checks.
+    assert stats["bound_checks_by_degree"] == [4 * passes, 16 * passes]
+    assert stats["bound_checks_per_search"] == [20] * passes
+    assert stats["group_checks"] == stats["bounds_pruned"] == 0
+    assert stats["whole_checks"] == 5 * passes
+    assert stats["singleton_checks"] == 15 * passes
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
+@pytest.mark.parametrize("samples", [32, 4200])
+def test_cuda_bound_checks_exclude_padding(samples):
+    d = 17
+    x = torch.ones((samples, 2, d), dtype=torch.float64, device="cuda")
+    x[:, 0, :] = 0
+    y = torch.ones(samples, dtype=x.dtype, device=x.device)
+    model = SigLasso(2, 0.2, fit_intercept=False, count_bounds=True).fit(x, y)
+    stats = model.stats_
+    passes = stats["search_passes"]
+    assert passes > 0 and model.history_ is None
+    # Every pair survives. The final group contains one valid channel.
+    assert stats["singleton_checks"] == passes * (d + d * d)
+    assert stats["whole_checks"] == passes * (1 + d)
+    assert stats["group_checks"] == 3 * passes * (1 if samples <= 4096 else 1 + d)
+    assert stats["bounds_pruned"] == 0
+    assert stats["bound_checks_by_degree"] == [0, stats["bound_checks"]]
+
+
+@pytest.mark.parametrize("device", ["numpy", "cpu", "cuda"])
+@pytest.mark.parametrize("targets", [1, 2])
+def test_fit_diagnostics(device, targets):
+    if device == "cuda" and not CUDA_AVAILABLE:
+        pytest.skip("CUDA backend not available")
+    rng = np.random.default_rng(228)
+    x = rng.normal(size=(80, 6, 17)).cumsum(axis=1)
+    y = x[:, -1, :targets] - x[:, 0, :targets]
+    if targets == 1:
+        y = y[:, 0]
+    if device != "numpy":
+        x, y = torch.as_tensor(x, device=device), torch.as_tensor(y, device=device)
+
+    model = SigLasso(3, 0.02, n_jobs=2, return_history=True).fit(x, y)
+    stats, history = model.stats_, model.history_
+    checks = stats["bound_checks"]
+    assert checks == stats["group_checks"] + stats["singleton_checks"] + stats["whole_checks"]
+    assert checks == sum(stats["bound_checks_by_degree"]) == sum(stats["bound_checks_per_search"])
+    assert len(stats["bound_checks_by_degree"]) == model.degree_
+    assert len(stats["bound_checks_per_search"]) == stats["search_passes"]
+    assert 0 < stats["bounds_pruned"] <= checks
+    assert stats["restricted_solves"] == len(history["objective"]) == int(model.n_iter_.sum()) + targets
+    assert stats["coordinate_sweeps"] == sum(history["coordinate_sweeps"])
+    assert stats["max_coordinate_sweeps"] == max(history["coordinate_sweeps"])
+    assert stats["newton_steps"] == 0
+    assert stats["peak_working_set_size"] == max(history["working_set_size"])
+    assert 0 < stats["peak_search_bytes"] <= stats["peak_bytes"]
+    assert 0 < stats["peak_working_set_bytes"] <= stats["peak_bytes"]
+    assert 0 < stats["peak_host_bytes"] <= stats["peak_bytes"]
+    assert (stats["peak_device_bytes"] > 0) == (device == "cuda")
+    assert stats["peak_bytes"] <= stats["peak_host_bytes"] + stats["peak_device_bytes"]
+    if targets == 1:
+        assert sum(history["bound_checks"]) == checks
+        assert history["support_size"][-1] == len(model.words_)
+        assert history["objective"][-1] == pytest.approx(float(model.objective_))
+        assert model.termination_reason_ == "converged"
+    else:
+        assert "bound_checks" not in history
+        assert model.termination_reason_ == ("converged",) * targets
+    errors = (model.intercept_violation_, model.active_kkt_violation_, model.inactive_kkt_violation_bound_)
+    if device == "numpy":
+        np.testing.assert_allclose(np.maximum.reduce(errors), model.kkt_violation_)
+    else:
+        torch.testing.assert_close(torch.stack(errors).amax(0), model.kkt_violation_)
+
+    words, coef = model.words_, model.coef_
+    model.set_params(return_history=False).fit(x, y)
+    assert model.history_ is None
+    assert "bound_checks" not in model.stats_
+    assert "peak_search_bytes" not in model.stats_
+    assert model.words_ == words
+    if device == "numpy":
+        np.testing.assert_allclose(model.coef_, coef)
+    else:
+        torch.testing.assert_close(model.coef_, coef)
+    assert model.stats_["restricted_solves"] == stats["restricted_solves"]
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")

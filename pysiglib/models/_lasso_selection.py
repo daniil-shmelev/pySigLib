@@ -261,6 +261,9 @@ def cross_validate_lasso(
     fold_scores = np.full((folds, *shape), np.nan)
     fold_alphas = np.empty((folds, *shape), dtype=object)
     fold_certified = np.zeros((folds, *shape), dtype=bool)
+    keep_stats = options.get("count_bounds") or options.get("return_history")
+    fold_diagnostics = np.empty((folds, *shape), dtype=object) if keep_stats else None
+    diagnostic_keys = ("degree", "stats", "history", "termination_reason")
 
     is_cuda = isinstance(path, torch.Tensor) and path.device.type == "cuda"
 
@@ -284,6 +287,8 @@ def cross_validate_lasso(
             fold_certified[index, rows, j] = passed
             for row in rows:
                 fold_alphas[index, row, j] = penalty
+                if fold_diagnostics is not None:
+                    fold_diagnostics[index, row, j] = {key: model[key] for key in diagnostic_keys}
             if passed:
                 score = _score_sum(vx, vy, vlabels, model, workers, available, metric) / sizes[index]
                 fold_scores[index, rows, j] = score
@@ -346,6 +351,9 @@ def cross_validate_lasso(
                 words=None,
                 refit_status=None,
             )
+            if fold_diagnostics is not None:
+                candidate["fold_diagnostics"] = fold_diagnostics[:, row, j].tolist()
+                candidate["refit_diagnostics"] = None
             index = len(records)
             records.append(candidate)
             if status == "ok":
@@ -374,6 +382,8 @@ def cross_validate_lasso(
         )
         candidate = records[index]
         candidate.update(alpha=model["alpha"], words=len(model["words"]))
+        if fold_diagnostics is not None:
+            candidate["refit_diagnostics"] = {key: model[key] for key in diagnostic_keys}
         if not _numpy(model["converged"]).all() or model["stats"]["numerical_failures"]:
             candidate["refit_status"] = "unconverged"
         elif max_words is not None and len(model["words"]) > max_words:

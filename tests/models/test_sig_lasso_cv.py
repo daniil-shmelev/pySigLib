@@ -25,6 +25,40 @@ import pysiglib as ps
 from pysiglib.models import SigLasso, SigLassoCV, sig_lasso_path
 
 
+@pytest.mark.parametrize("history", [False, True])
+def test_grid_diagnostics(history):
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(48, 6, 3)).cumsum(axis=1)
+    y = x[:, -1, 0] - x[:, 0, 0]
+    penalties = [0.4, 0.1, 0.05]
+    options = dict(count_bounds=not history, return_history=history)
+    path = sig_lasso_path(x, y, 2, penalties, **options)
+    assert [step["alpha"] for step in path.path_stats_] == penalties
+    assert path.path_stats_[-1]["history"] is path.history_
+    for step in path.path_stats_:
+        stats = step["stats"]
+        if history:
+            assert stats["restricted_solves"] == len(step["history"]["objective"])
+            assert stats["bound_checks"] == sum(step["history"]["bound_checks"])
+        else:
+            assert step["history"] is None
+        assert stats["bound_checks"] == sum(stats["bound_checks_per_search"])
+
+    model = SigLassoCV((1, 2), cv=3, alpha_grid=penalties, n_jobs=2, **options).fit(x, y)
+    results = model.cv_results_
+    selected = results["candidates"][results["selected_index"]]
+    assert selected["refit_diagnostics"]["stats"] is model.stats_
+    assert selected["refit_diagnostics"]["history"] is model.history_
+    for candidate in results["candidates"]:
+        assert len(candidate["fold_diagnostics"]) == 3
+        for fold in candidate["fold_diagnostics"]:
+            assert fold["stats"]["bound_checks"] == sum(fold["stats"]["bound_checks_by_degree"])
+            if history:
+                assert fold["stats"]["restricted_solves"] == len(fold["history"]["objective"])
+            else:
+                assert fold["history"] is None
+
+
 def dense_features(paths, degree):
     x = np.asarray(paths, dtype=np.float64)
     x = x - x[:, :1]
