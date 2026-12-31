@@ -91,9 +91,11 @@ def sig_combine(
     return _pysiglib.sig_combine(
         sig1, sig2, dimension, degree, time_aug, lead_lag, n_jobs)
 
-def _check_sig_method(method, ps_split, degree):
+def _check_sig_method(method, ps_split, degree, stream=False):
     if method not in ("horner", "ps", "auto"):
         raise ValueError("method must be 'horner', 'ps', or 'auto'")
+    if stream and method == "ps":
+        raise ValueError("stream=True is not supported with the 'ps' signature method")
     if ps_split is None:
         return {"horner": 0, "ps": 1, "auto": 2}[method], 0
     if method != "ps":
@@ -114,6 +116,7 @@ def sig(
         lead_lag : bool = False,
         end_time : float = 1.,
         scalar_term : bool = False,
+        stream : bool = False,
         correction = None,
         method = "auto",
         ps_split = None,
@@ -154,6 +157,12 @@ def sig(
     :param scalar_term: If True, the output includes the leading constant 1 at index 0
         (the empty-word term). If False (default), this leading element is stripped from the output.
     :type scalar_term: bool
+    :param stream: If True, returns the signature of every prefix of the path instead of only the full path.
+        The output has shape ``(*batch_shape, length - 1, sig_length)``, where entry ``t`` is the signature
+        of the first ``t + 2`` points. With ``lead_lag=True`` there is one entry per segment of the transformed path,
+        ``2 * (length - 1)`` in total. Cannot be combined with ``method="ps"``.
+        For points that arrive over time, use :class:`SigStream` instead.
+    :type stream: bool
     :param correction: Optional per-segment correction of level
         :math:`\\geq 2` added to each path increment before exponentiation.
         The level-1 part of the local
@@ -186,7 +195,7 @@ def sig(
         If set to -1, all available threads are used. For n_jobs below -1, (max_threads + 1 + n_jobs)
         threads are used. For example if n_jobs = -2, all threads but one are used.
     :type n_jobs: int
-    :return: Truncated signature, or a batch of truncated signatures.
+    :return: Truncated signature, or a batch of truncated signatures. With ``stream=True``, one signature per segment.
     :rtype: numpy.ndarray | torch.Tensor
 
     .. note::
@@ -223,6 +232,16 @@ def sig(
         )
         print(sigs)
 
+    .. code-block:: python
+
+        # Signatures of every prefix of the path
+        import torch
+        import pysiglib
+
+        path = torch.rand((10, 100, 5))
+        sigs = pysiglib.sig(path, degree=4, stream=True)
+        print(sigs.shape)  # (10, 99, 780)
+
     Ito-lifted signature of a sampled Brownian path. For Brownian motion
     with instantaneous covariance :math:`\\Sigma`, setting the level-2
     correction to :math:`c^{(2)}_{ij} = -\\frac{1}{2}\\Sigma_{ij}\\,\\Delta t` per segment
@@ -253,5 +272,5 @@ def sig(
         if torch.compiler.is_compiling() or torch.autograd.forward_ad.unpack_dual(path).tangent is not None:
             raise NotImplementedError("Signature computation does not support forward-mode automatic differentiation")
     return _pysiglib.sig(
-        path, degree, time_aug, lead_lag, end_time, scalar_term,
+        path, degree, time_aug, lead_lag, end_time, scalar_term, stream,
         correction, method, ps_split, n_jobs)

@@ -484,10 +484,11 @@ def test_opcheck_all_ops(device):
     disp = torch.randn(2, dim, dtype=torch.float64, device=device, requires_grad=True)
 
     # Signature ops
-    torch.library.opcheck(
-        torch.ops.pysiglib.sig,
-        (p1, None, deg, False, False, 1.0, True, "horner", 0, 1),
-    )
+    for stream in (False, True):
+        torch.library.opcheck(
+            torch.ops.pysiglib.sig,
+            (p1, None, deg, False, False, 1.0, True, stream, "horner", 0, 1),
+        )
     torch.library.opcheck(
         torch.ops.pysiglib.sig_combine,
         (s1, s2, dim, deg, False, False, 1),
@@ -514,10 +515,11 @@ def test_opcheck_all_ops(device):
         torch.ops.pysiglib.sig_to_log_sig,
         (s1, dim, deg, False, False, 2, 1),
     )
-    torch.library.opcheck(
-        torch.ops.pysiglib.log_sig_from_path,
-        (p1, deg, 1),
-    )
+    for stream in (False, True):
+        torch.library.opcheck(
+            torch.ops.pysiglib.log_sig_from_path,
+            (p1, deg, stream, 1),
+        )
     torch.library.opcheck(
         torch.ops.pysiglib.log_sig_combine,
         (ls1, ls2, dim, deg, False, False, 1),
@@ -533,10 +535,11 @@ def test_opcheck_all_ops(device):
 
     # Branched signature ops
     _, _, tree_data = _branched_coef_data(trees, dim, False)
-    torch.library.opcheck(
-        torch.ops.pysiglib.branched_sig,
-        (p1, None, deg, False, False, 1.0, False, True, 1),
-    )
+    for stream in (False, True):
+        torch.library.opcheck(
+            torch.ops.pysiglib.branched_sig,
+            (p1, None, deg, False, False, 1.0, False, True, stream, 1),
+        )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_coef,
         (p1, None, tree_data, False, False, 1.0, False, 1),
@@ -549,10 +552,11 @@ def test_opcheck_all_ops(device):
         torch.ops.pysiglib.branched_sig_to_log_sig,
         (bs1_planar, dim, deg, False, False, True, 2, 1),
     )
-    torch.library.opcheck(
-        torch.ops.pysiglib.branched_log_sig_from_path,
-        (p1, deg, 1),
-    )
+    for stream in (False, True):
+        torch.library.opcheck(
+            torch.ops.pysiglib.branched_log_sig_from_path,
+            (p1, deg, stream, 1),
+        )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_log_sig_join,
         (bls1, disp, dim, deg, False, 1),
@@ -617,9 +621,13 @@ def test_compile_dynamic_shapes(device):
     pysiglib.prepare_branched_log_sig(2, 2, method=3, planar=True, device=device)
     for fn in [
         lambda x: pt.sig(x, degree=2),
+        lambda x: pt.sig(x, degree=2, lead_lag=True, stream=True),
         lambda x: pt.log_sig(x, degree=2, method=3),
+        lambda x: pt.log_sig(x, degree=2, method=3, stream=True),
         lambda x: pt.branched_sig(x, degree=2),
+        lambda x: pt.branched_sig(x, degree=2, stream=True),
         lambda x: pt.branched_log_sig(x, degree=2, planar=True, method=3),
+        lambda x: pt.branched_log_sig(x, degree=2, planar=True, method=3, stream=True),
         lambda x: pt.transform_path(x, time_aug=True),
         lambda x: pt.sig_kernel(x, x, dyadic_order=1),
         lambda x: pt.branched_sig_kernel(x, x, method="polynomial"),

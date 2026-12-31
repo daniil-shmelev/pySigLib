@@ -831,7 +831,8 @@ void branched_log_sig_from_path_(
 	uint64_t length,
 	uint64_t dimension,
 	uint64_t max_nodes,
-	int n_jobs
+	int n_jobs,
+	bool stream
 ) {
 	if (length == 0)
 		throw std::invalid_argument("branched_log_sig method 3 received an empty path");
@@ -841,7 +842,8 @@ void branched_log_sig_from_path_(
 	const auto log_cache_ptr = get_branched_log_sig_cache_(branched_cache, BranchedLogSigMethod::DirectBCH);
 	const BranchedBchCache& branched_bch = log_cache_ptr->bch_cache();
 	const BchCache& bch = branched_bch.bch;
-	if (bch.m == 0)
+	const auto rows = SignatureRows::make(length, false, bch.m, true, stream);
+	if (rows.stride() == 0)
 		return;
 	const uint64_t path_stride = length * dimension;
 	const auto& schedule = bch.linear_schedule;
@@ -854,8 +856,9 @@ void branched_log_sig_from_path_(
 		T* increment = segments + bch.m * input_stride;
 		for (uint64_t row = start; row < end; ++row) {
 			const T* path_row = path + row * path_stride;
-			T* out_row = out + row * bch.m;
-			std::fill_n(out_row, bch.m, T(0));
+			T* out_rows = out + row * rows.stride();
+			T* result = rows.state<T>(out_rows, nullptr);
+			std::fill_n(result, bch.m, T(0));
 			for (uint64_t first = 0; first < length - 1; first += bch_tile) {
 				const uint64_t count = std::min(bch_tile, length - 1 - first);
 				for (uint64_t lane = 0; lane < count; ++lane) {
@@ -865,8 +868,12 @@ void branched_log_sig_from_path_(
 					linear_mkw_log_sig_(increment, segments + lane,
 						branched_cache, branched_bch, input_stride);
 				}
-				bch_combine_batch_<T, true>(nullptr, segments, out_row,
-					schedule, scratch.data(), count, input_stride);
+				if (stream)
+					bch_combine_batch_<T, true, true>(nullptr, segments, result,
+						schedule, scratch.data(), count, input_stride, 0, out_rows + first * bch.m);
+				else
+					bch_combine_batch_<T, true>(nullptr, segments, result,
+						schedule, scratch.data(), count, input_stride);
 			}
 		}
 	};
@@ -942,7 +949,8 @@ void branched_log_sig_from_path_backprop_(
 	uint64_t length,
 	uint64_t dimension,
 	uint64_t max_nodes,
-	int n_jobs
+	int n_jobs,
+	bool stream
 ) {
 	if (length == 0)
 		throw std::invalid_argument("branched_log_sig method 3 received an empty path");
@@ -957,6 +965,7 @@ void branched_log_sig_from_path_backprop_(
 		std::fill(path_derivs, path_derivs + batch_size * path_stride, T(0));
 		return;
 	}
+	const uint64_t deriv_stride = SignatureRows::make(length, false, bch.m, true, stream).stride();
 	auto lift = [&](const T* increment, T* out, uint64_t stride) {
 		linear_mkw_log_sig_(increment, out, branched_cache, branched_bch, stride);
 	};
@@ -965,8 +974,8 @@ void branched_log_sig_from_path_backprop_(
 	};
 	auto work = [&](uint64_t begin, uint64_t end) {
 		for (uint64_t b = begin; b < end; ++b)
-			bch_path_backprop_(derivs + b * bch.m, path_derivs + b * path_stride,
-				path + b * path_stride, length, dimension, bch.linear_schedule, bch.m, lift, pullback);
+			bch_path_backprop_(derivs + b * deriv_stride, path_derivs + b * path_stride,
+				path + b * path_stride, length, dimension, bch.linear_schedule, bch.m, lift, pullback, stream);
 	};
 	if (n_jobs == 1 || batch_size < 2) work(0, batch_size);
 	else spawn_batch_threads(batch_size, n_jobs, work);
@@ -1065,7 +1074,7 @@ template void branched_sig_to_log_sig_backprop_<float>(const float* bsig, const 
 
 template void branched_sig_to_log_sig_backprop_<double>(const double* bsig, const double* derivs, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, BranchedLogSigMethod method, int n_jobs, bool planar, bool scalar_term);
 
-template void branched_log_sig_from_path_<float>(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+template void branched_log_sig_from_path_<float>(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 template void batch_branched_log_sig_join_<float>(const float* logsig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
 
@@ -1075,11 +1084,11 @@ template void batch_branched_log_sig_join_backprop_<float>(const float* derivs, 
 
 template void batch_branched_log_sig_join_backprop_<double>(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
 
-template void branched_log_sig_from_path_<double>(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+template void branched_log_sig_from_path_<double>(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
-template void branched_log_sig_from_path_backprop_<float>(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+template void branched_log_sig_from_path_backprop_<float>(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
-template void branched_log_sig_from_path_backprop_<double>(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+template void branched_log_sig_from_path_backprop_<double>(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 }
 }

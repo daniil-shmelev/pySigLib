@@ -113,7 +113,7 @@ def sig_backprop(
         For a single path, this must be of shape ``(length, dimension)``. For a batch of paths, this must
         be of shape ``(batch_size, length, dimension)``.
     :type path: numpy.ndarray | torch.Tensor
-    :param sig: Signature(s) of the path or batch of paths.
+    :param sig: Signature(s) of the path or batch of paths, computed with or without ``stream=True``.
     :type sig: numpy.ndarray | torch.Tensor
     :param sig_derivs: Derivatives of the scalar function :math:`F` with respect to the signature(s),
         :math:`\\partial F / \\partial S(x)`. This must be an array of the same shape as the

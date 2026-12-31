@@ -168,19 +168,19 @@ def logsig_to_sig(
 logsig_to_sig.__doc__ = logsig_to_sig_forward.__doc__
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
-def _log_sig_from_path(path, dimension, degree, n_jobs):
-    return log_sig_from_path_ffi_call(path, dimension, degree, n_jobs)
+@partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
+def _log_sig_from_path(path, dimension, degree, n_jobs, stream):
+    return log_sig_from_path_ffi_call(path, dimension, degree, n_jobs, stream)
 
 
-def _log_sig_from_path_fwd(path, dimension, degree, n_jobs):
-    result = log_sig_from_path_ffi_call(path, dimension, degree, n_jobs)
+def _log_sig_from_path_fwd(path, dimension, degree, n_jobs, stream):
+    result = log_sig_from_path_ffi_call(path, dimension, degree, n_jobs, stream)
     return result, (path,)
 
 
-def _log_sig_from_path_bwd(dimension, degree, n_jobs, residual, cotangent):
+def _log_sig_from_path_bwd(dimension, degree, n_jobs, stream, residual, cotangent):
     path, = residual
-    grad = log_sig_from_path_backprop_ffi_call(cotangent, path, dimension, degree, n_jobs)
+    grad = log_sig_from_path_backprop_ffi_call(cotangent, path, dimension, degree, n_jobs, stream)
     return (grad,)
 
 
@@ -196,6 +196,7 @@ def log_sig(
     end_time: float = 1.0,
     method: int = 1,
     scalar_term: bool = False,
+    stream: bool = False,
     correction=None,
     sig_method="auto",
     ps_split=None,
@@ -206,6 +207,7 @@ def log_sig(
     path = jnp.asarray(path)
     _validate_shape(path)
     correction = _prepare_correction_jax(correction, path, degree, lead_lag)
+    check_type(stream, "stream", bool)
 
     if method == 3:
         if correction.shape[0] != 0:
@@ -214,11 +216,11 @@ def log_sig(
             path = transform_path(path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs)
         aug_dim = path.shape[-1]
         # method=3 output is log-sig-shaped; scalar_term has no effect.
-        return _log_sig_from_path(path, aug_dim, degree, n_jobs)
+        return _log_sig_from_path(path, aug_dim, degree, n_jobs, stream)
 
     dimension = path.shape[-1]
     sig_ = sig(path, degree, time_aug=time_aug, lead_lag=lead_lag,
-               end_time=end_time, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs,
+               end_time=end_time, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs,
                method=sig_method, ps_split=ps_split)
     return sig_to_log_sig(sig_, dimension, degree, time_aug=time_aug,
                           lead_lag=lead_lag, method=method, n_jobs=n_jobs)

@@ -17,7 +17,7 @@
 #include "common/cu_macros.h"
 #include "common/cu_utils.h"
 #include "common/cu_path_transforms.h"
-#include "common/cu_scalar_staging.cuh"
+#include "../../shared/signature_rows.h"
 #include "branched/cu_branched_signature_common.cuh"
 #include "path_validation.h"
 #include "cache_lifecycle/cu_branched_sig_cache.h"
@@ -60,7 +60,8 @@ void branched_sig_ker(
 	T* __restrict__ workspace,
 	uint64_t workspace_stride,
 	uint64_t batch_offset,
-	uint64_t batch_chunk_size
+	uint64_t batch_chunk_size,
+	SignatureRows rows
 ) {
 	const uint64_t local_batch_idx = cuda_batch_index();
 	if (local_batch_idx >= batch_chunk_size) return;
@@ -77,9 +78,9 @@ void branched_sig_ker(
 	T* local_log = has_correction ? temp + total_len : temp;
 	T* power = has_correction ? local_log + total_len : temp;
 	T* next_power = has_correction ? power + total_len : temp;
-	T* state = use_shared_state ? temp + total_len : nullptr;
-	T* next_state = use_shared_state ? state + total_len : nullptr;
-	T* inc = has_correction ? next_power + total_len : (use_shared_state ? next_state + total_len : temp + total_len);
+	T* state = next_power + total_len;
+	T* next_state = use_shared_state ? state + total_len : state;
+	T* inc = next_state + total_len;
 	uint32_t* shared_coprod_data = reinterpret_cast<uint32_t*>(inc + dim);
 	uint32_t* shared_coprod_off = shared_coprod_data + coprod_data_len;
 	uint32_t* shared_order_idx = shared_coprod_off + num_trees + 1;
@@ -103,7 +104,7 @@ void branched_sig_ker(
 	__syncthreads();
 
 	const T* bp = path + static_cast<uint64_t>(batch_idx) * path_stride;
-	T* X = out + static_cast<uint64_t>(batch_idx) * total_len;
+	T* batch_out = out + batch_idx * rows.stride();
 	const T* batch_correction = has_correction
 		? correction + static_cast<uint64_t>(batch_idx) * correction_batch_stride
 		: nullptr;
@@ -117,8 +118,7 @@ void branched_sig_ker(
 		const T* seg_correction = has_correction
 			? batch_correction + static_cast<uint64_t>(seg) * correction_segment_stride
 			: nullptr;
-		T* tgt = use_shared_state && seg == 0 ? state : ((seg == 0) ? X : temp);
-		local_branched_sig_block_(inc, tgt, local_log, power, next_power,
+		local_branched_sig_block_(inc, seg == 0 ? state : temp, local_log, power, next_power,
 			dim, data_dim, seg_correction, correction_len, total_len,
 			labels_data, labels_offsets, inv_factorial,
 			s_coprod_data, s_coprod_off, s_order_idx,
@@ -140,7 +140,7 @@ void branched_sig_ker(
 				for (uint32_t tree = ostart + tid; tree < oend;
 					tree += blockDim.x) {
 					uint32_t fi = tree + 1;
-					T val = X[fi] + temp[fi];
+					T val = state[fi] + temp[fi];
 
 					uint32_t pos = s_coprod_off[tree];
 					uint32_t pend = s_coprod_off[tree + 1];
@@ -149,28 +149,24 @@ void branched_sig_ker(
 						T term = temp[s_coprod_data[pos++]];
 						#pragma unroll 4
 						for (uint32_t j = 0; j < nf; ++j)
-							term *= X[s_coprod_data[pos++]];
+							term *= state[s_coprod_data[pos++]];
 						val += term;
 					}
-					X[fi] = val;
+					state[fi] = val;
 				}
 				__syncthreads();
 			}
 		}
-	}
 
-	if (use_shared_state) {
-		for (uint32_t i = tid; i < total_len; i += blockDim.x)
-			X[i] = state[i];
+		rows.store(state, batch_out, seg, tid, blockDim.x);
 	}
 }
 
 template<typename T>
-__global__ void branched_sig_identity_ker(T* out, uint64_t batch_size, uint32_t total_len) {
-	const uint64_t count = batch_size * static_cast<uint64_t>(total_len);
+__global__ void branched_sig_identity_ker(T* out, uint64_t count, SignatureRows rows) {
 	for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 		idx < count; idx += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-		out[idx] = (idx % total_len == 0) ? T(1) : T(0);
+		out[idx] = (idx % rows.width() + rows.skip == 0) ? T(1) : T(0);
 	}
 }
 
@@ -186,6 +182,7 @@ void branched_sig_cuda_core_(
 	uint64_t dimension,
 	uint64_t length,
 	uint64_t max_nodes,
+	const SignatureRows& rows,
 	bool planar = false,
 	uint64_t data_dimension = 0,
 	const T* correction = nullptr,
@@ -200,10 +197,10 @@ void branched_sig_cuda_core_(
 
 	// Single-point paths have no increments => identity branched sig
 	if (length <= 1) {
-		const uint64_t count = batch_size * static_cast<uint64_t>(gc.total_length);
+		const uint64_t count = batch_size * rows.stride();
 		if (count > 0) {
 			branched_sig_identity_ker<T><<<make_cuda_1d_grid(count, 256), 256U, 0, stream>>>(
-				out, batch_size, gc.total_length);
+				out, count, rows);
 			check_cuda_kernel_launch();
 		}
 		return;
@@ -219,7 +216,7 @@ void branched_sig_cuda_core_(
 	if (block < 32) block = 32;
 	if (block > 1024) block = 1024;
 
-	const size_t state_arrays = has_correction ? 4 : (use_shared_state ? 3 : 1);
+	const size_t state_arrays = has_correction ? 5 : (use_shared_state ? 3 : 2);
 	const size_t t_arrays = checked_cuda_size_add(
 		checked_cuda_size_mul(
 			state_arrays, static_cast<size_t>(gc.total_length),
@@ -268,7 +265,7 @@ void branched_sig_cuda_core_(
 				gc.d_chain_indices32, gc.max_nodes, gc.coprod_data_len,
 				correction, correction_len, correction_batch_stride,
 				correction_segment_stride, use_shared_state, nullptr, 0,
-				batch_chunk.offset, batch_chunk.size);
+				batch_chunk.offset, batch_chunk.size, rows);
 		} else {
 			branched_sig_ker<T, false><<<
 				batch_chunk.grid, std::min(block, 256u), 0, stream>>>(
@@ -281,7 +278,7 @@ void branched_sig_cuda_core_(
 				gc.d_chain_indices32, gc.max_nodes, gc.coprod_data_len,
 				correction, correction_len, correction_batch_stride,
 				correction_segment_stride, use_shared_state, workspace->get(),
-				t_arrays, batch_chunk.offset, batch_chunk.size);
+				t_arrays, batch_chunk.offset, batch_chunk.size, rows);
 		}
 		batch_offset += batch_chunk.size;
 	}
@@ -308,7 +305,8 @@ void branched_sig_cuda_(
 	const T* correction = nullptr,
 	uint64_t correction_len = 0,
 	uint64_t correction_batch_stride = 0,
-	uint64_t correction_segment_stride = 0
+	uint64_t correction_segment_stride = 0,
+	bool stream = false
 ) {
 	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 	if (batch_size == 0)
@@ -316,10 +314,10 @@ void branched_sig_cuda_(
 	const uint64_t t_dimension = (lead_lag ? 2 * dimension : dimension) + (time_aug ? 1 : 0);
 	const uint64_t t_length = lead_lag ? 2 * length - 1 : length;
 	const auto& gc = get_gpu_cache(t_dimension, max_nodes, planar);
-	const uint64_t full_len = gc.total_length;
-	if (scalar_term && !time_aug && !lead_lag) {
+	const auto rows = SignatureRows::make(length, lead_lag, gc.total_length, scalar_term, stream);
+	if (!time_aug && !lead_lag) {
 		branched_sig_cuda_core_<T>(path, out, batch_size, dimension, length,
-			max_nodes, planar, dimension, correction, correction_len,
+			max_nodes, rows, planar, dimension, correction, correction_len,
 			correction_batch_stride, correction_segment_stride);
 		return;
 	}
@@ -327,44 +325,24 @@ void branched_sig_cuda_(
 	const size_t path_stride = checked_cuda_size_mul(
 		static_cast<size_t>(length), static_cast<size_t>(dimension),
 		"CUDA branched sig path staging");
-	const size_t transformed_stride = time_aug || lead_lag
-		? checked_cuda_size_mul(
-			static_cast<size_t>(t_length), static_cast<size_t>(t_dimension),
-			"CUDA branched sig path staging")
-		: 0;
-	const size_t output_staging = scalar_term ? 0 : static_cast<size_t>(full_len);
-	const size_t workspace_row = checked_cuda_size_add(
-		transformed_stride, output_staging,
+	const size_t transformed_stride = checked_cuda_size_mul(
+		static_cast<size_t>(t_length), static_cast<size_t>(t_dimension),
 		"CUDA branched sig path staging");
-	CudaBatchWorkspace<T> workspace(
-		batch_size, workspace_row, "CUDA branched sig path staging");
-	T* transformed = workspace.get();
-	T* staged_out = transformed
-		+ workspace.capacity() * transformed_stride;
-	const uint64_t output_stride = scalar_term ? full_len : full_len - 1;
+	CudaBatchWorkspace<T> transformed(
+		batch_size, transformed_stride, "CUDA branched sig path staging");
 	for (uint64_t batch_offset = 0; batch_offset < batch_size;) {
 		const auto chunk = make_cuda_batch_grid_chunk(
-			1, batch_size, batch_offset, workspace.capacity());
-		const T* core_path = path + chunk.offset * path_stride;
-		if (time_aug || lead_lag) {
-			cu_transform_path_<T>(
-				core_path, transformed, chunk.size, dimension, length,
-				time_aug, lead_lag, end_time);
-			core_path = transformed;
-		}
-		T* core_out = scalar_term
-			? out + chunk.offset * output_stride : staged_out;
+			1, batch_size, batch_offset, transformed.capacity());
+		cu_transform_path_<T>(
+			path + chunk.offset * path_stride, transformed.get(), chunk.size,
+			dimension, length, time_aug, lead_lag, end_time);
 		const T* chunk_correction = correction_len == 0 ? nullptr
 			: correction + chunk.offset * correction_batch_stride;
 		branched_sig_cuda_core_<T>(
-			core_path, core_out, chunk.size, t_dimension, t_length,
-			max_nodes, planar, dimension, chunk_correction, correction_len,
-			correction_batch_stride, correction_segment_stride);
-		if (!scalar_term) {
-			cuda_stage_strip_scalar<T>(
-				staged_out, out + chunk.offset * output_stride,
-				chunk.size, full_len);
-		}
+			transformed.get(), out + chunk.offset * rows.stride(), chunk.size,
+			t_dimension, t_length, max_nodes, rows, planar, dimension,
+			chunk_correction, correction_len, correction_batch_stride,
+			correction_segment_stride);
 		batch_offset += chunk.size;
 	}
 }
@@ -412,12 +390,12 @@ extern "C" {
 		CUDA_SAFE_CALL(prepare_branched_log_sig_cuda_(dimension, max_nodes, parse_branched_log_sig_method(method), planar, use_disk));
 	}
 
-	CUSIG_API int branched_sig_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug, bool lead_lag, float end_time, bool planar, bool scalar_term, const float* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride) noexcept {
-		CUDA_SAFE_CALL(branched_sig_cuda_<float>(path, out, batch_size, dimension, length, max_nodes, time_aug, lead_lag, end_time, planar, scalar_term, correction, correction_len, correction_batch_stride, correction_segment_stride));
+	CUSIG_API int branched_sig_cuda_f(const float* path, float* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug, bool lead_lag, float end_time, bool planar, bool scalar_term, const float* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, bool stream) noexcept {
+		CUDA_SAFE_CALL(branched_sig_cuda_<float>(path, out, batch_size, dimension, length, max_nodes, time_aug, lead_lag, end_time, planar, scalar_term, correction, correction_len, correction_batch_stride, correction_segment_stride, stream));
 	}
 
-	CUSIG_API int branched_sig_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug, bool lead_lag, double end_time, bool planar, bool scalar_term, const double* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride) noexcept {
-		CUDA_SAFE_CALL(branched_sig_cuda_<double>(path, out, batch_size, dimension, length, max_nodes, time_aug, lead_lag, end_time, planar, scalar_term, correction, correction_len, correction_batch_stride, correction_segment_stride));
+	CUSIG_API int branched_sig_cuda_d(const double* path, double* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, bool time_aug, bool lead_lag, double end_time, bool planar, bool scalar_term, const double* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, bool stream) noexcept {
+		CUDA_SAFE_CALL(branched_sig_cuda_<double>(path, out, batch_size, dimension, length, max_nodes, time_aug, lead_lag, end_time, planar, scalar_term, correction, correction_len, correction_batch_stride, correction_segment_stride, stream));
 	}
 
 }

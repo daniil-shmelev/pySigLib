@@ -120,7 +120,7 @@ void bind_branched(nb::module_& m) {
        nb::arg("planar") = false, nb::arg("use_disk") = false, nb::arg("device") = "both");
 
     m.def("branched_sig", [](nb::object path, int64_t degree, bool time_aug, bool lead_lag,
-                             double end_time, bool planar, bool scalar_term,
+                             double end_time, bool planar, bool scalar_term, bool stream,
                              nb::object correction, int n_jobs) -> nb::object {
         uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
@@ -129,9 +129,7 @@ void bind_branched(nb::module_& m) {
         CorrectionView corr = extract_correction(correction, data, deg);
         uint64_t bsig_len = checked_branched_sig_length(data.dimension, deg, planar, scalar_term);
 
-        Shape out_shape = data.batch_shape;
-        out_shape.push_back(bsig_len);
-        ArrayView result = alloc_output(data.arr, out_shape);
+        ArrayView result = alloc_output(data.arr, sig_shape(data, bsig_len, stream));
         if (data.batch_size == 0) {
             return result.owner;
         }
@@ -142,12 +140,12 @@ void bind_branched(nb::module_& m) {
                     data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension,
                     data.data_length, deg, n_jobs, data.time_aug, data.lead_lag,
                     static_cast<T>(data.end_time), planar, scalar_term, corr.cptr<T>(), corr.length,
-                    corr.batch_stride, corr.segment_stride);
+                    corr.batch_stride, corr.segment_stride, stream);
             }
             return run_cuda_op(data.arr.torch_device, cuda_api().branched_sig.get<T>(),
                 data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension, data.data_length,
                 deg, data.time_aug, data.lead_lag, static_cast<T>(data.end_time), planar, scalar_term,
-                corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride);
+                corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, stream);
         });
         if (err) {
             throw_native_error("pysiglib.branched_sig", err, result.device);
@@ -155,7 +153,7 @@ void bind_branched(nb::module_& m) {
         return result.owner;
     }, nb::arg("path"), nb::arg("degree"), nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("end_time") = 1.0, nb::arg("planar") = false, nb::arg("scalar_term") = false,
-       nb::arg("correction") = nb::none(), nb::arg("n_jobs") = 1);
+       nb::arg("stream") = false, nb::arg("correction") = nb::none(), nb::arg("n_jobs") = 1);
 
     m.def("branched_sig_backprop", [](nb::object path, nb::object bsig, nb::object bsig_derivs,
                                       int64_t degree, bool time_aug, bool lead_lag, double end_time,
@@ -169,7 +167,7 @@ void bind_branched(nb::module_& m) {
             bsig, checked_branched_sig_length(path_data.dimension, deg, planar, true), "bsig");
         SigView dv = extract_sig(bsig_derivs, sv.arr.shape.back(), "bsig_derivs", true);
         check_compatible(sv.arr, dv.arr, sv.batch_shape, dv.batch_shape, "bsig, bsig_derivs");
-        check_compatible(path_data.arr, sv.arr, path_data.batch_shape, sv.batch_shape, "path and bsig");
+        const bool stream = infer_stream(path_data, sv, "path and bsig");
 
         Shape out_shape = path_data.batch_shape;
         out_shape.push_back(path_data.data_length);
@@ -185,13 +183,13 @@ void bind_branched(nb::module_& m) {
                     path_data.arr.cptr<T>(), result.mptr<T>(), dv.arr.cptr<T>(), sv.arr.cptr<T>(),
                     path_data.batch_size, path_data.data_dimension, path_data.data_length, deg, n_jobs,
                     path_data.time_aug, path_data.lead_lag, static_cast<T>(path_data.end_time), planar,
-                    scalar_term, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride);
+                    scalar_term, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, stream);
             }
             return run_cuda_op(path_data.arr.torch_device, cuda_api().branched_sig_backprop.get<T>(),
                 path_data.arr.cptr<T>(), result.mptr<T>(), dv.arr.cptr<T>(), sv.arr.cptr<T>(),
                 path_data.batch_size, path_data.data_dimension, path_data.data_length, deg,
                 path_data.time_aug, path_data.lead_lag, static_cast<T>(path_data.end_time), planar,
-                scalar_term, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride);
+                scalar_term, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, stream);
         });
         if (err) {
             throw_native_error("pysiglib.branched_sig_backprop", err, result.device);
@@ -357,7 +355,7 @@ void bind_branched(nb::module_& m) {
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("planar") = false, nb::arg("method") = 0, nb::arg("n_jobs") = 1);
 
-    m.def("branched_log_sig_from_path", [](nb::object path, int64_t degree, int n_jobs) -> nb::object {
+    m.def("branched_log_sig_from_path", [](nb::object path, int64_t degree, bool stream, int n_jobs) -> nb::object {
         uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
 
@@ -370,25 +368,26 @@ void bind_branched(nb::module_& m) {
         }
         uint64_t out_len = checked_branched_log_sig_length(data.data_dimension, deg, true);
 
-        Shape out_shape = data.batch_shape;
-        out_shape.push_back(out_len);
-        ArrayView result = alloc_output(data.arr, out_shape);
+        ArrayView result = alloc_output(data.arr, sig_shape(data, out_len, stream));
         if (data.batch_size == 0) {
             return result.owner;
         }
 
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(data.arr, n_jobs,
-                FnPair{::branched_log_sig_from_path_f, ::branched_log_sig_from_path_d},
-                cuda_api().branched_log_sig_from_path,
+            if (data.arr.device == DeviceKind::CPU) {
+                return run_native(FnPair{::branched_log_sig_from_path_f, ::branched_log_sig_from_path_d}.get<T>(),
+                    data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_length,
+                    data.data_dimension, deg, n_jobs, stream);
+            }
+            return run_cuda_op(data.arr.torch_device, cuda_api().branched_log_sig_from_path.get<T>(),
                 data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_length, data.data_dimension,
-                deg);
+                deg, stream);
         });
         if (err) {
             throw_native_error("pysiglib.branched_log_sig (method=3)", err, result.device);
         }
         return result.owner;
-    }, nb::arg("path"), nb::arg("degree"), nb::arg("n_jobs") = 1);
+    }, nb::arg("path"), nb::arg("degree"), nb::arg("stream") = false, nb::arg("n_jobs") = 1);
 
     m.def("branched_log_sig_from_path_backprop", [](nb::object grad_output, nb::object path,
                                                     int64_t degree, int n_jobs) -> nb::object {
@@ -404,7 +403,7 @@ void bind_branched(nb::module_& m) {
         }
         uint64_t out_len = checked_branched_log_sig_length(data.data_dimension, deg, true);
         SigView derivs = extract_sig(grad_output, out_len, "grad_output");
-        check_compatible(data.arr, derivs.arr, data.batch_shape, derivs.batch_shape, "grad_output and path");
+        const bool stream = infer_stream(data, derivs, "grad_output and path");
 
         Shape out_shape = data.batch_shape;
         out_shape.push_back(data.data_length);
@@ -415,11 +414,14 @@ void bind_branched(nb::module_& m) {
         }
 
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(data.arr, n_jobs,
-                FnPair{::branched_log_sig_from_path_backprop_f, ::branched_log_sig_from_path_backprop_d},
-                cuda_api().branched_log_sig_from_path_backprop,
+            if (data.arr.device == DeviceKind::CPU) {
+                return run_native(FnPair{::branched_log_sig_from_path_backprop_f, ::branched_log_sig_from_path_backprop_d}.get<T>(),
+                    derivs.arr.cptr<T>(), result.mptr<T>(), data.arr.cptr<T>(), data.batch_size,
+                    data.data_length, data.data_dimension, deg, n_jobs, stream);
+            }
+            return run_cuda_op(data.arr.torch_device, cuda_api().branched_log_sig_from_path_backprop.get<T>(),
                 derivs.arr.cptr<T>(), result.mptr<T>(), data.arr.cptr<T>(), data.batch_size,
-                data.data_length, data.data_dimension, deg);
+                data.data_length, data.data_dimension, deg, stream);
         });
         if (err) {
             throw_native_error("pysiglib.branched_log_sig_from_path_backprop", err, result.device);

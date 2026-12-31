@@ -22,7 +22,7 @@ import torch
 
 from ...load_siglib import _pysiglib
 from ...basis.sig_length import aug_dim, sig_length
-from .._common import _EagerFunction, _reject_forward_ad, _require_first_order, _snapshot_correction
+from .._common import _EagerFunction, _reject_forward_ad, _require_first_order, _sig_shape, _snapshot_correction
 
 
 # =========================================================================
@@ -37,6 +37,7 @@ def _sig_forward(
     lead_lag: bool,
     end_time: float,
     scalar_term: bool,
+    stream: bool,
     method: str,
     ps_split: int,
     n_jobs: int,
@@ -44,7 +45,7 @@ def _sig_forward(
     _reject_forward_ad("Signature computation")
     ps_arg = None if ps_split == 0 else ps_split
     return _pysiglib.sig(
-        path, degree, time_aug, lead_lag, end_time, scalar_term,
+        path, degree, time_aug, lead_lag, end_time, scalar_term, stream,
         correction, method, ps_arg, n_jobs,
     )
 
@@ -53,11 +54,11 @@ sig_op = torch.library.custom_op("pysiglib::sig", _sig_forward, mutates_args=())
 
 
 @sig_op.register_fake
-def _(path, correction, degree, time_aug, lead_lag, end_time, scalar_term, method, ps_split, n_jobs):
+def _(path, correction, degree, time_aug, lead_lag, end_time, scalar_term, stream, method, ps_split, n_jobs):
     _reject_forward_ad("Signature computation")
     dim = aug_dim(int(path.shape[-1]), time_aug, lead_lag)
     out_len = sig_length(dim, degree, scalar_term=scalar_term)
-    return path.new_empty((*path.shape[:-2], out_len))
+    return path.new_empty(_sig_shape(path, out_len, stream, lead_lag))
 
 
 def _sig_backprop(
@@ -89,7 +90,7 @@ def _(path, sig_val, grad_output, correction, degree, time_aug, lead_lag, end_ti
 
 
 def _sig_setup_context(ctx, inputs, output):
-    path, correction, degree, time_aug, lead_lag, end_time, scalar_term, method, ps_split, n_jobs = inputs
+    path, correction, degree, time_aug, lead_lag, end_time, scalar_term, _, method, ps_split, n_jobs = inputs
     ctx.save_for_backward(path, output, _snapshot_correction(correction))
     ctx.degree = degree
     ctx.time_aug = time_aug
@@ -109,7 +110,7 @@ def _sig_backward(ctx, grad_output, backprop=sig_backward_op):
         ctx.degree, ctx.time_aug, ctx.lead_lag, ctx.end_time,
         ctx.method, ctx.ps_split, ctx.n_jobs,
     )
-    return grad, None, None, None, None, None, None, None, None, None
+    return grad, None, None, None, None, None, None, None, None, None, None
 
 
 sig_op.register_autograd(_sig_backward, setup_context=_sig_setup_context)

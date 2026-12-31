@@ -137,6 +137,8 @@ template<std::floating_point T>
 void branched_sig_backprop_inplace_(
 	const Path<T>& path,
 	T* out,
+	const T* deriv_rows,
+	const T* bsig_rows,
 	T* bsig_derivs,
 	T* bsig,
 	T* increment,
@@ -157,19 +159,21 @@ void branched_sig_backprop_inplace_(
 	uint64_t correction_len,
 	uint64_t correction_segment_stride,
 	bool has_correction,
+	const SignatureRows& rows,
 	const BranchedSigCache& cache
 ) {
 	uint64_t total_len = cache.total_length;
 	uint64_t dim = path.dimension();
 	uint64_t data_dim = path.data_dimension();
-	uint64_t len = path.length();
-
-	if (len <= 1) return;
-
-	int steps = static_cast<int>(len - 1);
+	int steps = static_cast<int>(rows.steps);
 	const bool lead_lag = path.lead_lag();
 	const uint64_t data_length = path.data_length();
+	std::fill_n(bsig_derivs, total_len, static_cast<T>(0));
+	bsig[0] = static_cast<T>(1);
 	for (int seg = steps - 1; seg >= 0; --seg) {
+		rows.add(deriv_rows, bsig_derivs, seg);
+		rows.load(bsig_rows, bsig, seg);
+
 		auto p0 = path[seg];
 		auto p1 = path[seg + 1];
 		for (uint64_t d = 0; d < dim; ++d)
@@ -842,7 +846,7 @@ void branched_sig_backprop_batch_inplace_(
 	uint64_t active_width,
 	uint64_t dimension,
 	uint64_t length,
-	bool scalar_term,
+	const SignatureRows& rows,
 	const uint64_t* flat_monomials,
 	uint64_t monomial_count,
 	BranchedSigBatchBackpropWorkspace_<T, Width>& workspace,
@@ -850,26 +854,12 @@ void branched_sig_backprop_batch_inplace_(
 ) {
 	static_assert(Width == vec_batch_lanes<T>);
 	const uint64_t total_len = cache.total_length;
-	const uint64_t in_stride = scalar_term ? total_len : total_len - 1;
 	const uint64_t flat_path_length = length * dimension;
 
 	for (uint64_t flat = 0; flat < total_len; ++flat) {
-		T* sig_value = workspace.bsig.get() + flat * Width;
-		T* deriv_value = workspace.derivs.get() + flat * Width;
-		vec_batch_fill(
-			sig_value, flat == 0 ? static_cast<T>(1) : static_cast<T>(0));
-		vec_batch_fill(deriv_value, static_cast<T>(0));
-		for (uint64_t lane = 0; lane < active_width; ++lane) {
-			const uint64_t batch = batch_start + lane;
-			if (scalar_term) {
-				sig_value[lane] = bsig_in[batch * total_len + flat];
-				deriv_value[lane] = bsig_derivs_in[batch * total_len + flat];
-			}
-			else if (flat != 0) {
-				sig_value[lane] = bsig_in[batch * in_stride + flat - 1];
-				deriv_value[lane] = bsig_derivs_in[batch * in_stride + flat - 1];
-			}
-		}
+		vec_batch_fill(workspace.bsig.get() + flat * Width,
+			flat == 0 ? static_cast<T>(1) : static_cast<T>(0));
+		vec_batch_fill(workspace.derivs.get() + flat * Width, static_cast<T>(0));
 	}
 
 	for (uint64_t lane = 0; lane < active_width; ++lane) {
@@ -878,11 +868,17 @@ void branched_sig_backprop_batch_inplace_(
 			0, flat_path_length * sizeof(T));
 	}
 
-	if (length <= 1)
-		return;
-
-	const int steps = static_cast<int>(length - 1);
+	const int steps = static_cast<int>(rows.steps);
 	for (int seg = steps - 1; seg >= 0; --seg) {
+		if (rows.keeps(seg)) {
+			for (uint64_t lane = 0; lane < active_width; ++lane) {
+				const uint64_t row = (batch_start + lane) * rows.stride() + rows.offset(seg);
+				for (uint64_t k = 0; k < rows.width(); ++k) {
+					workspace.bsig[(k + rows.skip) * Width + lane] = bsig_in[row + k];
+					workspace.derivs[(k + rows.skip) * Width + lane] += bsig_derivs_in[row + k];
+				}
+			}
+		}
 		for (uint64_t d = 0; d < dimension; ++d) {
 			T* value = workspace.increment.get() + d * Width;
 			vec_batch_fill(value, static_cast<T>(0));
@@ -980,7 +976,8 @@ void branched_sig_backprop_(
 	const T* correction = nullptr,
 	uint64_t correction_len = 0,
 	uint64_t correction_batch_stride = 0,
-	uint64_t correction_segment_stride = 0
+	uint64_t correction_segment_stride = 0,
+	bool stream = false
 ) {
 	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 	const bool has_correction = correction_len != 0;
@@ -989,26 +986,17 @@ void branched_sig_backprop_(
 	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t flat_path_length = length * dimension;
-	uint64_t in_stride = scalar_term ? total_len : total_len - 1;
+	const auto rows = SignatureRows::make(length, lead_lag, total_len, scalar_term, stream);
 
 	auto work = [&](uint64_t b, BranchedSigBackpropWorkspace_<T>& workspace) {
 		Path<T> path_obj(path + b * flat_path_length, dimension, length, time_aug, lead_lag, end_time);
-
-		if (scalar_term) {
-			std::memcpy(workspace.bsig.get(), bsig_in + b * total_len, total_len * sizeof(T));
-			std::memcpy(workspace.derivs.get(), bsig_derivs_in + b * total_len, total_len * sizeof(T));
-		} else {
-			workspace.bsig[0] = static_cast<T>(1);
-			std::memcpy(workspace.bsig.get() + 1, bsig_in + b * in_stride, (total_len - 1) * sizeof(T));
-			workspace.derivs[0] = static_cast<T>(0);
-			std::memcpy(workspace.derivs.get() + 1, bsig_derivs_in + b * in_stride, (total_len - 1) * sizeof(T));
-		}
 
 		T* out_ptr = out + b * flat_path_length;
 		std::memset(out_ptr, 0, flat_path_length * sizeof(T));
 
 		branched_sig_backprop_inplace_(
-			path_obj, out_ptr, workspace.derivs.get(), workspace.bsig.get(),
+			path_obj, out_ptr, bsig_derivs_in + b * rows.stride(), bsig_in + b * rows.stride(),
+			workspace.derivs.get(), workspace.bsig.get(),
 			workspace.increment.get(),
 			workspace.local_derivs.get(), workspace.inc_derivs.get(),
 			workspace.local_log.get(), workspace.local_sig.get(),
@@ -1019,7 +1007,7 @@ void branched_sig_backprop_(
 			workspace.horner_d_base.get(),
 			workspace.correction_node_derivs.get(),
 			has_correction ? correction + b * correction_batch_stride : nullptr,
-			correction_len, correction_segment_stride, has_correction, cache);
+			correction_len, correction_segment_stride, has_correction, rows, cache);
 	};
 
 	auto work_range = [&](uint64_t start, uint64_t end) {
@@ -1068,7 +1056,7 @@ void branched_sig_backprop_(
 					batch_width, batch_size - batch_start);
 				branched_sig_backprop_batch_inplace_(
 					path, out, bsig_derivs_in, bsig_in, batch_start, active_width,
-					dimension, length, scalar_term, flat_monomials.data(),
+					dimension, length, rows, flat_monomials.data(),
 					monomial_count, workspace, cache);
 			}
 		};

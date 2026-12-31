@@ -554,7 +554,8 @@ __global__ void batch_log_sig_from_path_grouped_kernel_(
 	const T* path, T* out, T* workspace,
 	const BchOperation* operations, const uint64_t* linear_range,
 	CUDACommutatorView commutator, CUDACommutatorView linear_forward,
-	uint64_t m, uint64_t m2, uint64_t length, uint64_t dimension, uint64_t batch_size
+	uint64_t m, uint64_t m2, uint64_t length, uint64_t dimension, uint64_t batch_size,
+	SignatureRows rows
 ) {
 	const uint64_t group = threadIdx.x / 4;
 	const uint64_t batch_idx = cuda_batch_index() * 8ull + group;
@@ -566,7 +567,7 @@ __global__ void batch_log_sig_from_path_grouped_kernel_(
 	T* s_v1 = reinterpret_cast<T*>(smem) + 2 * m * group;
 	T* s_v2 = s_v1 + m;
 	const T* my_path = path + batch_idx * length * dimension;
-	T* my_out = out + batch_idx * m;
+	T* my_out = out + batch_idx * rows.stride();
 	T* memo = workspace + batch_idx * m2 * m;
 	for (uint64_t k = tid; k < m; k += 4)
 		my_out[k] = k < dimension ? my_path[dimension + k] - my_path[k] : T(0);
@@ -580,12 +581,14 @@ __global__ void batch_log_sig_from_path_grouped_kernel_(
 	}
 	__syncwarp(mask);
 	for (uint64_t seg = 1; seg < length - 1; ++seg) {
+		const T* previous = my_out;
+		if (rows.stream) my_out += m;
 		for (uint64_t k = tid; k < m; k += 4) {
-			memo[k] = my_out[k];
+			memo[k] = previous[k];
 			const T step = k < dimension
 				? my_path[(seg + 1) * dimension + k] - my_path[seg * dimension + k] : T(0);
 			memo[m + k] = step;
-			my_out[k] += step;
+			my_out[k] = memo[k] + step;
 		}
 		__syncwarp(mask);
 		for (uint64_t w = 2; w < m2; ++w) {
@@ -609,48 +612,53 @@ __global__ void batch_log_sig_from_path_grouped_kernel_(
 		}
 	}
 }
-// Degree < 2: log-sig is just path[last] - path[first]
+// Degree < 2: each row is just its last point minus the first
 template<typename T>
 __global__ void batch_log_sig_from_path_deg1_kernel_(
 	const T* __restrict__ path,
 	T* __restrict__ out,
-	uint64_t m, uint64_t length, uint64_t dimension
+	SignatureRows rows, uint64_t length, uint64_t dimension
 ) {
 	const uint64_t batch_idx = blockIdx.x;
 	const uint64_t tid = threadIdx.x;
 	const uint64_t stride = blockDim.x;
 	const T* first = path + batch_idx * length * dimension;
-	const T* last = first + (length - 1) * dimension;
-	for (uint64_t k = tid; k < m; k += stride) {
-		out[batch_idx * m + k] = last[k] - first[k];
-	}
+	T* my_out = out + batch_idx * rows.stride();
+	for (uint64_t i = rows.first() * dimension + tid; i < rows.steps * dimension; i += stride)
+		my_out[i - rows.first() * dimension] = first[dimension + i] - first[i % dimension];
 }
 
-// Degree < 2 backprop: d_path[last] = +d_out, d_path[first] = -d_out
+// Degree < 2 backprop: each row adds +d_out to its last point and -d_out to the first
 template<typename T>
 __global__ void batch_log_sig_from_path_deg1_backprop_kernel_(
 	const T* __restrict__ d_out,
 	T* __restrict__ d_path,
-	uint64_t m, uint64_t length, uint64_t dimension
+	SignatureRows rows, uint64_t length, uint64_t dimension
 ) {
 	const uint64_t batch_idx = blockIdx.x;
 	const uint64_t tid = threadIdx.x;
 	const uint64_t stride = blockDim.x;
 	T* dp = d_path + batch_idx * length * dimension;
-	const T* dout = d_out + batch_idx * m;
-	for (uint64_t k = tid; k < m; k += stride) {
-		dp[(length - 1) * dimension + k] = dout[k];
-		dp[k] = -dout[k];
+	const T* dout = d_out + batch_idx * rows.stride();
+	for (uint64_t k = tid; k < dimension; k += stride) {
+		T total = T(0);
+		for (uint64_t step = rows.first(); step < rows.steps; ++step) {
+			const T value = dout[rows.offset(step) + k];
+			dp[(step + 1) * dimension + k] = value;
+			total += value;
+		}
+		dp[k] = -total;
 	}
 }
 
 template<typename T>
 void log_sig_from_path_cuda_(
 	const T* path, T* out,
-	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree
+	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, bool keep_rows
 ) {
 	if (dimension == 0) throw std::invalid_argument("log_sig_from_path_cuda received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_from_path_cuda received degree 0");
+	if (length < 2 && keep_rows) return;
 	if (length < 2) throw std::invalid_argument("log_sig_from_path_cuda received length < 2");
 
 	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
@@ -658,6 +666,7 @@ void log_sig_from_path_cuda_(
 		return;
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
+	const auto rows = SignatureRows::make(length, false, m, true, keep_rows);
 
 	const cudaStream_t stream = cusig_active_stream();
 	if (degree < 2) {
@@ -670,7 +679,7 @@ void log_sig_from_path_cuda_(
 			batch_log_sig_from_path_deg1_kernel_<T><<<
 				static_cast<unsigned int>(current_batch), threads, 0, stream>>>(
 					path + offset * length * dimension,
-					out + offset * m, m, length, dimension
+					out + offset * rows.stride(), rows, length, dimension
 				);
 		}
 		check_cuda_kernel_launch();
@@ -687,14 +696,14 @@ void log_sig_from_path_cuda_(
 	// Small path groups need enough blocks to fill the device.
 	if (dimension <= 3 && m <= 23 && batch_size >= 4096) {
 		cuda_path_reduce_launch<T>(
-			path, out, batch_size, length, dimension, m, m2,
+			path, out, batch_size, length, dimension, rows, m2,
 			[&](const T* chunk_path, T* chunk_out, T* workspace,
 				uint64_t count, uint64_t) {
 				const dim3 grid = make_cuda_batch_grid_chunk(1, (count + 7) / 8, 0).grid;
 				batch_log_sig_from_path_grouped_kernel_<T><<<grid, 32, 8 * shared_size, stream>>>(
 					chunk_path, chunk_out, workspace, cache.d_bch_operations,
 					cache.d_linear_range, cache.commutator_view(), cache.linear_forward,
-					m, m2, length, dimension, count);
+					m, m2, length, dimension, count, rows);
 			}, "CUDA grouped log-signature path reduction");
 		return;
 	}
@@ -710,7 +719,7 @@ void log_sig_from_path_cuda_(
 		dense_commutator, [&]<bool use_balanced_rows>() {
 			const auto launch = [&]<bool use_shared_operands, bool use_forward>() {
 				cuda_path_reduce<T>(
-					path, out, batch_size, length, dimension, m, m2,
+					path, out, batch_size, length, dimension, rows, m2,
 					threads,
 					use_shared_operands ? shared_size : 0,
 					segment,
@@ -762,7 +771,7 @@ __global__ void batch_log_sig_from_path_backprop_kernel_(
 	const int* __restrict__ comm_a_signed_c,
 	const uint32_t* __restrict__ linear_a_ptr,
 	const uint32_t* __restrict__ linear_a_idx,
-	uint64_t m, uint64_t m2, uint64_t length, uint64_t dimension
+	uint64_t m, uint64_t m2, uint64_t length, uint64_t dimension, SignatureRows rows
 ) {
 	const uint64_t batch_idx = blockIdx.x;
 	const uint64_t tid = threadIdx.x;
@@ -774,7 +783,7 @@ __global__ void batch_log_sig_from_path_backprop_kernel_(
 	T* s_v2 = s_v1 + m;
 
 	const T* my_path = path + batch_idx * length * dimension;
-	const T* my_dout = d_out + batch_idx * m;
+	const T* my_dout = d_out + batch_idx * rows.stride();
 	T* my_dpath = d_path + batch_idx * length * dimension;
 
 	const uint64_t state_count = save_states ? n_segs : 2;
@@ -866,10 +875,11 @@ __global__ void batch_log_sig_from_path_backprop_kernel_(
 
 	// === Backward: uncombine to recover prev, backprop, repeat ===
 	for (uint64_t k = tid; k < m; k += stride)
-		d_acc[k] = my_dout[k];
+		d_acc[k] = T(0);
 	__syncthreads();
 
 	for (uint64_t s = n_segs - 1; s >= 1; --s) {
+		rows.add(my_dout, d_acc, s, tid, stride);
 		const T* pa = my_path + s * dimension;
 		const T* pb = my_path + (s + 1) * dimension;
 
@@ -1037,6 +1047,7 @@ __global__ void batch_log_sig_from_path_backprop_kernel_(
 		}
 	}
 
+	rows.add(my_dout, d_acc, 0, tid, stride);
 	for (uint64_t k = tid; k < dimension; k += stride) {
 		my_dpath[dimension + k] += d_acc[k];
 		my_dpath[k] -= d_acc[k];
@@ -1046,10 +1057,14 @@ __global__ void batch_log_sig_from_path_backprop_kernel_(
 template<typename T>
 void log_sig_from_path_backprop_cuda_(
 	const T* d_out, T* d_path, const T* path,
-	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree
+	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, bool keep_rows
 ) {
 	if (dimension == 0) throw std::invalid_argument("log_sig_from_path_backprop_cuda received dimension 0");
 	if (degree == 0) throw std::invalid_argument("log_sig_from_path_backprop_cuda received degree 0");
+	if (length < 2 && keep_rows) {
+		CUDA_CHECK(cudaMemsetAsync(d_path, 0, batch_size * length * dimension * sizeof(T), cusig_active_stream()));
+		return;
+	}
 	if (length < 2) throw std::invalid_argument("log_sig_from_path_backprop_cuda received length < 2");
 
 	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
@@ -1057,6 +1072,7 @@ void log_sig_from_path_backprop_cuda_(
 		return;
 	uint64_t m = cache.m;
 	uint64_t m2 = cache.m2;
+	const auto rows = SignatureRows::make(length, false, m, true, keep_rows);
 
 	const cudaStream_t stream = cusig_active_stream();
 	if (degree < 2) {
@@ -1071,9 +1087,9 @@ void log_sig_from_path_backprop_cuda_(
 				CUDA_GRID_X_LIMIT, batch_size - offset);
 			batch_log_sig_from_path_deg1_backprop_kernel_<T><<<
 				static_cast<unsigned int>(current_batch), deg1_threads, 0, stream>>>(
-					d_out + offset * m,
+					d_out + offset * rows.stride(),
 					d_path + offset * length * dimension,
-					m, length, dimension
+					rows, length, dimension
 				);
 		}
 		check_cuda_kernel_launch();
@@ -1164,16 +1180,16 @@ void log_sig_from_path_backprop_cuda_(
 #define LAUNCH_LOG_SIG_PATH_BACKPROP(USE_RANGE, SAVE_STATES, USE_REVERSE, RANGE_PTR, A_PTR, A_IDX) do { \
 	if (use_shared_operands) { \
 		batch_log_sig_from_path_backprop_kernel_<T, USE_RANGE, SAVE_STATES, USE_REVERSE, true><<<static_cast<unsigned int>(current_batch), threads, shared_size, stream>>>( \
-			d_out + offset * m, d_path + offset * path_stride, path + offset * path_stride, workspace.get(), \
+			d_out + offset * rows.stride(), d_path + offset * path_stride, path + offset * path_stride, workspace.get(), \
 			cache.d_bch_operations, RANGE_PTR, commutator, cache.linear_forward, \
 			cache.d_comm_a_ptr, cache.d_comm_a_k, cache.d_comm_a_partner, cache.d_comm_a_signed_c, \
-			A_PTR, A_IDX, m, m2, length, dimension); \
+			A_PTR, A_IDX, m, m2, length, dimension, rows); \
 	} else { \
 		batch_log_sig_from_path_backprop_kernel_<T, USE_RANGE, SAVE_STATES, USE_REVERSE, false><<<static_cast<unsigned int>(current_batch), threads, 0, stream>>>( \
-			d_out + offset * m, d_path + offset * path_stride, path + offset * path_stride, workspace.get(), \
+			d_out + offset * rows.stride(), d_path + offset * path_stride, path + offset * path_stride, workspace.get(), \
 			cache.d_bch_operations, RANGE_PTR, commutator, cache.linear_forward, \
 			cache.d_comm_a_ptr, cache.d_comm_a_k, cache.d_comm_a_partner, cache.d_comm_a_signed_c, \
-			A_PTR, A_IDX, m, m2, length, dimension); \
+			A_PTR, A_IDX, m, m2, length, dimension, rows); \
 	} \
 } while (0)
 
@@ -1308,29 +1324,29 @@ extern "C" {
 CUSIG_API int log_sig_from_path_backprop_cuda_f(
 	const float* d_out, float* d_path, const float* path,
 	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_from_path_backprop_cuda_<float>(d_out, d_path, path, batch_size, length, dimension, degree));
+, bool stream) noexcept {
+	CUDA_SAFE_CALL(log_sig_from_path_backprop_cuda_<float>(d_out, d_path, path, batch_size, length, dimension, degree, stream));
 }
 
 CUSIG_API int log_sig_from_path_backprop_cuda_d(
 	const double* d_out, double* d_path, const double* path,
 	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_from_path_backprop_cuda_<double>(d_out, d_path, path, batch_size, length, dimension, degree));
+, bool stream) noexcept {
+	CUDA_SAFE_CALL(log_sig_from_path_backprop_cuda_<double>(d_out, d_path, path, batch_size, length, dimension, degree, stream));
 }
 
 CUSIG_API int log_sig_from_path_cuda_f(
 	const float* path, float* out,
 	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_from_path_cuda_<float>(path, out, batch_size, length, dimension, degree));
+, bool stream) noexcept {
+	CUDA_SAFE_CALL(log_sig_from_path_cuda_<float>(path, out, batch_size, length, dimension, degree, stream));
 }
 
 CUSIG_API int log_sig_from_path_cuda_d(
 	const double* path, double* out,
 	uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_from_path_cuda_<double>(path, out, batch_size, length, dimension, degree));
+, bool stream) noexcept {
+	CUDA_SAFE_CALL(log_sig_from_path_cuda_<double>(path, out, batch_size, length, dimension, degree, stream));
 }
 
 

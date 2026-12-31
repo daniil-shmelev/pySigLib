@@ -106,6 +106,7 @@ ffi::Error BranchedSigImpl(
     double end_time,
     [[maybe_unused]] std::int64_t n_jobs,
     bool planar,
+    bool keep_rows,
     ffi::AnyBuffer& path,
     ffi::AnyBuffer& correction,
     ffi::Result<ffi::AnyBuffer>& out
@@ -132,7 +133,7 @@ ffi::Error BranchedSigImpl(
                 static_cast<std::uint64_t>(max_nodes),
                 time_aug, lead_lag, static_cast<T>(end_time), planar, true,
                 BufferData<T>(correction), corr_spec.len,
-                corr_spec.batch_stride, corr_spec.segment_stride
+                corr_spec.batch_stride, corr_spec.segment_stride, keep_rows
             );
             return err_code ? NativeCallErrorCuda("branched_sig_cuda", err_code)
                             : ffi::Error::Success();
@@ -148,7 +149,7 @@ ffi::Error BranchedSigImpl(
                 static_cast<std::uint64_t>(max_nodes), static_cast<int>(n_jobs),
                 time_aug, lead_lag, static_cast<T>(end_time), planar, true,
                 BufferData<T>(correction), corr_spec.len,
-                corr_spec.batch_stride, corr_spec.segment_stride
+                corr_spec.batch_stride, corr_spec.segment_stride, keep_rows
             );
             return err_code ? NativeCallErrorCpu("branched_sig", err_code)
                             : ffi::Error::Success();
@@ -168,6 +169,7 @@ ffi::Error BranchedSigBackpropImpl(
     double end_time,
     [[maybe_unused]] std::int64_t n_jobs,
     bool planar,
+    bool keep_rows,
     ffi::AnyBuffer& path,
     ffi::AnyBuffer& bsig,
     ffi::AnyBuffer& cotangent,
@@ -201,7 +203,7 @@ ffi::Error BranchedSigBackpropImpl(
                 static_cast<std::uint64_t>(max_nodes),
                 time_aug, lead_lag, static_cast<T>(end_time), planar, true,
                 BufferData<T>(correction), corr_spec.len,
-                corr_spec.batch_stride, corr_spec.segment_stride
+                corr_spec.batch_stride, corr_spec.segment_stride, keep_rows
             );
             return err_code ? NativeCallErrorCuda("branched_sig_backprop_cuda", err_code)
                             : ffi::Error::Success();
@@ -218,7 +220,7 @@ ffi::Error BranchedSigBackpropImpl(
                 static_cast<std::uint64_t>(max_nodes), static_cast<int>(n_jobs),
                 time_aug, lead_lag, static_cast<T>(end_time), planar, true,
                 BufferData<T>(correction), corr_spec.len,
-                corr_spec.batch_stride, corr_spec.segment_stride
+                corr_spec.batch_stride, corr_spec.segment_stride, keep_rows
             );
             return err_code ? NativeCallErrorCpu("branched_sig_backprop", err_code)
                             : ffi::Error::Success();
@@ -696,6 +698,7 @@ ffi::Error BranchedLogSigFromPathImpl(
     std::int64_t dimension,
     std::int64_t max_nodes,
     [[maybe_unused]] std::int64_t n_jobs,
+    bool keep_rows,
     ffi::AnyBuffer& path,
     ffi::Result<ffi::AnyBuffer>& out
 ) {
@@ -712,7 +715,7 @@ ffi::Error BranchedLogSigFromPathImpl(
             const int err_code = BranchedCudaFns<T>::branched_log_sig_from_path(
                 BufferData<T>(path), BufferData<T>(out), batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes)
+                static_cast<std::uint64_t>(max_nodes), keep_rows
             );
             return err_code ? NativeCallErrorCuda("branched_log_sig_from_path_cuda", err_code)
                             : ffi::Error::Success();
@@ -724,7 +727,7 @@ ffi::Error BranchedLogSigFromPathImpl(
             const int err_code = BranchedCpuFns<T>::branched_log_sig_from_path(
                 BufferData<T>(path), BufferData<T>(out), batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes), static_cast<int>(n_jobs)
+                static_cast<std::uint64_t>(max_nodes), static_cast<int>(n_jobs), keep_rows
             );
             return err_code ? NativeCallErrorCpu("branched_log_sig_from_path", err_code)
                             : ffi::Error::Success();
@@ -741,6 +744,7 @@ ffi::Error BranchedLogSigFromPathBackpropImpl(
     std::int64_t dimension,
     std::int64_t max_nodes,
     [[maybe_unused]] std::int64_t n_jobs,
+    bool keep_rows,
     ffi::AnyBuffer& cotangent,
     ffi::AnyBuffer& path,
     ffi::Result<ffi::AnyBuffer>& out
@@ -759,7 +763,7 @@ ffi::Error BranchedLogSigFromPathBackpropImpl(
                 BufferData<T>(cotangent), BufferData<T>(out), BufferData<T>(path),
                 batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes)
+                static_cast<std::uint64_t>(max_nodes), keep_rows
             );
             return err_code ? NativeCallErrorCuda("branched_log_sig_from_path_backprop_cuda", err_code)
                             : ffi::Error::Success();
@@ -772,7 +776,7 @@ ffi::Error BranchedLogSigFromPathBackpropImpl(
                 BufferData<T>(cotangent), BufferData<T>(out), BufferData<T>(path),
                 batch, spec.length,
                 static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes), static_cast<int>(n_jobs)
+                static_cast<std::uint64_t>(max_nodes), static_cast<int>(n_jobs), keep_rows
             );
             return err_code ? NativeCallErrorCpu("branched_log_sig_from_path_backprop", err_code)
                             : ffi::Error::Success();
@@ -790,23 +794,23 @@ ffi::Error BranchedLogSigFromPathBackpropImpl(
 #ifdef PYSIGLIB_JAX_WITH_CPU
 ffi::Error BranchedSigCpu(
     std::int64_t max_nodes, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, bool planar,
+    std::int64_t n_jobs, bool planar, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return BranchedSigImpl<false>(
-        nullptr, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar,
+        nullptr, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, keep_rows,
         path, correction, out
     );
 }
 
 ffi::Error BranchedSigBackpropCpu(
     std::int64_t max_nodes, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, bool planar,
+    std::int64_t n_jobs, bool planar, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer bsig, ffi::AnyBuffer cotangent,
     ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return BranchedSigBackpropImpl<false>(
-        nullptr, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar,
+        nullptr, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, keep_rows,
         path, bsig, cotangent, correction, out
     );
 }
@@ -894,18 +898,18 @@ ffi::Error BranchedSigToLogSigBackpropCpu(
 }
 
 ffi::Error BranchedLogSigFromPathCpu(
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
-    return BranchedLogSigFromPathImpl<false>(nullptr, dimension, max_nodes, n_jobs, path, out);
+    return BranchedLogSigFromPathImpl<false>(nullptr, dimension, max_nodes, n_jobs, keep_rows, path, out);
 }
 
 ffi::Error BranchedLogSigFromPathBackpropCpu(
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer cotangent, ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
     return BranchedLogSigFromPathBackpropImpl<false>(
-        nullptr, dimension, max_nodes, n_jobs, cotangent, path, out
+        nullptr, dimension, max_nodes, n_jobs, keep_rows, cotangent, path, out
     );
 }
 #endif
@@ -914,11 +918,11 @@ ffi::Error BranchedLogSigFromPathBackpropCpu(
 ffi::Error BranchedSigCuda(
     cudaStream_t stream,
     std::int64_t max_nodes, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, bool planar,
+    std::int64_t n_jobs, bool planar, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return BranchedSigImpl<true>(
-        stream, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar,
+        stream, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, keep_rows,
         path, correction, out
     );
 }
@@ -926,12 +930,12 @@ ffi::Error BranchedSigCuda(
 ffi::Error BranchedSigBackpropCuda(
     cudaStream_t stream,
     std::int64_t max_nodes, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, bool planar,
+    std::int64_t n_jobs, bool planar, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer bsig, ffi::AnyBuffer cotangent,
     ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return BranchedSigBackpropImpl<true>(
-        stream, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar,
+        stream, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, keep_rows,
         path, bsig, cotangent, correction, out
     );
 }
@@ -1028,19 +1032,19 @@ ffi::Error BranchedSigToLogSigBackpropCuda(
 
 ffi::Error BranchedLogSigFromPathCuda(
     cudaStream_t stream,
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
-    return BranchedLogSigFromPathImpl<true>(stream, dimension, max_nodes, n_jobs, path, out);
+    return BranchedLogSigFromPathImpl<true>(stream, dimension, max_nodes, n_jobs, keep_rows, path, out);
 }
 
 ffi::Error BranchedLogSigFromPathBackpropCuda(
     cudaStream_t stream,
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs,
+    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool keep_rows,
     ffi::AnyBuffer cotangent, ffi::AnyBuffer path, ffi::Result<ffi::AnyBuffer> out
 ) {
     return BranchedLogSigFromPathBackpropImpl<true>(
-        stream, dimension, max_nodes, n_jobs, cotangent, path, out
+        stream, dimension, max_nodes, n_jobs, keep_rows, cotangent, path, out
     );
 }
 #endif
@@ -1060,6 +1064,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("end_time")
         .Attr<std::int64_t>("n_jobs")
         .Attr<bool>("planar")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
@@ -1075,6 +1080,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("end_time")
         .Attr<std::int64_t>("n_jobs")
         .Attr<bool>("planar")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
@@ -1206,6 +1212,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("max_nodes")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
 );
@@ -1217,6 +1224,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("max_nodes")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
@@ -1235,6 +1243,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("end_time")
         .Attr<std::int64_t>("n_jobs")
         .Attr<bool>("planar")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
@@ -1251,6 +1260,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("end_time")
         .Attr<std::int64_t>("n_jobs")
         .Attr<bool>("planar")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
@@ -1391,6 +1401,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("max_nodes")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
 );
@@ -1403,6 +1414,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("dimension")
         .Attr<std::int64_t>("max_nodes")
         .Attr<std::int64_t>("n_jobs")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()

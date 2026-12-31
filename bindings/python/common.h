@@ -218,6 +218,11 @@ SigView extract_sig(nb::handle obj, uint64_t expected_len, const char* param_nam
 std::pair<SigView, bool> extract_sig_with_optional_scalar(nb::handle obj, uint64_t full_len, const char* param_name);
 CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data, uint64_t degree);
 
+// Shape of the signatures of a batch of paths, with one row per path segment for `stream`.
+Shape sig_shape(const PathView& path, uint64_t sig_len, bool stream);
+// Whether `sig` was computed with `stream`. Throws if its shape does not match the paths.
+bool infer_stream(const PathView& path, const SigView& sig, const char* names_desc);
+
 void check_compatible(const ArrayView& lhs, const ArrayView& rhs, const char* names_desc);
 void check_compatible(
     const ArrayView& lhs,
@@ -234,7 +239,7 @@ inline ArrayView alloc_output(const ArrayView& tmpl, const Shape& shape) {
     return alloc_output(tmpl, shape, tmpl.kind);
 }
 
-std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree);
+std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree, bool stream = false);
 int parse_method(nb::handle method_obj, bool allow_auto);
 
 std::string format_native_error(int err_code, DeviceKind device);

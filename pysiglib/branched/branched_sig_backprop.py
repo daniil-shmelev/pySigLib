@@ -43,7 +43,7 @@ def branched_sig_backprop(
 
     :param path: Input path, shape ``(length, dimension)`` or ``(batch, length, dimension)``.
     :type path: numpy.ndarray | torch.Tensor
-    :param bsig: Forward branched signature output.
+    :param bsig: Forward branched signature output, computed with or without ``stream=True``.
     :type bsig: numpy.ndarray | torch.Tensor
     :param bsig_derivs: Upstream derivatives w.r.t. the branched signature.
     :type bsig_derivs: numpy.ndarray | torch.Tensor

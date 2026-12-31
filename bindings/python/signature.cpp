@@ -290,19 +290,17 @@ void bind_signature(nb::module_& m) {
        nb::arg("end_time") = 1.0, nb::arg("n_jobs") = 1);
 
     m.def("sig", [](nb::object path, int64_t degree, bool time_aug, bool lead_lag,
-                    double end_time, bool scalar_term, nb::object correction,
+                    double end_time, bool scalar_term, bool stream, nb::object correction,
                     nb::object method, nb::object ps_split, int n_jobs) -> nb::object {
         uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
-        auto [method_code, ps_split_u64] = parse_sig_method(method, ps_split, deg);
+        auto [method_code, ps_split_u64] = parse_sig_method(method, ps_split, deg, stream);
 
         PathView data = extract_path(path, time_aug, lead_lag, end_time, "path");
         CorrectionView corr = extract_correction(correction, data, deg);
         uint64_t slen = checked_sig_length(data.dimension, deg, scalar_term);
 
-        Shape out_shape = data.batch_shape;
-        out_shape.push_back(slen);
-        ArrayView result = alloc_output(data.arr, out_shape);
+        ArrayView result = alloc_output(data.arr, sig_shape(data, slen, stream));
         if (data.batch_size == 0) {
             return result.owner;
         }
@@ -313,28 +311,35 @@ void bind_signature(nb::module_& m) {
                     data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension,
                     data.data_length, deg, data.time_aug, data.lead_lag, static_cast<T>(data.end_time),
                     scalar_term, n_jobs, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride,
-                    method_code, ps_split_u64);
+                    method_code, ps_split_u64, stream);
             }
             return run_cuda_op(data.arr.torch_device, cuda_api().signature.get<T>(),
                 data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_dimension, data.data_length,
                 deg, data.time_aug, data.lead_lag, static_cast<T>(data.end_time), scalar_term,
                 corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, method_code,
-                ps_split_u64);
+                ps_split_u64, stream);
         });
 
         if (err) {
             throw_native_error("pysiglib.sig", err, result.device);
         }
 
+        // Prefixes are running products, so a non-finite value in one stays in all later ones and checking the
+        // last is enough. Degree 1 and dimension 1 are computed from the endpoints of each prefix instead.
+        ArrayView checked = result;
+        if (stream && deg > 1 && data.dimension > 1 && result.storage.size() != 0) {
+            checked = extract_input(result.owner[nb::make_tuple(
+                nb::ellipsis(), -1, nb::slice(nb::none(), nb::none(), nb::none()))], "sig");
+        }
         warn_if_non_finite(
-            result,
+            checked,
             "sig produced NaN or Inf values. This is typically caused by paths "
             "with large increments, leading to numerical overflow. Consider "
             "normalizing your paths.");
         return result.owner;
     }, nb::arg("path"), nb::arg("degree"), nb::arg("time_aug") = false,
        nb::arg("lead_lag") = false, nb::arg("end_time") = 1.0,
-       nb::arg("scalar_term") = false, nb::arg("correction") = nb::none(),
+       nb::arg("scalar_term") = false, nb::arg("stream") = false, nb::arg("correction") = nb::none(),
        nb::arg("method").none() = "auto", nb::arg("ps_split") = nb::none(),
        nb::arg("n_jobs") = 1);
 
@@ -352,7 +357,7 @@ void bind_signature(nb::module_& m) {
             sig_obj, checked_sig_length(path_data.dimension, deg, true), "sig");
         SigView dv = extract_sig(sig_derivs_obj, sv.arr.shape.back(), "sig_derivs", true);
         check_compatible(sv.arr, dv.arr, sv.batch_shape, dv.batch_shape, "sig, sig_derivs");
-        check_compatible(path_data.arr, sv.arr, path_data.batch_shape, sv.batch_shape, "path, sig and sig_derivs");
+        const bool stream = infer_stream(path_data, sv, "path, sig and sig_derivs");
 
         Shape out_shape = path_data.batch_shape;
         out_shape.push_back(path_data.data_length);
@@ -369,14 +374,14 @@ void bind_signature(nb::module_& m) {
                     path_data.batch_size, path_data.data_dimension, path_data.data_length, deg,
                     path_data.time_aug, path_data.lead_lag, static_cast<T>(path_data.end_time), scalar_term,
                     n_jobs, corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, method_code,
-                    ps_split_u64);
+                    ps_split_u64, stream);
             }
             return run_cuda_op(path_data.arr.torch_device, cuda_api().sig_backprop.get<T>(),
                 path_data.arr.cptr<T>(), result.mptr<T>(), dv.arr.cptr<T>(), sv.arr.cptr<T>(),
                 path_data.batch_size, path_data.data_dimension, path_data.data_length, deg,
                 path_data.time_aug, path_data.lead_lag, static_cast<T>(path_data.end_time), scalar_term,
                 corr.cptr<T>(), corr.length, corr.batch_stride, corr.segment_stride, method_code,
-                ps_split_u64);
+                ps_split_u64, stream);
         });
         if (err) {
             throw_native_error("pysiglib.sig_backprop", err, result.device);

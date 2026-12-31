@@ -53,6 +53,13 @@ constexpr int SIG_CHUNK = 128;
 constexpr int BWD_CHUNK = 32;
 constexpr int MAX_GENERIC_DEGREE = 64;
 
+// Offsets of levels 0 to degree + 1. Call from one thread. Built on the device because a captured
+// CUDA graph would read an uploaded host copy again on replay.
+__device__ __forceinline__ void populate_level_index_(uint64_t* level_index, uint64_t dimension, uint64_t degree) {
+	level_index[0] = 0;
+	for (uint64_t k = 0; k <= degree; ++k) level_index[k + 1] = level_index[k] * dimension + 1;
+}
+
 template<typename T>
 struct SignaturePath {
 	uint64_t dimension;

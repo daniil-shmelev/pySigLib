@@ -27,21 +27,32 @@ HWY_BEFORE_NAMESPACE();
 namespace cpsig {
 namespace HWY_NAMESPACE {
 
+// Starts reversing segment `step`: adds the derivatives of its row and reads the signature after it.
+// The adjoint only reads the signature through degree - 1, its first `sig_len_m1` values.
+template<std::floating_point T>
+FORCE_INLINE void load_sig_row_(
+	const SignatureRows& rows, uint64_t step, const T* sig_derivs, const T* sig,
+	T* grad_buf, T* sig_buf, uint64_t sig_len_m1
+) {
+	rows.add(sig_derivs, grad_buf, step);
+	rows.load(sig, sig_buf, step, 0, 1, sig_len_m1);
+}
+
 template<std::floating_point T, uint64_t dim = 0>
-void sig_backprop_inplace_(const Path<T>& path, T* out, T* sig_derivs, T* sig, uint64_t degree);
+void sig_backprop_inplace_(const Path<T>& path, T* out, const T* deriv_rows, const T* sig_rows, T* sig_derivs, T* sig, uint64_t degree, const SignatureRows& rows);
 
 //////////////////////////////////////////////////////////////////////////////////////////////
 // backpropagation
 //////////////////////////////////////////////////////////////////////////////////////////////
 
 template<std::floating_point T>
-void sig_backprop_correction_inplace_(
+void sig_backprop_correction_(
 	const Path<T>& path,
 	T* out,
-	T* sig_derivs,
-	T* sig,
+	const T* sig_derivs,
+	const T* sig,
 	uint64_t degree,
-	uint64_t sig_len,
+	const SignatureRows& rows,
 	const T* correction,
 	uint64_t correction_len,
 	uint64_t segment_stride,
@@ -448,11 +459,34 @@ FORCE_INLINE void run_dfs_bwd_step_(
 	}
 }
 
+// dst[word].v[lane] = src[lane * stride + word], added to dst if Add. Lanes past valid_lanes repeat the last one.
+template<std::floating_point T, class Tag, bool Add>
+FORCE_INLINE void pack_lanes_(LaneVec<T, Tag>* dst, const T* src, uint64_t stride, uint64_t words, uint64_t valid_lanes) {
+	constexpr uint64_t L = hn::MaxLanes(Tag());
+	const Tag desc;
+	for (uint64_t word = 0; word < words; word += L) {
+		const uint64_t count = std::min<uint64_t>(L, words - word);
+		LaneVec<T, Tag> block[L];
+		if (count < L) std::memset(block, 0, sizeof(block));
+		for (uint64_t lane = 0; lane < L; ++lane) {
+			const T* const row = src + std::min(lane, valid_lanes - 1) * stride + word;
+			if (count == L) hn::Store(hn::LoadU(desc, row), desc, block[lane].v);
+			else std::memcpy(block[lane].v, row, count * sizeof(T));
+		}
+		transpose_lanes_<T, Tag>(block);
+		for (uint64_t i = 0; i < count; ++i) {
+			auto value = hn::Load(desc, block[i].v);
+			if constexpr (Add) value = hn::Add(value, hn::Load(desc, dst[word + i].v));
+			hn::Store(value, desc, dst[word + i].v);
+		}
+	}
+}
+
 template<std::floating_point T, uint64_t D, class Tag = FullSimd<T>>
 void sig_backprop_horner_lanes_group_(
 	const T* path_group, T* out_group, const T* deriv_group, const T* sig_group,
 	uint64_t valid_lanes, uint64_t dimension, uint64_t aug_dim, uint64_t length,
-	uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term,
+	uint64_t degree, bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows,
 	const uint64_t* level_index, const T* recip
 ) {
 	constexpr uint64_t L = hn::MaxLanes(Tag()), T_BLK = 8;
@@ -460,24 +494,13 @@ void sig_backprop_horner_lanes_group_(
 	const uint64_t d = D ? D : aug_dim;
 	const uint64_t flat_path_length = dimension * length;
 	const uint64_t sig_len_m1 = level_index[degree], sig_len = level_index[degree + 1];
-	const uint64_t in_stride = scalar_term ? sig_len : sig_len - 1, src_off = scalar_term ? 1 : 0;
 
 	SmallByteBuf<LaneVec<T, Tag>, 16384> sig_buf(sig_len_m1);
 	SmallByteBuf<LaneVec<T, Tag>, 49152> grad_buf(sig_len);
 	LaneVec<T, Tag>* sig_v = sig_buf.data();
 	LaneVec<T, Tag>* grad_v = grad_buf.data();
 
-	for (uint64_t lane = 0; lane < L; ++lane) {
-		const uint64_t src_lane = lane < valid_lanes ? lane : valid_lanes - 1;
-		const T* const lane_sig = sig_group + src_lane * in_stride + src_off;
-		const T* const lane_deriv = deriv_group + src_lane * in_stride + src_off;
-		for (uint64_t word = 1; word < sig_len_m1; ++word) {
-			sig_v[word].v[lane] = lane_sig[word - 1];
-			grad_v[word].v[lane] = lane_deriv[word - 1];
-		}
-		for (uint64_t word = sig_len_m1; word < sig_len; ++word)
-			grad_v[word].v[lane] = lane_deriv[word - 1];
-	}
+	std::memset(grad_v, 0, sig_len * sizeof(LaneVec<T, Tag>));
 
 	SmallByteBuf<LaneVec<T, Tag>, 8192> blk_buf((2 * T_BLK + 1) * d);
 	LaneVec<T, Tag>* z_block = blk_buf.data();
@@ -488,8 +511,15 @@ void sig_backprop_horner_lanes_group_(
 
 	SmallByteBuf<LaneVec<T, Tag>, 4096> az_generic((degree == 2 || degree >= 5) ? (degree + 2) * d : 0);
 
+	uint64_t step = rows.steps;
 	auto run_bwd_block = [&](uint64_t count) HWY_ATTR {
 		for (uint64_t s = 0; s < count; ++s) {
+			if (rows.keeps(--step)) {
+				// The adjoint only reads sig through degree - 1.
+				const uint64_t row = rows.offset(step);
+				pack_lanes_<T, Tag, true>(grad_v + rows.skip, deriv_group + row, rows.stride(), rows.width(), valid_lanes);
+				pack_lanes_<T, Tag, false>(sig_v + rows.skip, sig_group + row, rows.stride(), sig_len_m1 - rows.skip, valid_lanes);
+			}
 			const LaneVec<T, Tag>* zv = z_block + s * d;
 			LaneVec<T, Tag>* zb = zbar_block + s * d;
 			if (degree == 3) step_bwd_m3_lanes_<T, D, Tag>(sig_v, grad_v, zv, zb, d);
@@ -498,7 +528,7 @@ void sig_backprop_horner_lanes_group_(
 		}
 	};
 
-	const uint64_t aug_len = lead_lag ? (2 * length - 1) : length;
+	const uint64_t aug_len = rows.steps + 1;
 	const T time_step = time_aug && aug_len > 1 ? end_time / static_cast<T>(aug_len - 1) : static_cast<T>(0);
 	if (!lead_lag) {
 		uint64_t rem_steps = length - 1;
@@ -608,13 +638,12 @@ struct SigBackpropHornerLanesDispatch_ {
 		static void run(
 			const T* path, T* out, const T* sig_derivs, const T* sig,
 			uint64_t batch_size, uint64_t dimension, uint64_t aug_dim,
-			uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs
+			uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows, int n_jobs
 		) {
 			constexpr uint64_t L = hn::MaxLanes(Tag());
 			const uint64_t d = D ? D : aug_dim, flat_path_length = dimension * length;
 			uint64_t level_index[18];
 			populate_level_index(level_index, d, degree + 2);
-			const uint64_t sig_len = level_index[degree + 1], in_stride = scalar_term ? sig_len : sig_len - 1;
 			T recip[17];
 			for (uint64_t level = 1; level <= degree; ++level) recip[level] = static_cast<T>(1) / static_cast<T>(level);
 
@@ -623,11 +652,11 @@ struct SigBackpropHornerLanesDispatch_ {
 				const uint64_t group_start = static_cast<uint64_t>(path_group - path) / flat_path_length;
 				const uint64_t valid_lanes = std::min<uint64_t>(L, batch_size - group_start);
 				sig_backprop_horner_lanes_group_<T, D, Tag>(path_group, out_group, deriv_group, sig_group,
-					valid_lanes, dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, scalar_term, level_index, recip);
+					valid_lanes, dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, rows, level_index, recip);
 			};
 			multi_threaded_batch(group_func, group_count, n_jobs,
 				make_batch(path, flat_path_length * L), make_batch(out, flat_path_length * L),
-				make_batch(sig_derivs, in_stride * L), make_batch(sig, in_stride * L));
+				make_batch(sig_derivs, rows.stride() * L), make_batch(sig, rows.stride() * L));
 		}
 	};
 };
@@ -961,20 +990,20 @@ template<std::floating_point T, uint64_t D>
 void sig_backprop_single_path_(
 	const T* path_ptr, T* out_ptr, const T* deriv_ptr, const T* sig_ptr,
 	uint64_t dimension, uint64_t length, uint64_t degree,
-	bool time_aug, bool lead_lag, T end_time, bool scalar_term
+	bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows
 ) {
 	Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
 	const uint64_t d = D ? D : path_obj.dimension();
 	if constexpr (full_vec_lanes<T> > 1) {
-		if (!lead_lag && length >= 4 && d >= 2 && d <= 16) {
+		if (!rows.stream && !lead_lag && length >= 4 && d >= 2 && d <= 16) {
 			if (degree == 3) {
 				sig_backprop_single_m3_transposed_<T, D>(path_ptr, out_ptr, deriv_ptr, sig_ptr,
-					dimension, d, length, time_aug, end_time, scalar_term);
+					dimension, d, length, time_aug, end_time, rows.skip == 0);
 				return;
 			}
 			if (degree == 4) {
 				sig_backprop_single_m4_transposed_<T, D>(path_ptr, out_ptr, deriv_ptr, sig_ptr,
-					dimension, d, length, time_aug, end_time, scalar_term);
+					dimension, d, length, time_aug, end_time, rows.skip == 0);
 				return;
 			}
 		}
@@ -983,20 +1012,17 @@ void sig_backprop_single_path_(
 	uint64_t* level_index = li_buf.data();
 	populate_level_index(level_index, d, degree + 2);
 	const uint64_t sig_len_m1 = level_index[degree], sig_len = level_index[degree + 1];
-	const uint64_t src_off = scalar_term ? 1 : 0;
 
 	SmallByteBuf<T, 16384> sig_storage(sig_len_m1);
 	SmallByteBuf<T, 32768> grad_storage(sig_len);
 	T* sig_buf = sig_storage.data();
 	T* grad_buf = grad_storage.data();
 	sig_buf[0] = static_cast<T>(1);
-	std::memcpy(sig_buf + 1, sig_ptr + src_off, (sig_len_m1 - 1) * sizeof(T));
-	grad_buf[0] = static_cast<T>(0);
-	std::memcpy(grad_buf + 1, deriv_ptr + src_off, (sig_len - 1) * sizeof(T));
+	std::fill_n(grad_buf, sig_len, static_cast<T>(0));
 
 	if (degree >= 5) {
 		std::fill_n(out_ptr, length * dimension, static_cast<T>(0));
-		sig_backprop_inplace_<T, D>(path_obj, out_ptr, grad_buf, sig_buf, degree);
+		sig_backprop_inplace_<T, D>(path_obj, out_ptr, deriv_ptr, sig_ptr, grad_buf, sig_buf, degree, rows);
 		return;
 	}
 
@@ -1015,6 +1041,7 @@ void sig_backprop_single_path_(
 			const T* next_p = prev_p + dimension;
 			for (uint64_t c = 0; c < dimension; ++c) z[c] = next_p[c] - prev_p[c];
 			if (time_aug) z[dimension] = static_cast<T>(t) * time_step - static_cast<T>(t - 1) * time_step;
+			load_sig_row_(rows, t - 1, deriv_ptr, sig_ptr, grad_buf, sig_buf, sig_len_m1);
 			run_dfs_bwd_step_<ScalarDfsOps_<T, D>, T, D>(sig_buf, grad_buf, z, zb, az_storage.data(), d, degree, level_index, recip);
 			T* dst = out_ptr + t * dimension;
 			for (uint64_t c = 0; c < dimension; ++c) { dst[c] = zb[c] - z_next[c]; z_next[c] = zb[c]; }
@@ -1029,7 +1056,9 @@ void sig_backprop_single_path_(
 	--prev_pt; --prev_pt; --next_pt;
 	T* pos = out_ptr + (length - 1) * dimension;
 	bool parity = false;
+	uint64_t step = rows.steps;
 	while (next_pt != first_pt) {
+		load_sig_row_(rows, --step, deriv_ptr, sig_ptr, grad_buf, sig_buf, sig_len_m1);
 		for (uint64_t i = 0; i < d; ++i) z[i] = next_pt[i] - prev_pt[i];
 		run_dfs_bwd_step_<ScalarDfsOps_<T, D>, T, D>(sig_buf, grad_buf, z, zb, az_storage.data(), d, degree, level_index, recip);
 		const T* zb_src = parity ? (zb + dimension) : zb;
@@ -1045,10 +1074,10 @@ struct SigBackpropSinglePathOp_ {
 	static FORCE_INLINE void run(
 		const T* path_ptr, T* out_ptr, const T* deriv_ptr, const T* sig_ptr,
 		uint64_t dimension, uint64_t length, uint64_t degree,
-		bool time_aug, bool lead_lag, T end_time, bool scalar_term
+		bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows
 	) {
 		sig_backprop_single_path_<T, D>(path_ptr, out_ptr, deriv_ptr, sig_ptr,
-			dimension, length, degree, time_aug, lead_lag, end_time, scalar_term);
+			dimension, length, degree, time_aug, lead_lag, end_time, rows);
 	}
 };
 
@@ -1056,18 +1085,18 @@ template<std::floating_point T>
 void dispatch_sig_backprop_single_path_(
 	const T* path_ptr, T* out_ptr, const T* deriv_ptr, const T* sig_ptr,
 	uint64_t dimension, uint64_t aug_dim, uint64_t length, uint64_t degree,
-	bool time_aug, bool lead_lag, T end_time, bool scalar_term
+	bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows
 ) {
 	dispatch_dim_<SigBackpropSinglePathOp_, T>(aug_dim, path_ptr, out_ptr, deriv_ptr, sig_ptr,
-		dimension, length, degree, time_aug, lead_lag, end_time, scalar_term);
+		dimension, length, degree, time_aug, lead_lag, end_time, rows);
 }
 
 template<class Tag, std::floating_point T>
 bool try_sig_backprop_horner_lanes_(
 	const T* path, T* out, const T* sig_derivs, const T* sig,
 	uint64_t batch_size, uint64_t dimension, uint64_t aug_dim,
-	uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs,
-	uint64_t sig_len_, uint64_t flat_path_length, uint64_t in_stride
+	uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows, int n_jobs,
+	uint64_t flat_path_length
 ) {
 	constexpr uint64_t L = hn::MaxLanes(Tag());
 	if constexpr (L > 1) {
@@ -1078,26 +1107,26 @@ bool try_sig_backprop_horner_lanes_(
 			|| group_count >= static_cast<uint64_t>(max_threads)
 			|| (aug_dim <= 6 && group_count >= 2)
 			|| (aug_dim <= 10 && group_count * 2 >= static_cast<uint64_t>(max_threads));
-		const bool fits_cache = sig_len_ <= (1ULL << 20) / (L * sizeof(T));
+		const bool fits_cache = rows.size <= (1ULL << 20) / (L * sizeof(T));
 		if (degree >= 2 && degree <= 16
-			&& (degree >= 3 || time_aug || lead_lag)
+			&& (degree >= 3 || time_aug || lead_lag || rows.stream)
 			&& aug_dim >= 2 && (aug_dim <= 16 || degree <= 3) && batch_size >= min_batch
 			&& fits_cache && enough_groups) {
 			const uint64_t rem = batch_size % L;
 			if (rem > 0 && rem < min_batch && max_threads == 1) {
 				const uint64_t main_batch = batch_size - rem;
 				dispatch_dim_<SigBackpropHornerLanesDispatch_<Tag>::template Op, T>(aug_dim, path, out, sig_derivs, sig, main_batch,
-					dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, scalar_term, 1);
+					dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, rows, 1);
 				for (uint64_t b = main_batch; b < batch_size; ++b) {
 					dispatch_sig_backprop_single_path_(
 						path + b * flat_path_length, out + b * flat_path_length,
-						sig_derivs + b * in_stride, sig + b * in_stride,
-						dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, scalar_term);
+						sig_derivs + b * rows.stride(), sig + b * rows.stride(),
+						dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, rows);
 				}
 				return true;
 			}
 			dispatch_dim_<SigBackpropHornerLanesDispatch_<Tag>::template Op, T>(aug_dim, path, out, sig_derivs, sig, batch_size,
-				dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, scalar_term, n_jobs);
+				dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, rows, n_jobs);
 			return true;
 		}
 	}
@@ -1124,11 +1153,13 @@ void sig_backprop_(
 	uint64_t correction_batch_stride = 0,
 	uint64_t correction_segment_stride = 0,
 	int method = 0,
-	uint64_t ps_split = 0
+	uint64_t ps_split = 0,
+	bool stream = false
 )
 {
 	if (dimension == 0) throw std::invalid_argument("sig_backprop received path of dimension 0");
 	validate_signature_correction(correction, correction_len, dimension, degree, lead_lag);
+	method = signature_method::select_stream(method, stream);
 	if (signature_method::use_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
 		time_aug, lead_lag, correction_len, false, true, n_jobs)) {
 		if (correction_len) {
@@ -1145,33 +1176,41 @@ void sig_backprop_(
 	const uint64_t flat_path_length = dimension * length;
 	const uint64_t aug_dim = dummy_path_obj.dimension();
 	const uint64_t sig_len_ = ::sig_length(aug_dim, degree);
-	const uint64_t in_stride = scalar_term ? sig_len_ : sig_len_ - 1;
+	const auto rows = SignatureRows::make(length, lead_lag, sig_len_, scalar_term, stream);
+	const uint64_t in_stride = rows.stride();
 	const bool has_correction = correction_len != 0;
 
-	if (dummy_path_obj.length() <= 1 || degree == 0) {
+	if (rows.steps == 0 || degree == 0) {
 		std::fill_n(out, flat_path_length * batch_size, static_cast<T>(0.));
 		return;
 	}
 
 	// Analytic O(d) fast path for degree == 1 or aug_dim == 1 without correction.
 	if (!has_correction && (degree == 1 || aug_dim == 1)) {
-		const uint64_t g_off = scalar_term ? 1 : 0;
 		auto fn = [&](const T* path_ptr, const T* deriv_ptr, T* out_ptr) {
 			std::fill_n(out_ptr, flat_path_length, static_cast<T>(0.));
-			const T* g = deriv_ptr + g_off;
-			for (uint64_t c = 0; c < dimension; ++c) {
-				T value = g[c];
-				if (lead_lag) value += g[dimension + c];
-				if (aug_dim == 1) {
-					T power = static_cast<T>(1);
-					const T v = path_ptr[length - 1] - path_ptr[0];
-					for (uint64_t k = 2; k <= degree; ++k) {
-						power *= v / static_cast<T>(k - 1);
-						value += g[k - 1] * power;
+			for (uint64_t step = rows.first(); step < rows.steps; ++step) {
+				const T* const g = deriv_ptr + rows.offset(step) + 1 - rows.skip;
+				// Lead-lag point step + 1 holds the lag at (step + 1) / 2 and the lead at (step + 2) / 2.
+				T* const lag = out_ptr + (lead_lag ? (step + 1) / 2 : step + 1) * dimension;
+				T* const lead = out_ptr + (step + 2) / 2 * dimension;
+				for (uint64_t c = 0; c < dimension; ++c) {
+					T value = g[c];
+					if (aug_dim == 1) {
+						T power = static_cast<T>(1);
+						const T v = path_ptr[step + 1] - path_ptr[0];
+						for (uint64_t k = 2; k <= degree; ++k) {
+							power *= v / static_cast<T>(k - 1);
+							value += g[k - 1] * power;
+						}
+					}
+					lag[c] += value;
+					out_ptr[c] -= value;
+					if (lead_lag) {
+						lead[c] += g[dimension + c];
+						out_ptr[c] -= g[dimension + c];
 					}
 				}
-				out_ptr[c] = -value;
-				out_ptr[(length - 1) * dimension + c] = value;
 			}
 		};
 		multi_threaded_batch(fn, batch_size, n_jobs,
@@ -1182,7 +1221,7 @@ void sig_backprop_(
 	}
 
 	// Analytic degree == 2 fast path without transforms/correction.
-	if (!has_correction && !time_aug && !lead_lag && degree == 2) {
+	if (!has_correction && !time_aug && !lead_lag && degree == 2 && !stream) {
 		sig_backprop_quadratic_<T>(path, out, sig_derivs, batch_size, dimension, length, scalar_term, n_jobs);
 		return;
 	}
@@ -1192,18 +1231,18 @@ void sig_backprop_(
 		if constexpr (full_vec_lanes<T> > vec_batch_lanes<T>) {
 			if (batch_size <= vec_batch_lanes<T> && try_sig_backprop_horner_lanes_<Simd<T>, T>(
 				path, out, sig_derivs, sig, batch_size, dimension, aug_dim, length, degree,
-				time_aug, lead_lag, end_time, scalar_term, n_jobs, sig_len_, flat_path_length, in_stride))
+				time_aug, lead_lag, end_time, rows, n_jobs, flat_path_length))
 				return;
 		}
 		if (try_sig_backprop_horner_lanes_<FullSimd<T>, T>(
 			path, out, sig_derivs, sig, batch_size, dimension, aug_dim, length, degree,
-			time_aug, lead_lag, end_time, scalar_term, n_jobs, sig_len_, flat_path_length, in_stride))
+			time_aug, lead_lag, end_time, rows, n_jobs, flat_path_length))
 			return;
 
 		// Single-path backprop (transposed m=3,4, fused DFS m<=4, iterative Horner m>=5).
 		auto sig_backprop_func = [&](const T* path_ptr, const T* deriv_ptr, const T* sig_ptr, T* out_ptr) HWY_ATTR {
 			dispatch_sig_backprop_single_path_(path_ptr, out_ptr, deriv_ptr, sig_ptr,
-				dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, scalar_term);
+				dimension, aug_dim, length, degree, time_aug, lead_lag, end_time, rows);
 		};
 		multi_threaded_batch(sig_backprop_func, batch_size, n_jobs,
 			make_batch(path, flat_path_length),
@@ -1215,31 +1254,13 @@ void sig_backprop_(
 
 	// Correction path
 	std::fill_n(out, flat_path_length * batch_size, static_cast<T>(0.));
-	auto sig_derivs_copy_uptr = std::make_unique<T[]>(sig_len_ * batch_size);
-	T* sig_derivs_copy = sig_derivs_copy_uptr.get();
-
-	auto sig_copy_uptr = std::make_unique<T[]>(sig_len_ * batch_size);
-	T* sig_copy = sig_copy_uptr.get();
-
-	if (scalar_term) {
-		std::memcpy(sig_derivs_copy, sig_derivs, sig_len_ * batch_size * sizeof(T));
-		std::memcpy(sig_copy, sig, sig_len_ * batch_size * sizeof(T));
-	} else {
-		for (uint64_t b = 0; b < batch_size; ++b) {
-			sig_derivs_copy[b * sig_len_] = static_cast<T>(0);
-			std::memcpy(sig_derivs_copy + b * sig_len_ + 1, sig_derivs + b * in_stride, in_stride * sizeof(T));
-			sig_copy[b * sig_len_] = static_cast<T>(1);
-			std::memcpy(sig_copy + b * sig_len_ + 1, sig + b * in_stride, in_stride * sizeof(T));
-		}
-	}
-
 	auto level_index_uptr = std::make_unique<uint64_t[]>(degree + 2);
 	populate_level_index(level_index_uptr.get(), aug_dim, degree + 2);
 
-	auto sig_backprop_func = [&](const T* path_ptr, const T* corr_ptr, T* sig_derivs_ptr, T* sig_ptr, T* out_ptr) {
+	auto sig_backprop_func = [&](const T* path_ptr, const T* corr_ptr, const T* deriv_ptr, const T* sig_ptr, T* out_ptr) {
 		Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
-		sig_backprop_correction_inplace_<T>(
-			path_obj, out_ptr, sig_derivs_ptr, sig_ptr, degree, sig_len_,
+		sig_backprop_correction_<T>(
+			path_obj, out_ptr, deriv_ptr, sig_ptr, degree, rows,
 			corr_ptr, correction_len, correction_segment_stride,
 			level_index_uptr.get());
 	};
@@ -1247,19 +1268,19 @@ void sig_backprop_(
 	multi_threaded_batch(sig_backprop_func, batch_size, n_jobs,
 		make_batch(path, flat_path_length),
 		make_batch(correction, correction_batch_stride),
-		make_batch(sig_derivs_copy, sig_len_),
-		make_batch(sig_copy, sig_len_),
+		make_batch(sig_derivs, in_stride),
+		make_batch(sig, in_stride),
 		make_batch(out, flat_path_length));
 }
 
 template<std::floating_point T>
-void sig_backprop_correction_inplace_(
+void sig_backprop_correction_(
 	const Path<T>& path,
 	T* out,
-	T* sig_derivs,
-	T* sig,
+	const T* sig_derivs,
+	const T* sig,
 	uint64_t degree,
-	uint64_t sig_len,
+	const SignatureRows& rows,
 	const T* correction,
 	uint64_t correction_len,
 	uint64_t segment_stride,
@@ -1267,64 +1288,41 @@ void sig_backprop_correction_inplace_(
 ) {
 	const uint64_t data_dimension = path.data_dimension();
 	const uint64_t dimension = path.dimension();
-	const uint64_t data_length = path.data_length();
-	const uint64_t length = path.length();
+	const uint64_t sig_len = rows.size;
 
-	auto local_derivs_uptr = std::make_unique<T[]>(sig_len);
-	T* local_derivs = local_derivs_uptr.get();
+	auto buffer = std::make_unique<T[]>(8 * sig_len);
+	T* state = buffer.get();
+	T* adjoint = state + sig_len;
+	T* local_derivs = adjoint + sig_len;
+	T* local_log_derivs = local_derivs + sig_len;
+	T* local_log = local_log_derivs + sig_len;
+	T* inverse_log = local_log + sig_len;
+	T* local_sig = inverse_log + sig_len;
+	T* inverse_local_sig = local_sig + sig_len;
+	state[0] = static_cast<T>(1);
 
-	auto local_log_derivs_uptr = std::make_unique<T[]>(sig_len);
-	T* local_log_derivs = local_log_derivs_uptr.get();
+	for (uint64_t step = rows.steps; step-- > 0;) {
+		rows.add(sig_derivs, adjoint, step);
+		rows.load(sig, state, step);
 
-	auto local_log_uptr = std::make_unique<T[]>(sig_len);
-	T* local_log = local_log_uptr.get();
-
-	auto inverse_correction_uptr = std::make_unique<T[]>(sig_len);
-	T* inverse_correction = inverse_correction_uptr.get();
-
-	auto local_sig_uptr = std::make_unique<T[]>(sig_len);
-	T* local_sig = local_sig_uptr.get();
-
-	auto inverse_local_sig_uptr = std::make_unique<T[]>(sig_len);
-	T* inverse_local_sig = inverse_local_sig_uptr.get();
-
-	Point<T> prev_pt(path.end());
-	Point<T> next_pt(path.end());
-	--prev_pt;
-	--prev_pt;
-	--next_pt;
-
-	Point<T> first_pt(path.begin());
-	T* pos = out + (data_length - 1) * data_dimension;
-	uint64_t step = length - 2;
-
-	while (next_pt != first_pt) {
-		const T* seg_corr = correction == nullptr ? nullptr : correction + step * segment_stride;
-		apply_segment_correction_(local_log, seg_corr, correction_len, data_dimension, dimension, degree, level_index);
-		write_segment_displacement_(prev_pt, next_pt, local_log, dimension);
+		apply_segment_correction_(local_log, correction + step * segment_stride, correction_len, data_dimension, dimension, degree, level_index);
+		write_segment_displacement_(path[step], path[step + 1], local_log, dimension);
 		tensor_exp_<T>(local_log, local_sig, dimension, degree);
 
-		inverse_correction[0] = static_cast<T>(0);
 		for (uint64_t i = 1; i < sig_len; ++i)
-			inverse_correction[i] = -local_log[i];
-		tensor_exp_<T>(inverse_correction, inverse_local_sig, dimension, degree);
-		sig_combine_inplace_(sig, inverse_local_sig, degree, level_index);
+			inverse_log[i] = -local_log[i];
+		tensor_exp_<T>(inverse_log, inverse_local_sig, dimension, degree);
+		sig_combine_inplace_(state, inverse_local_sig, degree, level_index);
 
-		uncombine_sig_deriv(sig, local_sig, sig_derivs, local_derivs, dimension, degree, level_index);
+		uncombine_sig_deriv(state, local_sig, adjoint, local_derivs, dimension, degree, level_index);
 		tensor_exp_backprop_<T>(local_log_derivs, local_derivs, local_log, dimension, degree);
 
+		T* pos = out + (step + 1) * data_dimension;
 		T* neg = pos - data_dimension;
-		T* s = local_log_derivs + 1;
+		const T* s = local_log_derivs + 1;
 		for (uint64_t d = 0; d < data_dimension; ++d) {
 			pos[d] += s[d];
 			neg[d] -= s[d];
-		}
-
-		--next_pt;
-		if (next_pt != first_pt) {
-			--prev_pt;
-			pos -= data_dimension;
-			--step;
 		}
 	}
 }
@@ -1333,9 +1331,12 @@ template<std::floating_point T, uint64_t dim>
 void sig_backprop_inplace_(
 	const Path<T>& path, 
 	T* out, 
-	T* sig_derivs, 
-	T* sig, 
-	uint64_t degree
+	const T* deriv_rows,
+	const T* sig_rows,
+	T* sig_derivs,
+	T* sig,
+	uint64_t degree,
+	const SignatureRows& rows
 ) {
 	const uint64_t data_dimension = path.data_dimension();
 	const uint64_t dimension = dim ? dim : path.dimension();
@@ -1367,8 +1368,10 @@ void sig_backprop_inplace_(
 	Point<T> first_pt(path.begin());
 	T* pos = out + (data_length - 1) * data_dimension;
 	bool parity = false;
+	uint64_t step = rows.steps;
 
 	while (next_pt != first_pt) {
+		load_sig_row_(rows, --step, deriv_rows, sig_rows, sig_derivs, sig, level_index[degree]);
 		for (uint64_t i = 0; i < dimension; ++i)
 			increments[i] = prev_pt[i] - next_pt[i];
 		// Adjoint only reads sig through degree - 1.

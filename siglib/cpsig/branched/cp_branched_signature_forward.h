@@ -90,6 +90,7 @@ template<std::floating_point T>
 void branched_signature_with_buffers_(
 	const Path<T>& path,
 	T* out,
+	T* bsig,
 	T* increment,
 	T* local_log,
 	T* local_sig,
@@ -101,34 +102,13 @@ void branched_signature_with_buffers_(
 	uint64_t correction_len,
 	uint64_t correction_segment_stride,
 	bool has_correction,
+	const SignatureRows& rows,
 	const BranchedSigCache& cache
 ) {
-	uint64_t total_len = cache.total_length;
 	uint64_t dim = path.dimension();
 	uint64_t data_dim = path.data_dimension();
-	uint64_t len = path.length();
 
-	if (len <= 1) {
-		out[0] = static_cast<T>(1.);
-		std::memset(out + 1, 0, (total_len - 1) * sizeof(T));
-		return;
-	}
-
-	auto p0 = path[0];
-	auto p1 = path[1];
-	for (uint64_t d = 0; d < dim; ++d) {
-		increment[d] = p1[d] - p0[d];
-	}
-	if (!has_correction) {
-		linear_branched_sig_(increment, out, cache);
-	} else {
-		branched_correction_(
-			increment, local_log, correction, correction_len, data_dim, cache);
-		correction_horner_exp_(
-			local_log, out, correction_nodes, cache);
-	}
-
-	for (uint64_t seg = 1; seg < len - 1; ++seg) {
+	for (uint64_t seg = 0; seg < rows.steps; ++seg) {
 		auto seg_start = path[seg];
 		auto seg_end = path[seg + 1];
 
@@ -137,25 +117,35 @@ void branched_signature_with_buffers_(
 		}
 
 		if (!has_correction) {
-			if (cache.planar) {
+			if (seg == 0) {
+				linear_branched_sig_(increment, bsig, cache);
+			}
+			else if (cache.planar) {
 				linear_planar_log_(increment, local_log, horner_base, cache);
 				planar_branched_horner_step_(
-					out, local_log, horner_current, horner_next, cache);
+					bsig, local_log, horner_current, horner_next, cache);
 			}
 			else {
 				branched_horner_step_(
-					out, increment, horner_base, horner_current, horner_next, cache);
+					bsig, increment, horner_base, horner_current, horner_next, cache);
 			}
 		} else {
 			const T* seg_correction = correction + seg * correction_segment_stride;
 			branched_correction_(
 				increment, local_log, seg_correction,
 				correction_len, data_dim, cache);
-			correction_horner_exp_(
-				local_log, local_sig, correction_nodes, cache);
-			branched_horner_combine_step_(
-				out, local_sig, horner_base, horner_current, cache);
+			if (seg == 0) {
+				correction_horner_exp_(
+					local_log, bsig, correction_nodes, cache);
+			}
+			else {
+				correction_horner_exp_(
+					local_log, local_sig, correction_nodes, cache);
+				branched_horner_combine_step_(
+					bsig, local_sig, horner_base, horner_current, cache);
+			}
 		}
+		rows.store(bsig, out, seg);
 	}
 }
 
@@ -222,7 +212,8 @@ void branched_signature_(
 	const T* correction = nullptr,
 	uint64_t correction_len = 0,
 	uint64_t correction_batch_stride = 0,
-	uint64_t correction_segment_stride = 0
+	uint64_t correction_segment_stride = 0,
+	bool stream = false
 ) {
 	validate_signature_correction(correction, correction_len, dimension, max_nodes, lead_lag);
 	const bool has_correction = correction_len != 0;
@@ -231,33 +222,28 @@ void branched_signature_(
 	const auto& cache = *cache_ptr;
 	uint64_t total_len = cache.total_length;
 	uint64_t flat_path_length = length * dimension;
-	uint64_t out_stride = scalar_term ? total_len : total_len - 1;
+	const auto rows = SignatureRows::make(length, lead_lag, total_len, scalar_term, stream);
+	const uint64_t out_stride = rows.stride();
+	if (rows.steps == 0) {
+		std::fill_n(out, batch_size * out_stride, static_cast<T>(0.));
+		for (uint64_t b = 0; b < batch_size && scalar_term && !stream; ++b)
+			out[b * out_stride] = static_cast<T>(1.);
+		return;
+	}
 
 	auto compute_one = [&](const T* path_ptr, T* out_ptr,
 		BranchedSigForwardWorkspace_<T>& workspace,
 		const T* correction_ptr) {
 		Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
-		if (scalar_term) {
-			branched_signature_with_buffers_(path_obj, out_ptr,
-				workspace.increment.get(), workspace.local_log.get(),
-				workspace.local_sig.get(), workspace.horner_base.get(),
-				workspace.horner_current.get(),
-				workspace.horner_next.get(),
-				workspace.correction_nodes.get(),
-				correction_ptr, correction_len,
-				correction_segment_stride, has_correction, cache);
-		} else {
-			branched_signature_with_buffers_(path_obj, workspace.full_output.get(),
-				workspace.increment.get(), workspace.local_log.get(),
-				workspace.local_sig.get(), workspace.horner_base.get(),
-				workspace.horner_current.get(),
-				workspace.horner_next.get(),
-				workspace.correction_nodes.get(),
-				correction_ptr, correction_len,
-				correction_segment_stride, has_correction, cache);
-			std::memcpy(out_ptr, workspace.full_output.get() + 1,
-				(total_len - 1) * sizeof(T));
-		}
+		branched_signature_with_buffers_(path_obj, out_ptr,
+			rows.state(out_ptr, workspace.full_output.get()),
+			workspace.increment.get(), workspace.local_log.get(),
+			workspace.local_sig.get(), workspace.horner_base.get(),
+			workspace.horner_current.get(),
+			workspace.horner_next.get(),
+			workspace.correction_nodes.get(),
+			correction_ptr, correction_len,
+			correction_segment_stride, has_correction, rows, cache);
 	};
 
 	auto work_range = [&](uint64_t start, uint64_t end) {

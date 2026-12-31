@@ -15,6 +15,7 @@
 
 #include "common.h"
 #include "path_validation.h"
+#include "signature_rows.h"
 
 #include <algorithm>
 
@@ -445,6 +446,23 @@ CorrectionView extract_correction(nb::handle corr_obj, const PathView& path_data
     return cv;
 }
 
+Shape sig_shape(const PathView& path, uint64_t sig_len, bool stream) {
+    Shape shape = path.batch_shape;
+    if (stream) shape.push_back(SignatureRows::make(path.data_length, path.lead_lag, sig_len, true, true).count());
+    shape.push_back(sig_len);
+    return shape;
+}
+
+bool infer_stream(const PathView& path, const SigView& sig, const char* names_desc) {
+    const bool stream = sig.batch_shape.size() == path.batch_shape.size() + 1;
+    check_compatible(path.arr, sig.arr, path.batch_shape, sig.batch_shape, names_desc, !stream);
+    if (stream && sig.arr.shape != sig_shape(path, sig.arr.shape.back(), true)) {
+        throw nb::value_error((std::string(names_desc) +
+            " must have one signature per path or one per path segment").c_str());
+    }
+    return stream;
+}
+
 void check_compatible(const ArrayView& lhs, const ArrayView& rhs, const char* names_desc) {
     if (lhs.kind != rhs.kind) {
         throw nb::value_error((std::string(names_desc) + " must have the same array type (all numpy arrays or all torch tensors)").c_str());
@@ -516,8 +534,11 @@ int parse_method(nb::handle method_obj, bool allow_auto) {
     throw nb::value_error(allow_auto ? "method must be 'horner', 'ps', or 'auto'" : "method must be 'horner' or 'ps'");
 }
 
-std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree) {
+std::pair<int, uint64_t> parse_sig_method(nb::handle method_obj, nb::handle ps_split_obj, uint64_t degree, bool stream) {
     int code = parse_method(method_obj, true);
+    if (stream && code == 1) {
+        throw nb::value_error("stream=True is not supported with the 'ps' signature method");
+    }
     if (ps_split_obj.is_none()) {
         return {code, 0};
     }

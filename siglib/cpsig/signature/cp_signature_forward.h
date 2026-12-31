@@ -28,46 +28,35 @@ namespace cpsig {
 namespace HWY_NAMESPACE {
 
 template<std::floating_point T>
-void signature_correction_inplace_(
+void signature_correction_(
 	const Path<T>& path,
 	T* out,
 	uint64_t degree,
 	const T* correction,
 	uint64_t correction_len,
 	uint64_t segment_stride,
-	uint64_t sig_len,
+	const SignatureRows& rows,
 	const uint64_t* level_index
 ) {
 	const uint64_t data_dimension = path.data_dimension();
 	const uint64_t dimension = path.dimension();
 
-	auto local_log_uptr = std::make_unique<T[]>(sig_len);
-	auto local_sig_uptr = std::make_unique<T[]>(sig_len);
-	T* local_log = local_log_uptr.get();
-	T* local_sig = local_sig_uptr.get();
+	auto buffer = std::make_unique<T[]>((2 + rows.skip) * rows.size);
+	T* local_log = buffer.get();
+	T* local_sig = local_log + rows.size;
+	T* sig = rows.state(out, local_sig + rows.size);
 
-	Point<T> prev_pt(path.begin());
-	Point<T> next_pt(path.begin());
-	++next_pt;
-
-	apply_segment_correction_(local_log, correction, correction_len, data_dimension, dimension, degree, level_index);
-	write_segment_displacement_(prev_pt, next_pt, local_log, dimension);
-	tensor_exp_<T>(local_log, out, dimension, degree);
-
-	if (path.length() == 2)
-		return;
-
-	++prev_pt;
-	++next_pt;
-	Point<T> last_pt(path.end());
-	uint64_t step = 1;
-
-	for (; next_pt != last_pt; ++prev_pt, ++next_pt, ++step) {
-		const T* seg_corr = correction == nullptr ? nullptr : correction + step * segment_stride;
-		apply_segment_correction_(local_log, seg_corr, correction_len, data_dimension, dimension, degree, level_index);
-		write_segment_displacement_(prev_pt, next_pt, local_log, dimension);
-		tensor_exp_<T>(local_log, local_sig, dimension, degree);
-		sig_combine_inplace_(out, local_sig, degree, level_index);
+	for (uint64_t step = 0; step < rows.steps; ++step) {
+		apply_segment_correction_(local_log, correction + step * segment_stride, correction_len, data_dimension, dimension, degree, level_index);
+		write_segment_displacement_(path[step], path[step + 1], local_log, dimension);
+		if (step == 0) {
+			tensor_exp_<T>(local_log, sig, dimension, degree);
+		}
+		else {
+			tensor_exp_<T>(local_log, local_sig, dimension, degree);
+			sig_combine_inplace_(sig, local_sig, degree, level_index);
+		}
+		rows.store(sig, out, step);
 	}
 }
 
@@ -297,12 +286,13 @@ void signature_horner_single_m4_transposed_(const T* path_ptr, T* out, uint64_t 
 	transposed_fwd_unpack_<T, D>(S4, s4_t, d3, d);
 }
 
+// With stream=true, out receives the signature after every segment, as consecutive rows.
 template<std::floating_point T, uint64_t D>
-void signature_horner_single_path_(const Path<T>& path, T* out, uint64_t degree, bool scalar_term) {
+void signature_horner_single_path_(const Path<T>& path, T* out, uint64_t degree, bool scalar_term, bool stream = false) {
 	const uint64_t d = D ? D : path.dimension();
 	const bool is_raw = !path.time_aug() && !path.lead_lag();
 	if constexpr (full_vec_lanes<T> > 1) {
-		if (is_raw && path.length() >= 8 && d >= 2 && d <= 16) {
+		if (!stream && is_raw && path.length() >= 8 && d >= 2 && d <= 16) {
 			if (degree == 3) { signature_horner_single_m3_transposed_<T, D>(path.data(), out, d, path.length(), scalar_term); return; }
 			if (degree == 4) { signature_horner_single_m4_transposed_<T, D>(path.data(), out, d, path.length(), scalar_term); return; }
 		}
@@ -313,7 +303,7 @@ void signature_horner_single_path_(const Path<T>& path, T* out, uint64_t degree,
 	populate_level_index(level_index, d, degree + 2);
 	SmallByteBuf<T, 2048> z_buf(d);
 	T* z = z_buf.data();
-	T* const S = out + (scalar_term ? 1 : 0);
+	T* S = out + (scalar_term ? 1 : 0);
 
 	if (is_raw) {
 		if (scalar_term) out[0] = static_cast<T>(1);
@@ -352,7 +342,14 @@ void signature_horner_single_path_(const Path<T>& path, T* out, uint64_t degree,
 
 	SmallByteBuf<T, 16384> horner_work(degree >= 5 ? (level_index[degree] - level_index[degree - 1]) : 0);
 
+	const uint64_t sig_size = level_off[degree + 1];
 	auto apply_step = [&]() HWY_ATTR {
+		if (stream) {
+			T* const next = S + sig_size + (scalar_term ? 1 : 0);
+			std::memcpy(next, S, sig_size * sizeof(T));
+			if (scalar_term) next[-1] = static_cast<T>(1);
+			S = next;
+		}
 		if (degree == 2) step_fwd_m2_single_<T, D>(S, z, d);
 		else if (degree <= 4) dfs_fwd_<ScalarDfsOps_<T, D>, T, D>(S, z, d, degree, level_off, recip, 1, 0, u_root);
 		else signature_horner_step_iterative_<T, D>(S, z, d, degree, level_off, horner_work.data(), recip);
@@ -379,14 +376,14 @@ void signature_horner_single_path_(const Path<T>& path, T* out, uint64_t degree,
 
 template<typename T, uint64_t D>
 struct CallSignatureHornerOp_ {
-	static FORCE_INLINE void run(const Path<T>& path, T* out, uint64_t degree, bool scalar_term) {
-		signature_horner_single_path_<T, D>(path, out, degree, scalar_term);
+	static FORCE_INLINE void run(const Path<T>& path, T* out, uint64_t degree, bool scalar_term, bool stream) {
+		signature_horner_single_path_<T, D>(path, out, degree, scalar_term, stream);
 	}
 };
 
 template<std::floating_point T>
-void call_signature_horner_(const Path<T>& path, T* out, uint64_t degree, bool scalar_term = true) {
-	dispatch_dim_<CallSignatureHornerOp_, T>(path.dimension(), path, out, degree, scalar_term);
+void call_signature_horner_(const Path<T>& path, T* out, uint64_t degree, bool scalar_term = true, bool stream = false) {
+	dispatch_dim_<CallSignatureHornerOp_, T>(path.dimension(), path, out, degree, scalar_term, stream);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////
@@ -555,11 +552,28 @@ void step_fwd_m4_lanes_block_(
 	}
 }
 
+// out[lane * stride + word] = src[word].v[lane]
+template<std::floating_point T, class Tag>
+FORCE_INLINE void unpack_lanes_(const LaneVec<T, Tag>* src, T* out, uint64_t stride, uint64_t words, uint64_t valid_lanes) {
+	constexpr uint64_t L = hn::MaxLanes(Tag());
+	const Tag desc;
+	uint64_t word = 0;
+	for (; word + L <= words; word += L) {
+		LaneVec<T, Tag> block[L];
+		for (uint64_t i = 0; i < L; ++i) hn::Store(hn::Load(desc, src[word + i].v), desc, block[i].v);
+		transpose_lanes_<T, Tag>(block);
+		for (uint64_t lane = 0; lane < valid_lanes; ++lane)
+			hn::StoreU(hn::Load(desc, block[lane].v), desc, out + lane * stride + word);
+	}
+	for (uint64_t lane = 0; lane < valid_lanes; ++lane)
+		for (uint64_t k = word; k < words; ++k) out[lane * stride + k] = src[k].v[lane];
+}
+
 template<std::floating_point T, uint64_t D, class Tag = FullSimd<T>>
 void signature_horner_lanes_group_(
 	const T* path_group, T* out_group, uint64_t valid_lanes,
 	uint64_t dimension, uint64_t aug_dim, uint64_t length, uint64_t aug_length,
-	uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term,
+	uint64_t degree, bool time_aug, bool lead_lag, T end_time, const SignatureRows& rows,
 	const uint64_t* level_index, const T* recip
 ) {
 	constexpr uint64_t L = hn::MaxLanes(Tag()), T_BLK_MAX = 16;
@@ -567,7 +581,6 @@ void signature_horner_lanes_group_(
 	const uint64_t d = D ? D : aug_dim;
 	const uint64_t flat_path_length = dimension * length;
 	const uint64_t sig_len = level_index[degree + 1];
-	const uint64_t stride = scalar_term ? sig_len : sig_len - 1;
 	// Block S4 across 4 steps for d=5..7 (fits in L1D) and 8 steps for d<=4 or d>=8.
 	const uint64_t T_BLK = (degree == 4) ? ((d >= 5 && d <= 7) ? 4 : 8) : T_BLK_MAX;
 
@@ -586,8 +599,12 @@ void signature_horner_lanes_group_(
 			hn::Store(hn::Set(desc, recip[r + 1]), desc, u_root[r].v);
 	}
 
+	auto write_row = [&](uint64_t step) HWY_ATTR {
+		unpack_lanes_<T, Tag>(sig + rows.skip, out_group + rows.offset(step), rows.stride(), rows.width(), valid_lanes);
+	};
+	uint64_t step = 0;
 	auto run_block = [&](uint64_t count) HWY_ATTR {
-		if (degree == 4) {
+		if (degree == 4 && !rows.stream) {
 			step_fwd_m4_lanes_block_<T, D, Tag>(sig, z_block, count, d, u3_buf.data());
 			return;
 		}
@@ -595,7 +612,9 @@ void signature_horner_lanes_group_(
 			const LaneVec<T, Tag>* zv = z_block + s * d;
 			if (degree == 2) step_fwd_m2_lanes_<T, D, Tag>(sig, zv, d);
 			else if (degree == 3) step_fwd_m3_lanes_<T, D, Tag>(sig, zv, d);
+			else if (degree == 4) step_fwd_m4_lanes_block_<T, D, Tag>(sig, zv, 1, d, u3_buf.data());
 			else dfs_fwd_<LaneDfsOps_<T, D, Tag>, T, D>(sig, zv, d, degree, level_index, recip, 1, 0, u_root);
+			if (rows.stream) write_row(step++);
 		}
 	};
 
@@ -655,12 +674,7 @@ void signature_horner_lanes_group_(
 		}
 	}
 
-	const uint64_t start_word = scalar_term ? 0 : 1;
-	for (uint64_t lane = 0; lane < valid_lanes; ++lane) {
-		T* const result = out_group + lane * stride;
-		for (uint64_t word = 0; word < stride; ++word)
-			result[word] = sig[word + start_word].v[lane];
-	}
+	if (!rows.stream) write_row(rows.steps - 1);
 }
 
 template<class Tag>
@@ -670,14 +684,12 @@ struct SignatureHornerLanesDispatch_ {
 		static void run(
 			const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t aug_dim,
 			uint64_t length, uint64_t aug_length, uint64_t degree, bool time_aug, bool lead_lag,
-			T end_time, bool scalar_term, int n_jobs
+			T end_time, const SignatureRows& rows, int n_jobs
 		) {
 			constexpr uint64_t L = hn::MaxLanes(Tag());
 			const uint64_t d = D ? D : aug_dim, flat_path_length = dimension * length;
 			uint64_t level_index[18];
 			populate_level_index(level_index, d, degree + 2);
-			const uint64_t sig_len = level_index[degree + 1];
-			const uint64_t stride = scalar_term ? sig_len : sig_len - 1;
 			T recip[17];
 			for (uint64_t level = 1; level <= degree; ++level) recip[level] = static_cast<T>(1) / static_cast<T>(level);
 
@@ -686,10 +698,10 @@ struct SignatureHornerLanesDispatch_ {
 				const uint64_t group_start = static_cast<uint64_t>(path_group - path) / flat_path_length;
 				const uint64_t valid_lanes = std::min<uint64_t>(L, batch_size - group_start);
 				signature_horner_lanes_group_<T, D, Tag>(path_group, out_group, valid_lanes, dimension, aug_dim,
-					length, aug_length, degree, time_aug, lead_lag, end_time, scalar_term, level_index, recip);
+					length, aug_length, degree, time_aug, lead_lag, end_time, rows, level_index, recip);
 			};
 			multi_threaded_batch(group_func, group_count, n_jobs,
-				make_batch(path, flat_path_length * L), make_batch(out, stride * L));
+				make_batch(path, flat_path_length * L), make_batch(out, rows.stride() * L));
 		}
 	};
 };
@@ -698,34 +710,34 @@ template<class Tag, std::floating_point T>
 bool try_signature_horner_lanes_(
 	const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t aug_dim,
 	uint64_t length, uint64_t aug_length, uint64_t degree, bool time_aug, bool lead_lag,
-	T end_time, bool scalar_term, int n_jobs, uint64_t full_len, uint64_t flat_path_length, uint64_t stride
+	T end_time, const SignatureRows& rows, int n_jobs, uint64_t flat_path_length
 ) {
 	constexpr uint64_t L = hn::MaxLanes(Tag());
 	if constexpr (L > 1) {
 		const uint64_t min_batch = std::max<uint64_t>(2, L / 2);
 		const int max_threads = std::max(1, n_jobs > 0 ? n_jobs : static_cast<int>(get_max_threads()) + 1 + n_jobs);
 		const uint64_t group_count = (batch_size + L - 1) / L;
-		const bool single_transposed = !time_aug && !lead_lag && (degree == 3 || degree == 4) && aug_length >= 8;
+		const bool single_transposed = !rows.stream && !time_aug && !lead_lag && (degree == 3 || degree == 4) && aug_length >= 8;
 		const bool enough_groups = max_threads == 1
 			|| group_count >= static_cast<uint64_t>(max_threads)
 			|| (aug_dim <= 3 && group_count >= 4)
 			|| (!single_transposed && aug_dim <= 6 && group_count >= 2);
-		const bool fits_cache = full_len <= (1ULL << 20) / (L * sizeof(T));
+		const bool fits_cache = rows.size <= (1ULL << 20) / (L * sizeof(T));
 		if (degree >= 2 && degree <= 16 && aug_length >= 4 && aug_dim >= 2
 			&& batch_size >= min_batch && fits_cache && enough_groups) {
 			const uint64_t rem = batch_size % L;
 			if (rem > 0 && rem < min_batch && max_threads == 1) {
 				const uint64_t main_batch = batch_size - rem;
 				dispatch_dim_<SignatureHornerLanesDispatch_<Tag>::template Op, T>(aug_dim, path, out, main_batch,
-					dimension, aug_dim, length, aug_length, degree, time_aug, lead_lag, end_time, scalar_term, 1);
+					dimension, aug_dim, length, aug_length, degree, time_aug, lead_lag, end_time, rows, 1);
 				for (uint64_t b = main_batch; b < batch_size; ++b) {
 					Path<T> path_obj(path + b * flat_path_length, dimension, length, time_aug, lead_lag, end_time);
-					call_signature_horner_<T>(path_obj, out + b * stride, degree, scalar_term);
+					call_signature_horner_<T>(path_obj, out + b * rows.stride(), degree, rows.skip == 0, rows.stream);
 				}
 				return true;
 			}
 			dispatch_dim_<SignatureHornerLanesDispatch_<Tag>::template Op, T>(aug_dim, path, out, batch_size,
-				dimension, aug_dim, length, aug_length, degree, time_aug, lead_lag, end_time, scalar_term, n_jobs);
+				dimension, aug_dim, length, aug_length, degree, time_aug, lead_lag, end_time, rows, n_jobs);
 			return true;
 		}
 	}
@@ -750,11 +762,13 @@ void signature_(
 	uint64_t correction_batch_stride = 0,
 	uint64_t correction_segment_stride = 0,
 	int method = 0,
-	uint64_t ps_split = 0
+	uint64_t ps_split = 0,
+	bool stream = false
 )
 {
 	if (dimension == 0) throw std::invalid_argument("signature received path of dimension 0");
 	validate_signature_correction(correction, correction_len, dimension, degree, lead_lag);
+	method = signature_method::select_stream(method, stream);
 	if (select_forward_prefix_suffix<T>(method, ps_split, batch_size, dimension, length, degree,
 		time_aug, lead_lag, correction_len, n_jobs)) {
 		if (correction_len) {
@@ -769,9 +783,11 @@ void signature_(
 	Path<T> dummy_path_obj(nullptr, dimension, length, time_aug, lead_lag, end_time); //Work with path_obj to capture time_aug, lead_lag transformations
 
 	const uint64_t full_len = ::sig_length(dummy_path_obj.dimension(), degree);
-	const uint64_t stride = scalar_term ? full_len : full_len - 1;
+	const uint64_t aug_length = dummy_path_obj.length();
+	const auto rows = SignatureRows::make(length, lead_lag, full_len, scalar_term, stream);
+	const uint64_t stride = rows.stride();
 
-	if (dummy_path_obj.length() <= 1) {
+	if (rows.steps == 0) {
 		T* const out_end = out + stride * batch_size;
 		std::fill(out, out_end, static_cast<T>(0.));
 		if (scalar_term) {
@@ -782,27 +798,27 @@ void signature_(
 		return;
 	}
 	if (degree == 0) {
-		if (scalar_term) {
-			std::fill(out, out + batch_size, static_cast<T>(1.));
-		}
-		// stride == 0 when !scalar_term && degree == 0, nothing to write
+		// stride == 0 without the scalar term, nothing to write
+		std::fill_n(out, batch_size * stride, static_cast<T>(1.));
 		return;
 	}
 
 	//General case and degree = 1 case
 	const uint64_t flat_path_length = dimension * length;
 	const uint64_t aug_dim = dummy_path_obj.dimension();
-	const uint64_t aug_length = dummy_path_obj.length();
 	const bool has_correction = correction_len != 0;
-	if (aug_dim == 1 && !has_correction) {
+	if (!has_correction && (degree == 1 || aug_dim == 1)) {
+		// The signature depends only on the endpoints.
 		auto sig_func = [&](const T* path_ptr, T* out_ptr) {
-			const T increment = path_ptr[length - 1] - path_ptr[0];
-			T value = static_cast<T>(1);
-			if (scalar_term)
-				*(out_ptr++) = value;
-			for (uint64_t level = 1; level <= degree; ++level) {
-				value *= increment / static_cast<T>(level);
-				*(out_ptr++) = value;
+			const Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
+			const Point<T> first_pt = path_obj[0];
+			for (uint64_t step = rows.first(); step < rows.steps; ++step) {
+				const Point<T> last_pt = path_obj[step + 1];
+				if (scalar_term) *(out_ptr++) = static_cast<T>(1);
+				for (uint64_t i = 0; i < aug_dim; ++i)
+					*(out_ptr++) = last_pt[i] - first_pt[i];
+				for (uint64_t level = 2; level <= degree; ++level, ++out_ptr)
+					*out_ptr = out_ptr[-1] * ((last_pt[0] - first_pt[0]) / static_cast<T>(level));
 			}
 		};
 		multi_threaded_batch(sig_func, batch_size, n_jobs,
@@ -814,12 +830,12 @@ void signature_(
 		if constexpr (full_vec_lanes<T> > vec_batch_lanes<T>) {
 			if (batch_size <= vec_batch_lanes<T> && try_signature_horner_lanes_<Simd<T>, T>(
 				path, out, batch_size, dimension, aug_dim, length, aug_length, degree,
-				time_aug, lead_lag, end_time, scalar_term, n_jobs, full_len, flat_path_length, stride))
+				time_aug, lead_lag, end_time, rows, n_jobs, flat_path_length))
 				return;
 		}
 		if (try_signature_horner_lanes_<FullSimd<T>, T>(
 			path, out, batch_size, dimension, aug_dim, length, aug_length, degree,
-			time_aug, lead_lag, end_time, scalar_term, n_jobs, full_len, flat_path_length, stride))
+			time_aug, lead_lag, end_time, rows, n_jobs, flat_path_length))
 			return;
 	}
 
@@ -828,78 +844,34 @@ void signature_(
 		uint64_t* level_index = level_index_uptr.get();
 		populate_level_index(level_index, aug_dim, degree + 2);
 
-		if (scalar_term) {
-			auto sig_func = [&](const T* path_ptr, const T* corr_ptr, T* out_ptr) {
-				Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
-				signature_correction_inplace_(
-					path_obj, out_ptr, degree, corr_ptr, correction_len,
-					correction_segment_stride, full_len, level_index);
-			};
+		auto sig_func = [&](const T* path_ptr, const T* corr_ptr, T* out_ptr) {
+			Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
+			signature_correction_(path_obj, out_ptr, degree, corr_ptr, correction_len,
+				correction_segment_stride, rows, level_index);
+		};
 
-			multi_threaded_batch(sig_func, batch_size, n_jobs,
-				make_batch(path, flat_path_length),
-				make_batch(correction, correction_batch_stride),
-				make_batch(out, full_len));
-		}
-		else {
-			auto sig_func = [&](const T* path_ptr, const T* corr_ptr, T* out_ptr) {
-				std::vector<T> buf(full_len);
-				Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
-				signature_correction_inplace_(
-					path_obj, buf.data(), degree, corr_ptr, correction_len,
-					correction_segment_stride, full_len, level_index);
-				std::memcpy(out_ptr, buf.data() + 1, (full_len - 1) * sizeof(T));
-			};
-
-			multi_threaded_batch(sig_func, batch_size, n_jobs,
-				make_batch(path, flat_path_length),
-				make_batch(correction, correction_batch_stride),
-				make_batch(out, stride));
-		}
+		multi_threaded_batch(sig_func, batch_size, n_jobs,
+			make_batch(path, flat_path_length),
+			make_batch(correction, correction_batch_stride),
+			make_batch(out, stride));
 		return;
 	}
 
-	if (scalar_term) {
-		auto sig_func = [&](const T* path_ptr, T* out_ptr) {
-			Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
-			if (degree == 1) {
-				Point<T> first_pt = path_obj.begin();
-				Point<T> last_pt = --path_obj.end();
-				out_ptr[0] = 1.;
-				for (uint64_t i = 0; i < aug_dim; ++i)
-					out_ptr[i + 1] = last_pt[i] - first_pt[i];
-			}
-			else {
-				call_signature_horner_<T>(path_obj, out_ptr, degree, true);
-			}
-		};
+	auto sig_func = [&](const T* path_ptr, T* out_ptr) {
+		Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
+		if (stream || scalar_term || n_jobs == 1 || batch_size == 1) {
+			call_signature_horner_<T>(path_obj, out_ptr, degree, scalar_term, stream);
+		}
+		else {
+			// A local buffer keeps parallel workers' repeated updates in cache.
+			std::vector<T> buf(full_len);
+			call_signature_horner_<T>(path_obj, buf.data(), degree, true);
+			std::memcpy(out_ptr, buf.data() + 1, (full_len - 1) * sizeof(T));
+		}
+	};
 
-		multi_threaded_batch(sig_func, batch_size, n_jobs,
-			make_batch(path, flat_path_length), make_batch(out, full_len));
-	} else {
-		auto sig_func = [&](const T* path_ptr, T* out_ptr) {
-			Path<T> path_obj(path_ptr, dimension, length, time_aug, lead_lag, end_time);
-			if (degree == 1) {
-				Point<T> first_pt = path_obj.begin();
-				Point<T> last_pt = --path_obj.end();
-				for (uint64_t i = 0; i < aug_dim; ++i)
-					out_ptr[i] = last_pt[i] - first_pt[i];
-			}
-			else if (n_jobs == 1 || batch_size == 1) {
-				call_signature_horner_<T>(path_obj, out_ptr, degree, false);
-			}
-			else {
-				// A local buffer keeps parallel workers' repeated updates in cache.
-				std::vector<T> buf(full_len);
-				call_signature_horner_<T>(path_obj, buf.data(), degree, true);
-				std::memcpy(out_ptr, buf.data() + 1, (full_len - 1) * sizeof(T));
-			}
-		};
-
-		multi_threaded_batch(sig_func, batch_size, n_jobs,
-			make_batch(path, flat_path_length), make_batch(out, stride));
-	}
-	return;
+	multi_threaded_batch(sig_func, batch_size, n_jobs,
+		make_batch(path, flat_path_length), make_batch(out, stride));
 }
 
 }  // namespace HWY_NAMESPACE

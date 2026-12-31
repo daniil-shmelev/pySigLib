@@ -177,6 +177,7 @@ def branched_log_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term: bool = False,
+        stream: bool = False,
         method: Optional[int] = None,
         correction = None,
         n_jobs: int = 1,
@@ -204,6 +205,9 @@ def branched_log_sig(
     :type planar: bool
     :param scalar_term: If True, include the leading scalar coefficient, which is zero.
     :type scalar_term: bool
+    :param stream: If True, returns the branched log signature of every prefix of the path, as in :func:`sig`, with shape
+        ``(*batch_shape, length - 1, blogsig_len)``.
+    :type stream: bool
     :param method: Method to use. Method 0 returns the expanded branched log
         signature. Methods 1, 2, and 3 return compressed MKW coordinates and
         require ``planar=True``. Method 3 uses direct sequential BCH updates
@@ -248,6 +252,7 @@ def branched_log_sig(
         if n_jobs = -2, all threads but one are used.
     :type n_jobs: int
     :return: The branched log signature or batch of branched log signatures.
+        With ``stream=True``, one branched log signature per segment.
     :rtype: numpy.ndarray | torch.Tensor
 
     Example usage:
@@ -299,11 +304,11 @@ def branched_log_sig(
             path = transform_path(
                 path, time_aug=time_aug, lead_lag=lead_lag,
                 end_time=end_time, n_jobs=n_jobs)
-        return _pysiglib.branched_log_sig_from_path(path, degree, n_jobs)
+        return _pysiglib.branched_log_sig_from_path(path, degree, stream, n_jobs)
 
     bsig = branched_sig(
         path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        planar=planar, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs)
+        planar=planar, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs)
     dimension = path.shape[-1]
     return branched_sig_to_log_sig(
         bsig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag,

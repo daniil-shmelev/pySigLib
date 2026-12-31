@@ -87,17 +87,18 @@ def branched_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term: bool = False,
+        stream: bool = False,
         correction=None,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
     if not isinstance(path, torch.Tensor) or (correction is not None and not isinstance(correction, torch.Tensor)):
         return branched_sig_forward(
-            path, degree, scalar_term=scalar_term, n_jobs=n_jobs,
+            path, degree, scalar_term=scalar_term, stream=stream, n_jobs=n_jobs,
             time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
             planar=planar, correction=correction)
     _reject_forward_ad("branched_sig")
     op = _select_op(ops.branched_sig_op, ops.EagerBranchedSig, path, correction=correction)
-    return op(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, n_jobs)
+    return op(path, correction, degree, time_aug, lead_lag, end_time, planar, scalar_term, stream, n_jobs)
 
 
 branched_sig.__doc__ = branched_sig_forward.__doc__
@@ -160,6 +161,7 @@ def branched_log_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term: bool = False,
+        stream: bool = False,
         method: Optional[int] = None,
         correction=None,
         n_jobs: int = 1,
@@ -169,17 +171,17 @@ def branched_log_sig(
         if not isinstance(path, torch.Tensor) or _has_non_empty_correction(correction):
             return branched_log_sig_forward(
                 path, degree, time_aug=time_aug, lead_lag=lead_lag,
-                end_time=end_time, planar=planar, scalar_term=scalar_term,
+                end_time=end_time, planar=planar, scalar_term=scalar_term, stream=stream,
                 method=method, correction=correction, n_jobs=n_jobs)
         _reject_forward_ad("branched_log_sig")
         transformed = transform_path(
             path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
         ) if (time_aug or lead_lag) else path
         op = _select_op(ops.branched_log_sig_from_path_op, ops.EagerBranchedLogSigFromPath, transformed)
-        return op(transformed, degree, n_jobs)
+        return op(transformed, degree, stream, n_jobs)
     bsig = branched_sig(
         path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-        planar=planar, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs)
+        planar=planar, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs)
     dimension = int(path.shape[-1])
     return branched_sig_to_log_sig(
         bsig, dimension, degree, time_aug=time_aug, lead_lag=lead_lag,

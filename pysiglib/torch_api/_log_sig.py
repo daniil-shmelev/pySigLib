@@ -57,6 +57,7 @@ def log_sig(
         end_time: float = 1.,
         method: int = 1,
         scalar_term: bool = False,
+        stream: bool = False,
         correction=None,
         sig_method="auto",
         ps_split=None,
@@ -66,15 +67,15 @@ def log_sig(
         if not isinstance(path, torch.Tensor) or _has_non_empty_correction(correction):
             return log_sig_forward(
                 path, degree, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time,
-                method=method, scalar_term=scalar_term, correction=correction, n_jobs=n_jobs)
+                method=method, scalar_term=scalar_term, stream=stream, correction=correction, n_jobs=n_jobs)
         _reject_forward_ad("log_sig")
         transformed = transform_path(
             path, time_aug=time_aug, lead_lag=lead_lag, end_time=end_time, n_jobs=n_jobs,
         ) if (time_aug or lead_lag) else path
         op = _select_op(ops.log_sig_from_path_op, ops.EagerLogSigFromPath, transformed)
-        return op(transformed, degree, n_jobs)
+        return op(transformed, degree, stream, n_jobs)
 
-    sig_ = sig(path, degree, scalar_term=scalar_term, time_aug=time_aug, lead_lag=lead_lag,
+    sig_ = sig(path, degree, scalar_term=scalar_term, stream=stream, time_aug=time_aug, lead_lag=lead_lag,
                end_time=end_time, correction=correction, n_jobs=n_jobs,
                method=sig_method, ps_split=ps_split)
     dimension = int(path.shape[-1])

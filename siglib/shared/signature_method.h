@@ -23,6 +23,13 @@ namespace signature_method {
 
 enum Method { standard = 0, prefix_suffix = 1, automatic = 2 };
 
+// The prefix-suffix method only computes the full path, so a stream uses the standard method.
+inline int select_stream(int method, bool stream) {
+    if (stream && method == prefix_suffix)
+        throw std::invalid_argument("the prefix-suffix signature method cannot stream");
+    return stream ? standard : method;
+}
+
 inline uint64_t tensor_width(uint64_t dimension, uint64_t degree, uint64_t segments, uint64_t limit) {
     const uint64_t max_power = limit / dimension, max_half_power = limit / segments;
     uint64_t width = 1;

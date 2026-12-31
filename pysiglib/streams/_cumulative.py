@@ -38,6 +38,8 @@ from ._utils import (
     _flip_time,
     _last_time_step,
     _copy_sig,
+    _word_reversal,
+    _reorder,
 )
 
 
@@ -122,17 +124,17 @@ class _CumulativeStream:
 
     @property
     def size(self) -> int:
-        """Number of time-steps currently in the stream."""
+        """Number of checkpoints currently in the stream."""
         return len(self._entries)
 
     @property
     def start_index(self) -> int:
-        """Absolute index of the first point in the stream."""
+        """Absolute index of the first checkpoint in the stream."""
         return self._start
 
     @property
     def end_index(self) -> int:
-        """Absolute index of the last point in the stream."""
+        """Absolute index of the last checkpoint in the stream."""
         return self._start + len(self._entries) - 1
 
     @property
@@ -146,9 +148,15 @@ class SigStream(_CumulativeStream):
     A stateful stream that maintains precomputed cumulative signatures over a growing
     path, supporting efficient push/pop operations and O(1) arbitrary interval queries.
 
-    Cumulative signatures ``S(0, t)`` and their inverses ``S(0, t)^{-1}`` are stored
-    for each point. Any interval signature is computed via Chen's identity:
-    ``S(a, b) = S(0, a)^{-1} * S(0, b)``.
+    The stream stores cumulative signatures ``S(0, t)`` at checkpoints. Any interval
+    signature is computed via Chen's identity: ``S(a, b) = S(0, a)^{-1} * S(0, b)``.
+    The inverse is computed when it is needed.
+
+    Each ``push`` stores one checkpoint. Each non-empty ``push_batch`` stores
+    its endpoint. If the stream is empty, it also stores the first point when
+    the batch contains more than one point. Query indices refer to these
+    checkpoints. For the signature of every prefix of a known path, use
+    :func:`sig` with ``stream=True``.
 
     Supports numpy arrays, torch tensors (with autograd via ``pysiglib.torch_api``),
     and JAX arrays (via ``pysiglib.jax_api``). Accepts a single path or a batch of
@@ -182,17 +190,20 @@ class SigStream(_CumulativeStream):
         import pysiglib
         import numpy as np
 
-        # Single path
+        # Single path, one checkpoint per point
         stream = pysiglib.SigStream(dimension=3, degree=4)
         path = np.random.randn(50, 3)
-        stream.push_batch(path)
-        s = stream.sig(10, 30)  # shape (sig_length,)
+        for point in path:
+            stream.push(point)
+        s = stream.sig(10, 30)  # signature of path[10:31], shape (sig_length,)
 
-        # Batch of 8 independent paths tracked in parallel
+        # Batch of 8 independent paths, one checkpoint per chunk of 10 points
         stream = pysiglib.SigStream(dimension=3, degree=4)
         paths = np.random.randn(8, 50, 3)
-        stream.push_batch(paths)
-        s = stream.sig(10, 30)  # shape (8, sig_length)
+        stream.push(paths[:, 0])
+        for i in range(0, 50, 10):
+            stream.push_batch(paths[:, max(i, 1):i + 10])
+        s = stream.sig(1, 3)  # signature of paths[:, 9:30], shape (8, sig_length)
     """
 
     def __init__(self, dimension: int, degree: int,
@@ -216,38 +227,38 @@ class SigStream(_CumulativeStream):
             s1, s2, dim, deg, n_jobs=n_jobs)
         self._sig_join_fn = lambda s, disp, dim, deg, prepend=False: raw_sig_join(
             s, disp, dim, deg, prepend=prepend, n_jobs=n_jobs)
-        self._inv_entries = []  # cumulative inverse sigs at each checkpoint
+        self._reversals = {}  # word reversal by array type, dtype and device
 
     def _init_first_point(self, batch, point):
-        identity = _make_identity_sig(self._sig_len, batch, point, self._scalar_term)
-        self._entries.append(identity)
-        self._inv_entries.append(identity)
+        self._entries.append(_make_identity_sig(self._sig_len, batch, point, self._scalar_term))
 
     def _push_displacement(self, displacement):
-        new_sig = self._sig_join_fn(
-            self._entries[-1], displacement, self._dimension, self._degree)
-        new_inv = self._sig_join_fn(
-            self._inv_entries[-1], -displacement, self._dimension, self._degree, prepend=True)
-        self._entries.append(new_sig)
-        self._inv_entries.append(new_inv)
+        self._entries.append(self._sig_join_fn(
+            self._entries[-1], displacement, self._dimension, self._degree))
 
     def _push_batch_path(self, batch_path):
-        batch_path_rev = _flip_time(batch_path)
         batch_sig = self._sig_fn(batch_path, self._degree)
-        new_cumulative = self._sig_combine_fn(
-            self._entries[-1], batch_sig, self._dimension, self._degree)
-        batch_sig_rev = self._sig_fn(batch_path_rev, self._degree)
-        new_inv = self._sig_combine_fn(
-            batch_sig_rev, self._inv_entries[-1], self._dimension, self._degree)
-        self._entries.append(new_cumulative)
-        self._inv_entries.append(new_inv)
+        self._entries.append(self._sig_combine_fn(
+            self._entries[-1], batch_sig, self._dimension, self._degree))
 
-    def _pop_front_extra(self):
-        self._inv_entries.pop(0)
+    def _inverse(self, i: int):
+        """Return the inverse of the cumulative signature at entry ``i``."""
+        s = self._entries[i]
+        is_torch = isinstance(s, torch.Tensor)
+        key = (s.dtype, s.device) if is_torch else None
+        if key not in self._reversals:
+            index, sign = _word_reversal(self._dimension, self._degree, self._scalar_term)
+            if is_torch:
+                # Normal tensors, so that autograd can use them after a query in inference mode.
+                with torch.inference_mode(False):
+                    index = torch.from_numpy(index).to(s.device)
+                    sign = torch.from_numpy(sign).to(s.device, s.dtype)
+            self._reversals[key] = index, sign
+        return _reorder(s, *self._reversals[key])
 
     def _interval_from_entries(self, si: int, ei: int):
         return self._sig_combine_fn(
-            self._inv_entries[si], self._entries[ei], self._dimension, self._degree)
+            self._inverse(si), self._entries[ei], self._dimension, self._degree)
 
     def push(self, point: Union[np.ndarray, torch.Tensor]) -> None:
         """
@@ -263,8 +274,9 @@ class SigStream(_CumulativeStream):
 
     def push_batch(self, points: Union[np.ndarray, torch.Tensor]) -> None:
         """
-        Append multiple points to the stream. Computes the batch signature in a
-        single batched call rather than per-point sequential joins.
+        Append multiple points to the stream and store one checkpoint, at the last
+        point. Computes the batch signature in a single batched call rather than
+        per-point sequential joins.
 
         :param points: Shape ``(..., n_points, dimension)``. The leading batch
             dimensions are either empty (single-path stream) or match the batch
@@ -281,12 +293,12 @@ class SigStream(_CumulativeStream):
         """
         Query the signature over an interval via Chen's identity.
 
-        :param start: Start index (absolute, inclusive).
+        :param start: Start checkpoint index (absolute, inclusive).
         :type start: int
-        :param end: End index (absolute, inclusive).
+        :param end: End checkpoint index (absolute, inclusive).
         :type end: int
-        :return: The signature of shape ``(..., sig_length)`` for the interval
-            ``path[start:end+1]``.
+        :return: The signature of shape ``(..., sig_length)`` of the path between
+            the two checkpoints.
         :rtype: numpy.ndarray | torch.Tensor
         """
         return super().sig(start, end)
@@ -304,7 +316,7 @@ class SigStream(_CumulativeStream):
 
     def sig_all(self) -> Union[np.ndarray, torch.Tensor]:
         """
-        Return the expanding (cumulative) signatures ``S(0, 0), S(0, 1), ..., S(0, t)``.
+        Return the cumulative signatures at all retained checkpoints.
 
         :return: Stacked signatures of shape ``(n, ..., sig_length)``.
         :rtype: numpy.ndarray | torch.Tensor
@@ -380,6 +392,28 @@ class BranchedSigStream(SigStream):
         super().__init__(dimension, degree, scalar_term=scalar_term, n_jobs=n_jobs,
                          _sig_join=join_fn, _sig_combine=combine_fn, _sig=sig_fn,
                          _sig_length=length_fn, _use_sig_method=False)
+        self._inv_entries = []  # cumulative inverse sigs at each checkpoint
+
+    def _init_first_point(self, batch, point):
+        super()._init_first_point(batch, point)
+        self._inv_entries.append(self._entries[0])
+
+    def _push_displacement(self, displacement):
+        super()._push_displacement(displacement)
+        self._inv_entries.append(self._sig_join_fn(
+            self._inv_entries[-1], -displacement, self._dimension, self._degree, prepend=True))
+
+    def _push_batch_path(self, batch_path):
+        super()._push_batch_path(batch_path)
+        batch_sig_rev = self._sig_fn(_flip_time(batch_path), self._degree)
+        self._inv_entries.append(self._sig_combine_fn(
+            batch_sig_rev, self._inv_entries[-1], self._dimension, self._degree))
+
+    def _pop_front_extra(self):
+        self._inv_entries.pop(0)
+
+    def _inverse(self, i: int):
+        return self._inv_entries[i]
 
 
 class BranchedLogSigStream(BranchedSigStream):
@@ -480,9 +514,15 @@ class LogSigStream(_CumulativeStream):
     A stateful stream that maintains precomputed cumulative log-signatures over a growing
     path, supporting efficient push/pop operations and O(1) arbitrary interval queries.
 
-    Cumulative log-signatures are stored for each point. Any interval log-signature
+    The stream stores cumulative log-signatures at checkpoints. Any interval log-signature
     is computed via BCH: ``L(a, b) = BCH(-L(0, a), L(0, b))``, since the inverse of a
     log-signature is its negation.
+
+    Each ``push`` stores one checkpoint. Each non-empty ``push_batch`` stores
+    its endpoint. If the stream is empty, it also stores the first point when
+    the batch contains more than one point. Query indices refer to these
+    checkpoints. For the log-signature of every prefix of a known path, use
+    :func:`log_sig` with ``stream=True``.
 
     Supports numpy arrays, torch tensors (with autograd via ``pysiglib.torch_api``),
     and JAX arrays (via ``pysiglib.jax_api``). Accepts a single path or a batch of
@@ -525,17 +565,20 @@ class LogSigStream(_CumulativeStream):
         pysiglib.prepare_log_sig(3, 4, method=2)
         pysiglib.prepare_log_sig(3, 4, method=3)
 
-        # Single path
+        # Single path, one checkpoint per point
         stream = pysiglib.LogSigStream(dimension=3, degree=4)
         path = np.random.randn(50, 3)
-        stream.push_batch(path)
-        ls = stream.sig(10, 30)  # shape (log_sig_length,)
+        for point in path:
+            stream.push(point)
+        ls = stream.sig(10, 30)  # log-signature of path[10:31], shape (log_sig_length,)
 
-        # Batch of 8 independent paths
+        # Batch of 8 independent paths, one checkpoint per chunk of 10 points
         stream = pysiglib.LogSigStream(dimension=3, degree=4)
         paths = np.random.randn(8, 50, 3)
-        stream.push_batch(paths)
-        ls = stream.sig(10, 30)  # shape (8, log_sig_length)
+        stream.push(paths[:, 0])
+        for i in range(0, 50, 10):
+            stream.push_batch(paths[:, max(i, 1):i + 10])
+        ls = stream.sig(1, 3)  # log-signature of paths[:, 9:30], shape (8, log_sig_length)
     """
 
     def __init__(self, dimension: int, degree: int,
@@ -593,8 +636,9 @@ class LogSigStream(_CumulativeStream):
 
     def push_batch(self, points: Union[np.ndarray, torch.Tensor]) -> None:
         """
-        Append multiple points to the stream. Computes the batch log-signature in a
-        single batched call rather than per-point sequential joins.
+        Append multiple points to the stream and store one checkpoint, at the last
+        point. Computes the batch log-signature in a single batched call rather than
+        per-point sequential joins.
 
         :param points: Shape ``(..., n_points, dimension)``.
         :type points: numpy.ndarray | torch.Tensor
@@ -609,12 +653,12 @@ class LogSigStream(_CumulativeStream):
         """
         Query the log-signature over an interval via BCH.
 
-        :param start: Start index (absolute, inclusive).
+        :param start: Start checkpoint index (absolute, inclusive).
         :type start: int
-        :param end: End index (absolute, inclusive).
+        :param end: End checkpoint index (absolute, inclusive).
         :type end: int
-        :return: The log-signature of shape ``(..., log_sig_length)`` for the
-            interval ``path[start:end+1]``.
+        :return: The log-signature of shape ``(..., log_sig_length)`` of the path
+            between the two checkpoints.
         :rtype: numpy.ndarray | torch.Tensor
         """
         return super().sig(start, end)
@@ -632,7 +676,7 @@ class LogSigStream(_CumulativeStream):
 
     def sig_all(self) -> Union[np.ndarray, torch.Tensor]:
         """
-        Return the expanding (cumulative) log-signatures.
+        Return the cumulative log-signatures at all retained checkpoints.
 
         :return: Stacked log-signatures of shape ``(n, ..., log_sig_length)``.
         :rtype: numpy.ndarray | torch.Tensor

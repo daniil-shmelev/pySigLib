@@ -153,3 +153,37 @@ def _copy_sig(s):
         # JAX arrays are immutable; returning the same reference is safe.
         return s
     return s.copy()
+
+
+def _word_reversal(dimension, degree, scalar_term):
+    """Return ``(index, sign)`` such that ``sig[..., index] * sign`` is the inverse signature.
+
+    The coefficient of the inverse at a word is the coefficient of the reversed word,
+    negated for words of odd length.
+    """
+    index, sign = [], []
+    offset = 0
+    for level in range(0 if scalar_term else 1, degree + 1):
+        size = dimension ** level
+        words = np.arange(size, dtype=np.int64)
+        reverse = np.zeros_like(words)
+        for _ in range(level):
+            words, letter = np.divmod(words, dimension)
+            reverse = reverse * dimension + letter
+        index.append(offset + reverse)
+        sign.append(np.full(size, -1 if level % 2 else 1, dtype=np.int8))
+        offset += size
+    if not index:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int8)
+    return np.concatenate(index), np.concatenate(sign)
+
+
+def _reorder(s, index, sign):
+    """Return ``s[..., index] * sign`` for a numpy, torch or JAX signature."""
+    if isinstance(s, torch.Tensor):
+        return torch.index_select(s, -1, index) * sign
+    if _is_jax(s):
+        return _jnp().take(s, index, axis=-1) * sign.astype(s.dtype)
+    out = np.take(s, index, axis=-1)
+    out *= sign
+    return out

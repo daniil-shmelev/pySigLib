@@ -31,6 +31,14 @@ def _has_non_empty_correction(correction):
     return np.asarray(correction).size != 0
 
 
+def _sig_shape(path, sig_len, stream, lead_lag=False):
+    # Match the bindings' sig_shape, which adds one row per segment of the transformed path.
+    if not stream:
+        return (*path.shape[:-2], sig_len)
+    rows = torch.sym_max(path.shape[-2] - 1, 0) * (2 if lead_lag else 1)
+    return (*path.shape[:-2], rows, sig_len)
+
+
 def _snapshot_correction(correction):
     if correction is None:
         return None

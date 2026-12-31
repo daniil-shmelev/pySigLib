@@ -1171,6 +1171,28 @@ def test_jax_ps_stream_forward_and_grad(kind, sig_method, split):
     np.testing.assert_allclose(gradient, reference_grad, rtol=2e-11, atol=2e-11)
 
 
+def test_jax_sig_stream_intervals():
+    path = jnp.asarray(np.random.default_rng(31).normal(scale=0.3, size=(2, 9, 2)))
+
+    def run(p):
+        stream = jax_api.SigStream(2, 3)
+        for i in range(p.shape[1]):
+            stream.push(p[:, i])
+        return stream.sig(3, 7)
+
+    direct = lambda p: jax_api.sig(p[:, 3:8], 3)
+    np.testing.assert_allclose(jax.jit(run)(path), direct(path), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(jax.grad(lambda p: (run(p) ** 2).sum())(path),
+                               jax.grad(lambda p: (direct(p) ** 2).sum())(path), rtol=1e-10, atol=1e-10)
+
+    # A query inside jit must leave the stream usable outside it.
+    stream = jax_api.SigStream(2, 3)
+    for i in range(path.shape[1]):
+        stream.push(path[:, i])
+    inside = jax.jit(lambda scale: scale * stream.sig(3, 7))(1.0)
+    np.testing.assert_allclose(stream.sig(3, 7), inside, rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.parametrize("kind", ["log_sig", "LogSigStream", "LogSigWindowStream"])
 def test_jax_bch_ignores_signature_options(kind):
     path = np.random.default_rng(31).normal(scale=0.05, size=(7, 2))

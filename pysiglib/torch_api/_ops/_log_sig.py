@@ -21,7 +21,7 @@ import torch
 
 from ...load_siglib import _pysiglib
 from ...basis.sig_length import sig_length, log_sig_length
-from .._common import _EagerFunction, _reject_forward_ad, _require_first_order
+from .._common import _EagerFunction, _reject_forward_ad, _require_first_order, _sig_shape
 
 
 # =========================================================================
@@ -114,10 +114,11 @@ class EagerSigToLogSig(_EagerFunction):
 def _log_sig_from_path_forward(
     path: torch.Tensor,
     degree: int,
+    stream: bool,
     n_jobs: int,
 ) -> torch.Tensor:
     _reject_forward_ad("log_sig")
-    return _pysiglib.log_sig_from_path(path, degree, n_jobs)
+    return _pysiglib.log_sig_from_path(path, degree, stream, n_jobs)
 
 
 log_sig_from_path_op = torch.library.custom_op(
@@ -125,10 +126,10 @@ log_sig_from_path_op = torch.library.custom_op(
 
 
 @log_sig_from_path_op.register_fake
-def _(path, degree, n_jobs):
+def _(path, degree, stream, n_jobs):
     _reject_forward_ad("log_sig")
     out_len = log_sig_length(int(path.shape[-1]), degree)
-    return path.new_empty((*path.shape[:-2], out_len))
+    return path.new_empty(_sig_shape(path, out_len, stream))
 
 
 def _log_sig_from_path_backprop(
@@ -150,7 +151,7 @@ def _(grad_output, path, degree, n_jobs):
 
 
 def _log_sig_from_path_setup_context(ctx, inputs, output):
-    path, degree, n_jobs = inputs
+    path, degree, _, n_jobs = inputs
     ctx.save_for_backward(path)
     ctx.degree = degree
     ctx.n_jobs = n_jobs
@@ -160,7 +161,7 @@ def _log_sig_from_path_backward(ctx, grad_output, backprop=log_sig_from_path_bac
     _require_first_order("log_sig")
     path, = ctx.saved_tensors
     grad = backprop(grad_output, path, ctx.degree, ctx.n_jobs)
-    return grad, None, None
+    return grad, None, None, None
 
 
 log_sig_from_path_op.register_autograd(_log_sig_from_path_backward, setup_context=_log_sig_from_path_setup_context)

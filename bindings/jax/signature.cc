@@ -14,6 +14,7 @@
  * ========================================================================= */
 
 #include "common.h"
+#include "signature_rows.h"
 
 #include <climits>
 
@@ -113,6 +114,7 @@ ffi::Error SigImpl(
     std::int64_t n_jobs,
     std::int32_t method,
     std::uint64_t ps_split,
+    bool keep_rows,
     ffi::AnyBuffer& path,
     ffi::AnyBuffer& correction,
     ffi::Result<ffi::AnyBuffer>& out
@@ -134,7 +136,8 @@ ffi::Error SigImpl(
         static_cast<std::uint64_t>(degree)
     );
     if (sig_len == 0) return InvalidArgument("signature length overflow");
-    if (auto msg = CheckSigOutputShape(out, spec, sig_len); !msg.empty())
+    const auto rows = SignatureRows::make(spec.length, lead_lag, sig_len, true, keep_rows).count();
+    if (auto msg = CheckSigOutputShape(out, spec, sig_len, rows); !msg.empty())
         return InvalidArgument(msg);
 
     return DispatchFloatDtype(BufferElementType(path), [&]<typename T>() -> ffi::Error {
@@ -148,7 +151,7 @@ ffi::Error SigImpl(
                 time_aug, lead_lag, static_cast<T>(end_time), true,
                 BufferData<T>(correction), corr_spec.len,
                 corr_spec.batch_stride, corr_spec.segment_stride,
-                method, ps_split
+                method, ps_split, keep_rows
             );
             return err_code ? NativeCallErrorCuda(SigCudaFns<T>::sig_name, err_code)
                             : ffi::Error::Success();
@@ -165,7 +168,7 @@ ffi::Error SigImpl(
                 static_cast<int>(n_jobs),
                 BufferData<T>(correction), corr_spec.len,
                 corr_spec.batch_stride, corr_spec.segment_stride,
-                method, ps_split
+                method, ps_split, keep_rows
             );
             return err_code ? NativeCallErrorCpu(SigCpuFns<T>::sig_name, err_code)
                             : ffi::Error::Success();
@@ -186,6 +189,7 @@ ffi::Error SigBackpropImpl(
     std::int64_t n_jobs,
     std::int32_t method,
     std::uint64_t ps_split,
+    bool keep_rows,
     ffi::AnyBuffer& path,
     ffi::AnyBuffer& sig,
     ffi::AnyBuffer& cotangent,
@@ -213,11 +217,12 @@ ffi::Error SigBackpropImpl(
         static_cast<std::uint64_t>(degree)
     );
     if (sig_len == 0) return InvalidArgument("signature length overflow");
+    const auto rows = SignatureRows::make(spec.length, lead_lag, sig_len, true, keep_rows).count();
     if (method != signature_method::prefix_suffix) {
-        if (auto msg = CheckSigOutputShape(sig, spec, sig_len); !msg.empty())
+        if (auto msg = CheckSigOutputShape(sig, spec, sig_len, rows); !msg.empty())
             return InvalidArgument(msg);
     }
-    if (auto msg = CheckSigOutputShape(cotangent, spec, sig_len); !msg.empty())
+    if (auto msg = CheckSigOutputShape(cotangent, spec, sig_len, rows); !msg.empty())
         return InvalidArgument(msg);
     if (auto msg = CheckGradOutputShape(out, spec); !msg.empty())
         return InvalidArgument(msg);
@@ -234,7 +239,7 @@ ffi::Error SigBackpropImpl(
                 time_aug, lead_lag, static_cast<T>(end_time), true,
                 BufferData<T>(correction), corr_spec.len,
                 corr_spec.batch_stride, corr_spec.segment_stride,
-                method, ps_split
+                method, ps_split, keep_rows
             );
             return err_code ? NativeCallErrorCuda(SigCudaFns<T>::backprop_name, err_code)
                             : ffi::Error::Success();
@@ -252,7 +257,7 @@ ffi::Error SigBackpropImpl(
                 static_cast<int>(n_jobs),
                 BufferData<T>(correction), corr_spec.len,
                 corr_spec.batch_stride, corr_spec.segment_stride,
-                method, ps_split
+                method, ps_split, keep_rows
             );
             return err_code ? NativeCallErrorCpu(SigCpuFns<T>::backprop_name, err_code)
                             : ffi::Error::Success();
@@ -761,23 +766,23 @@ ffi::Error TransformPathBackpropImpl(
 #ifdef PYSIGLIB_JAX_WITH_CPU
 ffi::Error SigCpu(
     std::int64_t degree, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split,
+    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return SigImpl<false>(
-        nullptr, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split,
+        nullptr, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, keep_rows,
         path, correction, out
     );
 }
 
 ffi::Error SigBackpropCpu(
     std::int64_t degree, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split,
+    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer sig, ffi::AnyBuffer cotangent,
     ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return SigBackpropImpl<false>(
-        nullptr, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split,
+        nullptr, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, keep_rows,
         path, sig, cotangent, correction, out
     );
 }
@@ -865,11 +870,11 @@ ffi::Error TransformPathBackpropCpu(
 ffi::Error SigCuda(
     cudaStream_t stream,
     std::int64_t degree, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split,
+    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return SigImpl<true>(
-        stream, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split,
+        stream, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, keep_rows,
         path, correction, out
     );
 }
@@ -877,12 +882,12 @@ ffi::Error SigCuda(
 ffi::Error SigBackpropCuda(
     cudaStream_t stream,
     std::int64_t degree, bool time_aug, bool lead_lag, double end_time,
-    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split,
+    std::int64_t n_jobs, std::int32_t method, std::uint64_t ps_split, bool keep_rows,
     ffi::AnyBuffer path, ffi::AnyBuffer sig, ffi::AnyBuffer cotangent,
     ffi::AnyBuffer correction, ffi::Result<ffi::AnyBuffer> out
 ) {
     return SigBackpropImpl<true>(
-        stream, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split,
+        stream, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, keep_rows,
         path, sig, cotangent, correction, out
     );
 }
@@ -990,6 +995,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("n_jobs")
         .Attr<std::int32_t>("method")
         .Attr<std::uint64_t>("ps_split")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
@@ -1006,6 +1012,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("n_jobs")
         .Attr<std::int32_t>("method")
         .Attr<std::uint64_t>("ps_split")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
@@ -1139,6 +1146,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("n_jobs")
         .Attr<std::int32_t>("method")
         .Attr<std::uint64_t>("ps_split")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
@@ -1156,6 +1164,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<std::int64_t>("n_jobs")
         .Attr<std::int32_t>("method")
         .Attr<std::uint64_t>("ps_split")
+        .Attr<bool>("stream")
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()

@@ -33,16 +33,16 @@ template void log_sig_combine_<double>(const double* log_sig1, const double* log
 		uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
 
 template void batch_log_sig_from_path_<float>(const float* path, float* out,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs);
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream);
 
 template void batch_log_sig_from_path_<double>(const double* path, double* out,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs);
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream);
 
 template void batch_log_sig_from_path_backprop_<float>(const float* d_out, float* d_path, const float* path,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs);
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream);
 
 template void batch_log_sig_from_path_backprop_<double>(const double* d_out, double* d_path, const double* path,
-		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs);
+		uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream);
 
 template void log_sig_combine_backprop_<float>(const float* d_out, float* d_ls1, float* d_ls2,
 		const float* ls1, const float* ls2, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);

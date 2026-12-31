@@ -156,31 +156,33 @@ void bind_log_sig(nb::module_& m) {
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("method") = 1, nb::arg("n_jobs") = 1);
 
-    m.def("log_sig_from_path", [](nb::object path, int64_t degree, int n_jobs) -> nb::object {
+    m.def("log_sig_from_path", [](nb::object path, int64_t degree, bool stream, int n_jobs) -> nb::object {
         uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
 
         PathView data = extract_path(path, false, false, 1.0, "path");
         uint64_t ls_len = checked_log_sig_length(data.data_dimension, deg);
 
-        Shape out_shape = data.batch_shape;
-        out_shape.push_back(ls_len);
-        ArrayView result = alloc_output(data.arr, out_shape);
+        ArrayView result = alloc_output(data.arr, sig_shape(data, ls_len, stream));
         if (data.batch_size == 0) {
             return result.owner;
         }
 
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(data.arr, n_jobs,
-                FnPair{::log_sig_from_path_f, ::log_sig_from_path_d}, cuda_api().log_sig_from_path,
+            if (data.arr.device == DeviceKind::CPU) {
+                return run_native(FnPair{::log_sig_from_path_f, ::log_sig_from_path_d}.get<T>(),
+                    data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_length,
+                    data.data_dimension, deg, n_jobs, stream);
+            }
+            return run_cuda_op(data.arr.torch_device, cuda_api().log_sig_from_path.get<T>(),
                 data.arr.cptr<T>(), result.mptr<T>(), data.batch_size, data.data_length, data.data_dimension,
-                deg);
+                deg, stream);
         });
         if (err) {
             throw_native_error("pysiglib.log_sig (method=3)", err, result.device);
         }
         return result.owner;
-    }, nb::arg("path"), nb::arg("degree"), nb::arg("n_jobs") = 1);
+    }, nb::arg("path"), nb::arg("degree"), nb::arg("stream") = false, nb::arg("n_jobs") = 1);
 
     m.def("log_sig_from_path_backprop", [](nb::object grad_output, nb::object path,
                                            int64_t degree, int n_jobs) -> nb::object {
@@ -190,7 +192,7 @@ void bind_log_sig(nb::module_& m) {
         PathView data = extract_path(path, false, false, 1.0, "path");
         uint64_t ls_len = checked_log_sig_length(data.data_dimension, deg);
         SigView derivs = extract_sig(grad_output, ls_len, "grad_output");
-        check_compatible(data.arr, derivs.arr, data.batch_shape, derivs.batch_shape, "path and grad_output");
+        const bool stream = infer_stream(data, derivs, "path and grad_output");
 
         Shape out_shape = data.batch_shape;
         out_shape.push_back(data.data_length);
@@ -201,11 +203,14 @@ void bind_log_sig(nb::module_& m) {
         }
 
         int err = dispatch_dtype(data.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(data.arr, n_jobs,
-                FnPair{::log_sig_from_path_backprop_f, ::log_sig_from_path_backprop_d},
-                cuda_api().log_sig_from_path_backprop,
+            if (data.arr.device == DeviceKind::CPU) {
+                return run_native(FnPair{::log_sig_from_path_backprop_f, ::log_sig_from_path_backprop_d}.get<T>(),
+                    derivs.arr.cptr<T>(), result.mptr<T>(), data.arr.cptr<T>(), data.batch_size,
+                    data.data_length, data.data_dimension, deg, n_jobs, stream);
+            }
+            return run_cuda_op(data.arr.torch_device, cuda_api().log_sig_from_path_backprop.get<T>(),
                 derivs.arr.cptr<T>(), result.mptr<T>(), data.arr.cptr<T>(), data.batch_size,
-                data.data_length, data.data_dimension, deg);
+                data.data_length, data.data_dimension, deg, stream);
         });
         if (err) {
             throw_native_error("pysiglib.log_sig_from_path_backprop", err, result.device);

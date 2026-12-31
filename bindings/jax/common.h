@@ -332,7 +332,7 @@ std::string GetCorrectionSpec(
 }
 
 template <typename BufferT>
-std::string CheckSigOutputShape(BufferT& out, const PathSpec& spec, std::uint64_t sig_len) {
+std::string CheckSigOutputShape(BufferT& out, const PathSpec& spec, std::uint64_t sig_len, std::uint64_t rows = 1) {
     const auto dims = BufferDims(out);
     if (dims.size() < 1) return "unexpected signature output shape";
 
@@ -344,7 +344,7 @@ std::string CheckSigOutputShape(BufferT& out, const PathSpec& spec, std::uint64_
     for (size_t i = 0; i < dims.size() - 1; ++i) {
         leading *= static_cast<std::uint64_t>(dims[i]);
     }
-    if (leading != spec.batch_size) {
+    if (leading != spec.batch_size * rows) {
         return "unexpected signature output shape";
     }
     return {};

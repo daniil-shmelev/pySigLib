@@ -51,19 +51,19 @@ from ._ffi import (
 )
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7, 8))
-def _sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split):
-    return sig_ffi_call(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split)
+@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7, 8, 9))
+def _sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream):
+    return sig_ffi_call(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream)
 
 
-def _sig_fwd(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split):
-    sig_ = _sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split)
+def _sig_fwd(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream):
+    sig_ = _sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream)
     return sig_, (path, sig_, correction)
 
 
-def _sig_bwd(degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, residual, cotangent):
+def _sig_bwd(degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream, residual, cotangent):
     path, sig_, correction = residual
-    grad = sig_backprop_ffi_call(path, sig_, cotangent, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split)
+    grad = sig_backprop_ffi_call(path, sig_, cotangent, correction, degree, time_aug, lead_lag, end_time, n_jobs, method, ps_split, stream)
     return grad, jnp.zeros_like(correction)
 
 
@@ -78,6 +78,7 @@ def sig(
     lead_lag: bool = False,
     end_time: float = 1.0,
     scalar_term: bool = False,
+    stream: bool = False,
     correction=None,
     method="auto",
     ps_split=None,
@@ -93,11 +94,12 @@ def sig(
     check_type(time_aug, "time_aug", bool)
     check_type(lead_lag, "lead_lag", bool)
     check_type(end_time, "end_time", float)
+    check_type(stream, "stream", bool)
     check_n_jobs(n_jobs)
-    method_code, ps_split = _check_sig_method(method, ps_split, degree)
+    method_code, ps_split = _check_sig_method(method, ps_split, degree, stream)
 
     correction = _prepare_correction_jax(correction, path, degree, lead_lag)
-    result = _sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method_code, ps_split)
+    result = _sig(path, correction, degree, time_aug, lead_lag, end_time, n_jobs, method_code, ps_split, stream)
     if not scalar_term:
         result = _strip_scalar(result)
     return result

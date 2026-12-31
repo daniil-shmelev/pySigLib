@@ -30,6 +30,7 @@
 #include "log_sig/cp_exp_signature.h"
 #include "signature_method.h"
 #include "path_validation.h"
+#include "signature_rows.h"
 #include "common/cp_path.h"
 #include "common/cp_small_buf.h"
 #include "common/macros.h"
@@ -63,6 +64,29 @@ struct alignas(hn::MaxLanes(Tag()) * sizeof(T)) LaneVec {
 	static constexpr uint64_t lanes = hn::MaxLanes(Tag());
 	T v[lanes];
 };
+
+// Transposes an L x L block of lanes in place.
+template<std::floating_point T, class Tag>
+FORCE_INLINE void transpose_lanes_(LaneVec<T, Tag>* rows) {
+	constexpr uint64_t L = hn::MaxLanes(Tag());
+#if !HWY_HAVE_SCALABLE
+	// Each perfect shuffle of the rows rotates the (row, lane) index bits by one.
+	const Tag desc;
+	hn::Vec<Tag> v[L], w[L];
+	for (uint64_t i = 0; i < L; ++i) v[i] = hn::Load(desc, rows[i].v);
+	for (uint64_t stage = 1; stage < L; stage *= 2) {
+		for (uint64_t i = 0; i < L / 2; ++i) {
+			w[2 * i] = hn::InterleaveWholeLower(desc, v[i], v[i + L / 2]);
+			w[2 * i + 1] = hn::InterleaveWholeUpper(desc, v[i], v[i + L / 2]);
+		}
+		for (uint64_t i = 0; i < L; ++i) v[i] = w[i];
+	}
+	for (uint64_t i = 0; i < L; ++i) hn::Store(v[i], desc, rows[i].v);
+#else
+	for (uint64_t i = 0; i < L; ++i)
+		for (uint64_t j = 0; j < i; ++j) std::swap(rows[i].v[j], rows[j].v[i]);
+#endif
+}
 
 template<template<typename, uint64_t> class Op, std::floating_point T, class... Args>
 FORCE_INLINE void dispatch_dim_(uint64_t dim, Args&&... args) {

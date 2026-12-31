@@ -19,10 +19,10 @@ template<std::floating_point T>
 void log_sig_combine_(const T* log_sig1, const T* log_sig2, T* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
 
 template<std::floating_point T>
-void batch_log_sig_from_path_(const T* path, T* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs);
+void batch_log_sig_from_path_(const T* path, T* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream);
 
 template<std::floating_point T>
-void batch_log_sig_from_path_backprop_(const T* d_out, T* d_path, const T* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs);
+void batch_log_sig_from_path_backprop_(const T* d_out, T* d_path, const T* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t degree, int n_jobs, bool stream);
 
 template<std::floating_point T>
 void log_sig_combine_backprop_(const T* d_out, T* d_ls1, T* d_ls2, const T* ls1, const T* ls2, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
@@ -40,7 +40,7 @@ template<std::floating_point T>
 void branched_sig_to_log_sig_backprop_(const T* bsig, const T* derivs, T* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, BranchedLogSigMethod method, int n_jobs, bool planar, bool scalar_term);
 
 template<std::floating_point T>
-void branched_log_sig_from_path_(const T* path, T* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+void branched_log_sig_from_path_(const T* path, T* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 template<std::floating_point T>
 void batch_branched_log_sig_join_(const T* logsig, const T* displacement, T* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
@@ -49,7 +49,7 @@ template<std::floating_point T>
 void batch_branched_log_sig_join_backprop_(const T* derivs, T* d_logsig, T* d_displacement, const T* logsig, const T* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
 
 template<std::floating_point T>
-void branched_log_sig_from_path_backprop_(const T* derivs, T* path_derivs, const T* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+void branched_log_sig_from_path_backprop_(const T* derivs, T* path_derivs, const T* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 template<std::floating_point T>
 void branched_sig_coef_(const T* path, T* out, const uint64_t* tree_data, uint64_t tree_data_len, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
@@ -85,7 +85,7 @@ template<std::floating_point T>
 void batch_branched_sig_kernel_backprop_(const T* gram, T* out, const T* derivs, const T* k_stack, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t depth, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs);
 
 template<std::floating_point T>
-void branched_signature_(const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, bool scalar_term, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
+void branched_signature_(const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, bool scalar_term, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, bool stream);
 
 template<std::floating_point T>
 void branched_sig_combine_(const T* bsig1, const T* bsig2, T* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool planar, bool scalar_term);
@@ -94,7 +94,7 @@ template<std::floating_point T>
 void branched_sig_combine_backprop_(const T* bsig1, const T* bsig2, const T* derivs, T* out1, T* out2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool planar, bool scalar_term);
 
 template<std::floating_point T>
-void branched_sig_backprop_(const T* path, T* out, const T* bsig_derivs, const T* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, bool scalar_term, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride);
+void branched_sig_backprop_(const T* path, T* out, const T* bsig_derivs, const T* bsig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t max_nodes, int n_jobs, bool time_aug, bool lead_lag, T end_time, bool planar, bool scalar_term, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, bool stream);
 
 template<std::floating_point T>
 void sig_to_log_sig_(const T* sig, T* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool time_aug, bool lead_lag, LogSigMethod method, bool scalar_term, int n_jobs);
@@ -160,7 +160,7 @@ template<std::floating_point T>
 void sig_kernel_paths_backprop_(const T* path1, const T* path2, const T* derivs, T* grad1, T* grad2, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, T kernel_param, int n_jobs);
 
 template<std::floating_point T>
-void signature_(const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, int method, uint64_t ps_split);
+void signature_(const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, int method, uint64_t ps_split, bool stream);
 
 template<std::floating_point T>
-void sig_backprop_(const T* path, T* out, const T* sig_derivs, const T* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, int method, uint64_t ps_split);
+void sig_backprop_(const T* path, T* out, const T* sig_derivs, const T* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, int method, uint64_t ps_split, bool stream);

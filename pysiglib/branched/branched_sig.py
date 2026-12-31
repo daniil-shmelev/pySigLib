@@ -126,6 +126,7 @@ def branched_sig(
         end_time: float = 1.0,
         planar: bool = False,
         scalar_term : bool = False,
+        stream : bool = False,
         correction = None,
         n_jobs: int = 1,
 ) -> Union[np.ndarray, torch.Tensor]:
@@ -156,6 +157,9 @@ def branched_sig(
     :param scalar_term: If True, the output includes the leading constant 1 at index 0
         (the empty-word term). If False (default), this leading element is stripped from the output.
     :type scalar_term: bool
+    :param stream: If True, returns the branched signature of every prefix of the path, as in :func:`sig`, with shape
+        ``(*batch_shape, length - 1, bsig_len)``.
+    :type stream: bool
     :param correction: Optional per-segment correction of level
         :math:`\\geq 2` added to the path increment on each path
         segment. The level-1 part of the local lift is the segment's
@@ -189,6 +193,7 @@ def branched_sig(
     :param n_jobs: Number of parallel threads for batch processing.
     :type n_jobs: int
     :return: Branched signature array of shape ``(bsig_len,)`` or ``(..., bsig_len)``.
+        With ``stream=True``, one branched signature per segment.
 
     Example usage:
     ----------------
@@ -222,7 +227,7 @@ def branched_sig(
         print(ito_bsig)
     """
     return _pysiglib.branched_sig(
-        path, degree, time_aug, lead_lag, end_time, planar, scalar_term, correction, n_jobs)
+        path, degree, time_aug, lead_lag, end_time, planar, scalar_term, stream, correction, n_jobs)
 
 
 def branched_sig_combine(
