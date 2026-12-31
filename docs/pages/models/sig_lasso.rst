@@ -162,8 +162,8 @@ Calibration precedes the first iteration. The additional ``stats_`` entries
 during restricted solves and searches, respectively. Both include resident data.
 By default ``history_`` is ``None``.
 
-With either option, ``sig_lasso_path`` stores ``alpha``, ``stats``, ``history`` and
-``termination_reason`` for every visited penalty in ``path_stats_``.
+With either option, each estimator returned by ``sig_lasso_path`` carries its own
+``alpha_``, ``stats_``, ``history_`` and ``termination_reason_``.
 
 Selecting the degree and penalty by cross-validation
 ----------------------------------------------------

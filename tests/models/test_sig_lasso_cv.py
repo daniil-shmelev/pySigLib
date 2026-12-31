@@ -33,15 +33,15 @@ def test_grid_diagnostics(history):
     penalties = [0.4, 0.1, 0.05]
     options = dict(count_bounds=not history, return_history=history)
     path = sig_lasso_path(x, y, 2, penalties, **options)
-    assert [step["alpha"] for step in path.path_stats_] == penalties
-    assert path.path_stats_[-1]["history"] is path.history_
-    for step in path.path_stats_:
-        stats = step["stats"]
+    assert isinstance(path, list) and all(isinstance(step, SigLasso) for step in path)
+    assert [step.alpha_ for step in path] == penalties
+    for step in path:
+        stats = step.stats_
         if history:
-            assert stats["restricted_solves"] == len(step["history"]["objective"])
-            assert stats["bound_checks"] == sum(step["history"]["bound_checks"])
+            assert stats["restricted_solves"] == len(step.history_["objective"])
+            assert stats["bound_checks"] == sum(step.history_["bound_checks"])
         else:
-            assert step["history"] is None
+            assert step.history_ is None
         assert stats["bound_checks"] == sum(stats["bound_checks_per_search"])
 
     model = SigLassoCV((1, 2), cv=3, alpha_grid=penalties, n_jobs=2, **options).fit(x, y)
@@ -515,7 +515,7 @@ def test_sig_lasso_path_modes_and_exact_kkt(relative, exact_degree):
         grid = np.outer(ratios, max_corr)
     else:
         grid = np.repeat(ratios[:, None], y.shape[1], axis=1)
-    model = sig_lasso_path(
+    models = sig_lasso_path(
         x,
         y,
         3,
@@ -527,36 +527,46 @@ def test_sig_lasso_path_modes_and_exact_kkt(relative, exact_degree):
         n_jobs=4,
         tol=1e-8,
     )
-    assert isinstance(model, SigLasso)
-    assert np.all(model.converged_)
-    assert 2 <= len(model.words_) <= 30
-    if exact_degree:
-        assert all(len(w) == 3 for w in model.words_)
-    cols = [words.index(w) for w in model.words_]
-    pred = design[:, cols] @ model.coef_ + model.intercept_
-    residual = y - pred
-    corr = design.T @ residual / len(x)
-    # Reconstruct the exact per-target penalty vector used for the selected step.
-    if relative is False:
-        step_idx = int(np.argmin(np.abs(grid[:, 0] - np.atleast_1d(model.alpha_)[0])))
-        penalties = grid[step_idx]
-    elif relative is True:
-        step_idx = int(np.argmin(np.abs(ratios * max_corr.max() - np.atleast_1d(model.alpha_)[0])))
-        penalties = np.full(y.shape[1], ratios[step_idx] * max_corr.max())
-    else:
-        step_idx = int(np.argmin(np.abs(ratios * max_corr.max() - np.atleast_1d(model.alpha_)[0])))
-        penalties = ratios[step_idx] * max_corr
-    assert np.all(np.abs(corr).max(axis=0) <= penalties + 1e-6)
-    np.testing.assert_allclose(model.predict(x, n_jobs=4), pred, atol=1e-11)
+    assert isinstance(models, list) and 1 <= len(models) <= len(ratios)
+    assert len(models[-1].words_) >= 2
+    for step_idx, model in enumerate(models):
+        assert isinstance(model, SigLasso)
+        assert np.all(model.converged_)
+        assert len(model.words_) <= 30
+        if exact_degree:
+            assert all(len(w) == 3 for w in model.words_)
+        cols = [words.index(w) for w in model.words_]
+        pred = design[:, cols] @ model.coef_ + model.intercept_
+        residual = y - pred
+        corr = design.T @ residual / len(x)
+        if relative is False:
+            penalties = grid[step_idx]
+            np.testing.assert_allclose(model.alpha_, penalties, rtol=1e-6)
+        elif relative is True:
+            penalties = np.full(y.shape[1], ratios[step_idx] * max_corr.max())
+            np.testing.assert_allclose(model.alpha_, ratios[step_idx] * max_corr.max(), rtol=1e-6)
+        else:
+            penalties = ratios[step_idx] * max_corr
+            np.testing.assert_allclose(model.alpha_, ratios[step_idx] * max_corr.max(), rtol=1e-6)
+        assert np.all(np.abs(corr).max(axis=0) <= penalties + 1e-6)
+        np.testing.assert_allclose(model.predict(x, n_jobs=4), pred, atol=1e-11)
 
 
 def test_sig_lasso_path_1d_grid():
     rng = np.random.default_rng(616)
     x = rng.normal(size=(40, 6, 3)).cumsum(axis=1)
     y = (x[:, -1, 0] - x[:, 0, 0]) ** 2
-    model = sig_lasso_path(
-        x, y, 2, [0.8, 0.4, 0.15, 0.05], relative=True, min_words=1, max_words=5
-    )
-    assert isinstance(model, SigLasso)
-    assert model.converged_ and 1 <= len(model.words_) <= 5
-    assert model.predict(x).shape == y.shape
+    grid = [0.8, 0.4, 0.15, 0.05]
+    full_path = sig_lasso_path(x, y, 2, grid, relative=True)
+    assert len(full_path) == len(grid)
+    assert all(isinstance(m, SigLasso) and m.converged_ for m in full_path)
+    assert all(full_path[i].alpha_ > full_path[i + 1].alpha_ for i in range(len(grid) - 1))
+    assert all(m.predict(x).shape == y.shape for m in full_path)
+
+    capped = sig_lasso_path(x, y, 2, grid, relative=True, min_words=1, max_words=5)
+    assert 1 <= len(capped) <= len(grid)
+    assert all(len(m.words_) <= 5 for m in capped)
+    assert len(capped[-1].words_) >= 1
+
+    empty = sig_lasso_path(x, y, 2, [0.05], relative=True, max_words=0)
+    assert empty == []

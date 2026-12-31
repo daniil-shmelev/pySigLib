@@ -817,7 +817,6 @@ class SigLasso(_BaseSigLasso):
                 f"exceeding max_words={self.max_words}"
             )
         self._apply_fit_result(result)
-        self.path_stats_ = None
         return self
 
 
@@ -1006,7 +1005,7 @@ def sig_lasso_path(
     count_bounds=False,
     return_history=False,
 ):
-    """Select a sparse signature Lasso estimator by walking a warm-started penalty grid.
+    """Fit a warm-started regularisation path of signature Lasso estimators.
 
     Evaluates ``alpha_grid`` (shape ``(n_steps,)`` or ``(n_steps, n_targets)``) in a
     single native branch-and-bound session, warm-starting each step from the previous fit
@@ -1014,8 +1013,8 @@ def sig_lasso_path(
     ``max_words``.
 
     Set ``relative=True`` to scale the grid by the global null-residual correlation
-    maximum, or ``relative="target"`` for per-target scaling. Returns a fitted
-    :class:`SigLasso` estimator corresponding to the selected step.
+    maximum, or ``relative="target"`` for per-target scaling. Returns a list of fitted
+    :class:`SigLasso` estimators, one per visited grid step in grid order.
 
     :param X: Training paths of shape ``(*batch, length, dimension)``.
     :type X: numpy.ndarray | torch.Tensor
@@ -1030,7 +1029,8 @@ def sig_lasso_path(
     :type relative: bool | str
     :param min_words: Optional target minimum union support size to stop early once reached.
     :type min_words: int | None
-    :param max_words: Optional maximum union support size; stops before exceeding it.
+    :param max_words: Optional maximum union support size; stops before exceeding it and excludes
+        the step that exceeds the limit.
     :type max_words: int | None
     :param loss: Loss function, ``"squared"``, ``"logistic"``, ``"poisson"``, or ``"huber"``.
     :type loss: str
@@ -1054,12 +1054,12 @@ def sig_lasso_path(
     :type n_jobs: int
     :param exact_degree: If True, restrict selection to words of length exactly ``degree``.
     :type exact_degree: bool
-    :param count_bounds: Include bound counts in the statistics for every visited penalty.
+    :param count_bounds: Include bound counts in ``stats_`` for every visited estimator.
     :type count_bounds: bool
-    :param return_history: Retain per-iteration diagnostics and bound counts for every visited penalty.
+    :param return_history: Retain per-iteration diagnostics and bound counts for every visited estimator.
     :type return_history: bool
-    :return: Fitted :class:`SigLasso` estimator at the selected grid step.
-    :rtype: SigLasso
+    :return: List of fitted :class:`SigLasso` estimators along the visited penalty grid.
+    :rtype: list[SigLasso]
     """
     check_type(exact_degree, "exact_degree", bool)
     _check_fit_options(loss, max_words)
@@ -1076,19 +1076,32 @@ def sig_lasso_path(
     else:
         raise ValueError("relative must be a bool or 'target'")
 
-    best = None
-    path_stats = [] if count_bounds or return_history else None
+    estimators = []
 
     def _visit(index, model, scale_degree, available):
-        nonlocal best
-        if path_stats is not None:
-            path_stats.append({key: model[key] for key in ("alpha", "stats", "history", "termination_reason")})
         n_w = len(model["words"])
         if max_words is not None and n_w > max_words:
-            if best is None:
-                best = model
             return True
-        best = model
+        estimator = SigLasso(
+            degree=int(degree),
+            alpha=model["alpha"],
+            loss=loss,
+            fit_intercept=fit_intercept,
+            tol=tol,
+            max_iter=max_iter,
+            initial_words=initial_words,
+            memory_limit=memory_limit,
+            time_aug=time_aug,
+            lead_lag=lead_lag,
+            end_time=end_time,
+            n_jobs=n_jobs,
+            max_words=max_words,
+            exact_degree=exact_degree,
+            count_bounds=count_bounds,
+            return_history=return_history,
+        )
+        estimator._apply_fit_result(model)
+        estimators.append(estimator)
         if min_words is not None and n_w >= min_words:
             return True
         return False
@@ -1114,25 +1127,4 @@ def sig_lasso_path(
         count_bounds=count_bounds,
         return_history=return_history,
     )
-
-    estimator = SigLasso(
-        degree=int(degree),
-        alpha=best["alpha"],
-        loss=loss,
-        fit_intercept=fit_intercept,
-        tol=tol,
-        max_iter=max_iter,
-        initial_words=initial_words,
-        memory_limit=memory_limit,
-        time_aug=time_aug,
-        lead_lag=lead_lag,
-        end_time=end_time,
-        n_jobs=n_jobs,
-        max_words=max_words,
-        exact_degree=exact_degree,
-        count_bounds=count_bounds,
-        return_history=return_history,
-    )
-    estimator._apply_fit_result(best)
-    estimator.path_stats_ = path_stats
-    return estimator
+    return estimators

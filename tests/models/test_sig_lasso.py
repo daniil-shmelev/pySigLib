@@ -745,8 +745,10 @@ def test_cuda_edge_cases_memory_limit_cv_path_and_device_mismatch():
     y_cv = (x_cv[:, -1, 0] - x_cv[:, 0, 0]) + 0.1 * torch.randn(60, dtype=torch.float64, device="cuda")
     path_gpu = sig_lasso_path(x_cv, y_cv, 3, [1.0, 0.3, 0.1, 0.03], relative=True, min_words=2)
     path_cpu = sig_lasso_path(x_cv.cpu(), y_cv.cpu(), 3, [1.0, 0.3, 0.1, 0.03], relative=True, min_words=2)
-    assert path_gpu.words_ == path_cpu.words_
-    np.testing.assert_allclose(path_gpu.coef_.cpu().numpy(), path_cpu.coef_.numpy(), atol=1e-7)
+    assert isinstance(path_gpu, list) and len(path_gpu) == len(path_cpu) >= 1
+    for m_gpu, m_cpu in zip(path_gpu, path_cpu):
+        assert m_gpu.words_ == m_cpu.words_
+        np.testing.assert_allclose(m_gpu.coef_.cpu().numpy(), m_cpu.coef_.numpy(), atol=1e-7)
 
     cv_gpu = SigLassoCV([1, 2, 3], alpha_grid=[0.1, 0.02], cv=3).fit(x_cv, y_cv)
     cv_cpu = SigLassoCV([1, 2, 3], alpha_grid=[0.1, 0.02], cv=3).fit(x_cv.cpu(), y_cv.cpu())
