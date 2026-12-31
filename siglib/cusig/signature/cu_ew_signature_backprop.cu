@@ -19,6 +19,14 @@
 
 namespace cuda_ew {
 
+namespace fast_bwd {
+template<typename T>
+void pull_fast_states(
+	const EwInputs<T>& in, const T* tables, const T* states, const T* derivs,
+	T* path_out, T* table_grads, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream
+);
+}  // namespace fast_bwd
+
 // The gradient of z in s * exp(z) is an integral over t from 0 to 1 of a polynomial of degree N - 1 in t:
 //     int <grad pulled back by exp((1 - t) z), s * exp(t z) * dz> dt.
 // Gauss-Legendre quadrature with Q = ceil(N / 2) nodes is exact.
@@ -129,7 +137,8 @@ __global__ void ew_span_grads_ker(
 	const WordOps<T, N, B> ops{ w };
 	const uint64_t task = index / words, batch = spans.path(task), begin = spans.begin(task), end = min(begin + spans.steps, layout.steps);
 	constexpr int CAPACITY = w.CAPACITY, STATE = level_offset(B, CAPACITY + 1);
-	T grad[STATE], buffer[STATE], decay[CAPACITY * B * B], z[CAPACITY * B];
+	constexpr int BUF_SZ = (N > 0) ? 1 : STATE;
+	T grad[STATE], buffer[BUF_SZ], decay[CAPACITY * B * B], z[CAPACITY * B];
 	unrolled(w.offset(w.degree() + one), [&](uint32_t i) { grad[i] = T(0); });
 	for (uint64_t step = end; step-- > begin;) {
 		add_owned(grad, data.derivs + batch * rows.stride() + rows.offset(step) - rows.skip, w);
@@ -160,9 +169,12 @@ __global__ void ew_backward_ker(
 	const WordSums<N, B> sums(w, task, layout.blocks());
 	const auto degree = w.degree();
 	constexpr int CAPACITY = w.CAPACITY, STATE = level_offset(B, CAPACITY + 1), TOP = word_count(B, CAPACITY);
-	T grad[STATE], s[STATE], previous[STATE];  // the gradient, and the state after and before the segment
+	constexpr int LOWER_SZ = (N > 0) ? (level_offset(B, N) > 0 ? static_cast<int>(level_offset(B, N)) : 1) : STATE;
+	constexpr int BUF_SZ = (N > 0) ? 1 : STATE;
+	constexpr int SCALED_SZ = (N > 0) ? 1 : (CAPACITY * B);
+	T grad[STATE], s[LOWER_SZ], previous[STATE];  // the gradient, and the state after and before the segment
 	T inputs[(CAPACITY - 1) * TOP + 1];        // of each axis when applying the decay to one level
-	T buffer[STATE], decay[CAPACITY * B * B], decay_grad[CAPACITY * B * B], z[CAPACITY * B], scaled[CAPACITY * B], z_grad[CAPACITY * B];
+	T buffer[BUF_SZ], decay[CAPACITY * B * B], decay_grad[CAPACITY * B * B], z[CAPACITY * B], scaled[SCALED_SZ], z_grad[CAPACITY * B];
 
 	const uint64_t substeps = layout.substeps, step_size = substeps * layout.dimension;
 	data.increments += batch * layout.steps * step_size;
@@ -189,24 +201,30 @@ __global__ void ew_backward_ker(
 			const uint64_t offset = (step * substeps + m) * layout.dimension;
 			ops.gather(z, data.increments + offset);
 			unrolled(CAPACITY * B, [&](uint32_t i) { z_grad[i] = T(0); });
-			const auto nodes = quadrature_nodes(degree);
-			repeat(nodes + one, [&](auto q) {
-				const GaussNode node = quadrature(nodes, q);
-				repeat(degree, [&](auto j) { unrolled(B, [&](uint32_t i) { scaled[j * B + i] = T(node.gap) * z[j * B + i]; }); });
-				ops.pull_exp(grad, scaled, buffer);
-				ops.template multiply_exp<-1>(s, scaled, degree - one);
-				if (q == nodes) return;
-				repeat(degree, [&](auto j) {
-					unrolled(B, [&](uint32_t c) {
-						T sum = T(0);
-						unrolled(w.size(j), [&](uint32_t u) {
-							const T value = grad[w.offset(j + one) + u * B + c];
-							sum = j == 0 ? sum + value : fma(value, s[w.offset(j) + u], sum);
+			if constexpr (N > 0) {
+				if constexpr (N > 1) ops.template multiply_exp<-1>(s, z, Const<N - 1>{});
+				ops.horner_block_pullback(s, z, grad, z_grad);
+			}
+			else {
+				const auto nodes = quadrature_nodes(degree);
+				repeat(nodes + one, [&](auto q) {
+					const GaussNode node = quadrature(nodes, q);
+					repeat(degree, [&](auto j) { unrolled(B, [&](uint32_t i) { scaled[j * B + i] = T(node.gap) * z[j * B + i]; }); });
+					ops.pull_exp(grad, scaled, buffer);
+					ops.template multiply_exp<-1>(s, scaled, degree - one);
+					if (q == nodes) return;
+					repeat(degree, [&](auto j) {
+						unrolled(B, [&](uint32_t c) {
+							T sum = T(0);
+							unrolled(w.size(j), [&](uint32_t u) {
+								const T value = grad[w.offset(j + one) + u * B + c];
+								sum = j == 0 ? sum + value : fma(value, s[w.offset(j) + u], sum);
+							});
+							z_grad[j * B + c] += T(node.weight) * sum;
 						});
-						z_grad[j * B + c] += T(node.weight) * sum;
 					});
 				});
-			});
+			}
 			sums.add(data.increment_grads + offset, z_grad, B);
 		}
 		if (i + 1 == spans.steps || layout.step_tables) load_decay(decay, w, data.tables, layout, layout.table(batch, step));
@@ -218,20 +236,18 @@ __global__ void ew_backward_ker(
 			repeat(k, [&](auto j) { ops.template apply<false>(decay + j * B * B, input(j), input(j + one), level, j); });
 			repeat(level, [&](auto i) {
 				const auto j = k - i;
-				T* const current = i % 2 ? buffer : from;
 				const T* const values = input(j);
 				const uint32_t trail = w.size(i);
 				unrolled(B * B, [&](uint32_t v) {
 					T sum = T(0);
 					unrolled(w.size(k), [&](uint32_t u) {
 						const uint32_t lead = u / trail * B, t = u % trail;
-						sum = fma(current[(lead + v / B) * trail + t], values[(lead + v % B) * trail + t], sum);
+						sum = fma(from[(lead + v / B) * trail + t], values[(lead + v % B) * trail + t], sum);
 					});
 					decay_grad[j * B * B + v] += sum;
 				});
-				ops.template apply<true>(decay + j * B * B, current, i % 2 ? from : buffer, level, j);
+				ops.template apply_inplace<true>(decay + j * B * B, from, level, j);
 			});
-			if (level % 2) unrolled(w.size(level), [&](uint32_t i) { from[i] = buffer[i]; });
 		});
 		if (layout.step_tables || i == 0) {
 			sums.add(data.decay_grads + layout.step_tables * step * layout.decay_size(), decay_grad, B * B);
@@ -353,10 +369,12 @@ struct GradientArrays {
 
 	GradientArrays(const EwInputs<T>& in, uint64_t count, Arena<T>& arena) {
 		const EwLayout& layout = in.layout;
-		const bool weighted = uses_weighted_path(in);
+		const bool fast = uses_fast_backward(in);
+		const bool weighted = !fast && uses_weighted_path(in);
+		const bool fused_final_bwd = weighted && !in.rows.stream && layout.block <= 8;
 		const uint64_t table_count = layout.tables(count);
-		increment_values = checked_cuda_size_mul(layout.steps * layout.substeps, layout.dimension, "CUDA ew_sig_backprop");
-		decay_values = weighted ? 0 : layout.path_tables() * layout.decay_size();
+		increment_values = (fast || fused_final_bwd) ? 0 : checked_cuda_size_mul(layout.steps * layout.substeps, layout.dimension, "CUDA ew_sig_backprop");
+		decay_values = (fast || weighted) ? 0 : layout.path_tables() * layout.decay_size();
 		tables = arena.take(table_count, layout.table_size());
 		table_grads = arena.take(table_count, layout.table_size());
 		increments = arena.take(count, increment_values);
@@ -374,6 +392,7 @@ void ew_sig_backprop_cuda_(
 ) {
 	auto in = make_inputs(path, decay, clock, dimension, length, degree, block_size, batch_decay, batch_clock,
 		dyadic_order, time_aug, end_time, scalar_term, stream);
+	if (degree == 1) in.layout.substeps = 1;  // Level 1 is exact for any dyadic_order: sum W_m = phi_1(-hA)
 	const char* const name = "CUDA ew_sig_backprop";
 	const cudaStream_t cuda_stream = cusig_active_stream();
 	const EwLayout& layout = in.layout;
@@ -386,6 +405,8 @@ void ew_sig_backprop_cuda_(
 	}
 
 	const bool own_tables = layout.batch_tables != 0;
+	const bool fast = uses_fast_backward(in);
+	const bool fused_final_bwd = !fast && uses_weighted_path(in) && !in.rows.stream && layout.block <= 8;
 	auto start_tables = [&](const GradientArrays<T>& arrays, uint64_t offset, uint64_t count) {
 		compute_tables(in, arrays.tables, offset, count, arrays.scratch, cuda_stream);
 		fill_zero(arrays.table_grads, layout.tables(count) * layout.table_size(), cuda_stream);
@@ -398,25 +419,37 @@ void ew_sig_backprop_cuda_(
 		if (!own_tables) start_tables(arrays, 0, 1);
 	}, [&](const GradientArrays<T>& arrays, uint64_t offset, uint64_t count) {
 		const uint64_t row = offset * in.rows.stride();
-		const BackwardArrays<T> data{ arrays.tables, arrays.increments, sig + row, sig_derivs + row, arrays.increment_grads, arrays.decay_grads };
 		if (own_tables) start_tables(arrays, offset, count);
-		compute_increments(in, arrays.tables, arrays.increments, offset, count, cuda_stream);
-		if (uses_weighted_path(in)) pull_weighted_states(in, arrays.increments, data.derivs, data.states, arrays.increment_grads,
-			decay_out, clock_out, offset, count, arrays.scratch, cuda_stream);
-		else {
-			fill_zero(arrays.increment_grads, count * arrays.increment_values, cuda_stream);
-			fill_zero(arrays.decay_grads, count * arrays.decay_values, cuda_stream);
-			pull_states(in, data, offset, count, arrays.scratch, cuda_stream);
+		if (fast) {
+			fill_zero(path_out + offset * in.input.stride, count * in.input.stride, cuda_stream);
+			fast_bwd::pull_fast_states(in, arrays.tables, sig + row, sig_derivs + row,
+				path_out, arrays.table_grads, offset, count, arrays.scratch, cuda_stream);
 		}
+		else if (fused_final_bwd) {
+			fill_zero(path_out + offset * in.input.stride, count * in.input.stride, cuda_stream);
+			pull_weighted_states(in, arrays.tables, static_cast<T*>(nullptr), sig_derivs + row, sig + row, static_cast<T*>(nullptr),
+				path_out, arrays.table_grads, decay_out, clock_out, offset, count, arrays.scratch, cuda_stream);
+		}
+		else {
+			const BackwardArrays<T> data{ arrays.tables, arrays.increments, sig + row, sig_derivs + row, arrays.increment_grads, arrays.decay_grads };
+			compute_increments(in, arrays.tables, arrays.increments, offset, count, cuda_stream);
+			if (uses_weighted_path(in)) pull_weighted_states(in, arrays.tables, arrays.increments, data.derivs, data.states, arrays.increment_grads,
+				static_cast<T*>(nullptr), static_cast<T*>(nullptr), decay_out, clock_out, offset, count, arrays.scratch, cuda_stream);
+			else {
+				fill_zero(arrays.increment_grads, count * arrays.increment_values, cuda_stream);
+				fill_zero(arrays.decay_grads, count * arrays.decay_values, cuda_stream);
+				pull_states(in, data, offset, count, arrays.scratch, cuda_stream);
+			}
 
-		const uint64_t values = count * in.input.stride, table_values = count * layout.path_tables() * layout.table_size();
-		launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_path_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, path_out, offset, first, values);
-		});
-		const uint64_t parts = split_parts(table_values, layout.step_tables ? 1 : layout.steps);
-		launch_threads(table_values * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
-			ew_table_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, arrays.table_grads, offset, parts, first, table_values);
-		});
+			const uint64_t values = count * in.input.stride, table_values = count * layout.path_tables() * layout.table_size();
+			launch_threads(values, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+				ew_path_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, path_out, offset, first, values);
+			});
+			const uint64_t parts = split_parts(table_values, layout.step_tables ? 1 : layout.steps);
+			launch_threads(table_values * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+				ew_table_grad_ker<T><<<grid, threads, 0, cuda_stream>>>(in, data, arrays.table_grads, offset, parts, first, table_values);
+			});
+		}
 		if (own_tables) pull_tables(arrays, offset, count);
 		else if (offset + count == batch_size) pull_tables(arrays, 0, 1);
 	});

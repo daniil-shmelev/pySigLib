@@ -130,10 +130,13 @@ struct FiberIndex {
 constexpr int MAX_THREAD_FIBER = 8;
 constexpr uint32_t TILE_FIBERS = 32;
 
-// Fibers that fit in shared memory.
+// Fibers that fit in shared memory, reserving space for the B*B matrix when possible.
 template<typename T>
-uint32_t tile_fibers(uint64_t block) {
-	const uint64_t fibers = CUDA_BASE_DYNAMIC_SMEM / sizeof(T) / block;
+uint32_t tile_fibers(uint64_t block, bool& cache_mat) {
+	const uint64_t limit = CUDA_BASE_DYNAMIC_SMEM / sizeof(T);
+	cache_mat = (block * block + block * 8 <= limit);
+	const uint64_t avail = limit - (cache_mat ? block * block : 0);
+	const uint64_t fibers = avail / block;
 	if (fibers == 0) throw std::invalid_argument("CUDA ew_sig: the decay blocks are too large");
 	return static_cast<uint32_t>(std::min<uint64_t>(fibers, TILE_FIBERS));
 }
@@ -205,20 +208,26 @@ __global__ void ew_transform_thread_ker(
 	});
 }
 
-// The same with a CUDA block for `width` fibers.
+// The same with a CUDA block for `width` fibers. Caches the B*B matrix in shared memory when `cache_mat`.
 template<typename T, bool Transpose>
 __global__ void ew_transform_team_ker(
-	Transform<T> transform, SigRows<const T> from, SigRows<T> to, FiberIndex fibers, uint64_t row_fibers, uint32_t width, uint64_t first
+	Transform<T> transform, SigRows<const T> from, SigRows<T> to, FiberIndex fibers, uint64_t row_fibers, uint32_t width, bool cache_mat, uint64_t first
 ) {
 	extern __shared__ double shared[];
+	const uint32_t b = static_cast<uint32_t>(transform.layout.block);
 	T* const tile = reinterpret_cast<T*>(shared);  // [block, width]
+	T* const sm_mat = cache_mat ? (tile + static_cast<size_t>(b) * width) : nullptr;
 	const uint64_t index = first + blockIdx.x, tiles = (row_fibers + width - 1) / width;
 	const RowBlock at(index / tiles, transform.layout, to);
 	const bool applies = transform.applies(at.step);
 	if ((!applies && from.data == to.data) || !to.exists(at.task, at.step)) return;
-	const uint32_t b = static_cast<uint32_t>(transform.layout.block), lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+	const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
 	const uint64_t fiber = index % tiles * width + lane;
-	const T* const matrix = transform.matrix(at.task, at.step, at.block);
+	const T* const g_matrix = transform.matrix(at.task, at.step, at.block);
+	if (cache_mat && applies) {
+		for (uint32_t idx = threadIdx.x; idx < b * b; idx += blockDim.x) sm_mat[idx] = g_matrix[idx];
+	}
+	const T* const matrix = (cache_mat && applies) ? sm_mat : g_matrix;
 	const bool active = lane < width && fiber < row_fibers;
 	const uint64_t position = active ? fibers.position(fiber) + at.block * b * fibers.trail : 0;
 	const T* const in = from.at(at.task, at.step) + position;
@@ -254,12 +263,194 @@ void transform_axis(
 			ew_transform_thread_ker<T, B, Transpose><<<grid, threads, 0, stream>>>(transform, from, to, fibers, row_fibers, first, total);
 		});
 	}, [&]() {
-		const uint32_t width = tile_fibers<T>(layout.block);
+		bool cache_mat = false;
+		const uint32_t width = tile_fibers<T>(layout.block, cache_mat);
+		const size_t smem = (layout.block * width + (cache_mat ? layout.block * layout.block : 0)) * sizeof(T);
 		launch_blocks(checked_cuda_size_mul(blocks, (row_fibers + width - 1) / width, "CUDA ew_sig"), [&](uint64_t first, unsigned int grid) {
-			ew_transform_team_ker<T, Transpose><<<grid, team_threads(layout.block * 32), layout.block * width * sizeof(T), stream>>>(
-				transform, from, to, fibers, row_fibers, width, first);
+			ew_transform_team_ker<T, Transpose><<<grid, team_threads(layout.block * 32), smem, stream>>>(
+				transform, from, to, fibers, row_fibers, width, cache_mat, first);
 		});
 	});
+}
+
+// Fast element-parallel transform for degree == 1 when B > MAX_THREAD_FIBER (avoids launching 256-thread teams for 1 fiber!).
+template<typename T, bool Transpose>
+__global__ void ew_transform_deg1_ker(
+	Transform<T> transform, SigRows<const T> from, SigRows<T> to, uint64_t first, uint64_t total_elems
+) {
+	const uint64_t idx = thread_index(first);
+	if (idx >= total_elems) return;
+	const uint32_t dim = static_cast<uint32_t>(transform.layout.dimension);
+	const uint32_t B = static_cast<uint32_t>(transform.layout.block);
+	const uint64_t row_idx = idx / dim;
+	const uint32_t ch = static_cast<uint32_t>(idx - row_idx * dim);
+	const uint64_t step = to.first + row_idx % to.steps;
+	const uint64_t task = row_idx / to.steps;
+	const bool applies = transform.applies(step);
+	if ((!applies && from.data == to.data) || !to.exists(task, step)) return;
+	T* const dst = to.at(task, step);
+	if (!from.exists(task, step)) { dst[ch] = T(0); return; }
+	const T* const src = from.at(task, step);
+	if (!applies) { dst[ch] = src[ch]; return; }
+	const uint32_t blk = ch / B;
+	const uint32_t i = ch - blk * B;
+	const T* const mat = transform.matrix(task, step, blk);
+	const T* const x = src + blk * B;
+	T sum = T(0);
+#pragma unroll 4
+	for (uint32_t c = 0; c < B; ++c) sum = fma(mat[Transpose ? c * B + i : i * B + c], x[c], sum);
+	dst[ch] = sum;
+}
+
+constexpr uint64_t DEG2_P_BATCH = 8;
+
+template<int B_STATIC, typename F>
+__device__ __forceinline__ void for_b_(uint32_t B, const F& f) {
+	if constexpr (B_STATIC > 0) cuda_horner::static_for<B_STATIC>([&]<int K>() { f(static_cast<uint32_t>(K)); });
+	else {
+#pragma unroll 4
+		for (uint32_t k = 0; k < B; ++k) f(k);
+	}
+}
+
+// Unified fused 2-axis transform (CONTRACT=false) and contraction+transpose-transform (CONTRACT=true)
+// for degree == 2 and 5 <= B <= 16 (1 thread per matrix entry, batching up to 8 paths sharing (group, step, b0, b1)).
+template<typename T, int B_STATIC, bool Transpose, bool CONTRACT>
+__global__ void ew_deg2_block_op_ker(
+	Transform<T> transform, SigRows<const T> from, SigRows<const T> sig, SigRows<T> to,
+	T* __restrict__ out_contraction, uint64_t p_chunks, uint64_t first, uint64_t total_blocks
+) {
+	const uint64_t blk_idx = first + blockIdx.x;
+	if (blk_idx >= total_blocks) return;
+	const uint32_t B = B_STATIC > 0 ? static_cast<uint32_t>(B_STATIC) : static_cast<uint32_t>(transform.layout.block);
+	const uint32_t nb = static_cast<uint32_t>(transform.layout.blocks()), dim = static_cast<uint32_t>(transform.layout.dimension);
+	const uint64_t tiles_per_row = static_cast<uint64_t>(nb) * nb;
+	uint64_t rem = blk_idx;
+	const uint64_t bp = rem % tiles_per_row; rem /= tiles_per_row;
+	const uint32_t b0 = static_cast<uint32_t>(bp / nb), b1 = static_cast<uint32_t>(bp - static_cast<uint64_t>(b0) * nb);
+	const uint64_t step = to.first + rem % to.steps; rem /= to.steps;
+	const uint64_t pc = rem % p_chunks, group = rem / p_chunks;
+
+	const bool applies = transform.applies(step);
+	if constexpr (!CONTRACT) {
+		if (!applies && from.data == to.data) return;
+	}
+
+	const uint64_t task_begin = group * transform.tasks + pc * DEG2_P_BATCH;
+	const uint64_t task_end = min(task_begin + DEG2_P_BATCH, (group + 1) * transform.tasks);
+	const uint32_t mat = B * B, pad = B + 1, e = threadIdx.x;
+	const bool active_e = e < mat;
+	const uint32_t r = (B_STATIC == 16) ? (e >> 4) : (B_STATIC == 8 ? (e >> 3) : (active_e ? (e / B) : 0u));
+	const uint32_t c = (B_STATIC == 16) ? (e & 15u) : (B_STATIC == 8 ? (e & 7u) : (active_e ? (e - r * B) : 0u));
+	const uint64_t p2 = dim + static_cast<uint64_t>(b0 * B + r) * dim + b1 * B + c;
+
+	extern __shared__ double shared[];
+	T* const sm_E0 = reinterpret_cast<T*>(shared);     // M0 = Transpose ? E0^T : E0
+	T* const sm_E1 = sm_E0 + B * pad;                  // M1 = Transpose ? E1 : E1^T
+	T* const sm_D = sm_E1 + B * pad;                   // input matrix (from)
+	T* const sm_S = CONTRACT ? (sm_D + B * pad) : sm_D; // sig_2 (when CONTRACT), else reused for intermediate
+	T* const sm_d1 = (CONTRACT ? sm_S : sm_D) + B * pad;
+	T* const sm_s1 = CONTRACT ? (sm_d1 + B) : nullptr;
+
+	if (applies && active_e) {
+		const T v0 = transform.matrix(task_begin, step, b0)[e];
+		const T v1 = (b0 == b1) ? v0 : transform.matrix(task_begin, step, b1)[e];
+		if constexpr (Transpose) { sm_E0[c * pad + r] = v0; sm_E1[r * pad + c] = v1; }
+		else { sm_E0[r * pad + c] = v0; sm_E1[c * pad + r] = v1; }
+	}
+	if (applies) __syncthreads();
+
+	T c0_acc = T(0), c1_acc = T(0);
+	bool any_contracted = false;
+	for (uint64_t task = task_begin; task < task_end; ++task) {
+		if (!to.exists(task, step)) continue;
+		T* const dst = to.at(task, step);
+		if (!from.exists(task, step)) {
+			if (active_e) dst[p2] = T(0);
+			if (b1 == 0 && e < B) dst[b0 * B + e] = T(0);
+			continue;
+		}
+		const T* const d_src = from.at(task, step);
+		if (!applies) {
+			if (active_e) dst[p2] = d_src[p2];
+			if (b1 == 0 && e < B) dst[b0 * B + e] = d_src[b0 * B + e];
+			continue;
+		}
+		if constexpr (CONTRACT) any_contracted = true;
+		const T* const s_src = CONTRACT ? sig.at(task, step) : nullptr;
+		if (active_e) {
+			sm_D[r * pad + c] = d_src[p2];
+			if constexpr (CONTRACT) sm_S[r * pad + c] = s_src[p2];
+		}
+		if (b1 == 0 && e < B) {
+			sm_d1[e] = d_src[b0 * B + e];
+			if constexpr (CONTRACT) sm_s1[e] = s_src[b0 * B + e];
+		}
+		__syncthreads();
+
+		if (b1 == 0 && e < B) {
+			const T* const e0r = sm_E0 + e * pad;
+			T s1_out = T(0);
+			for_b_<B_STATIC>(B, [&](uint32_t k) { s1_out = fma(e0r[k], sm_d1[k], s1_out); });
+			dst[b0 * B + e] = s1_out;
+		}
+
+		T g_mid = T(0);
+		if (active_e) {
+			const T* const dr = sm_D + r * pad;
+			const T* const sr = CONTRACT ? (sm_S + c * pad) : nullptr;
+			T c0 = (CONTRACT && b1 == 0) ? (sm_d1[r] * sm_s1[c]) : T(0), c1 = T(0);
+			for_b_<B_STATIC>(B, [&](uint32_t k) {
+				if constexpr (CONTRACT) {
+					c0 = fma(dr[k], sr[k], c0);
+					c1 = fma(sm_D[k * pad + r], sm_S[k * pad + c], c1);
+				}
+				g_mid = fma(dr[k], sm_E1[k * pad + c], g_mid);
+			});
+			if constexpr (CONTRACT) { c0_acc += c0; c1_acc += c1; }
+		}
+		__syncthreads();
+		if (active_e) sm_S[r * pad + c] = g_mid;
+		__syncthreads();
+		if (active_e) {
+			const T* const e0r = sm_E0 + r * pad;
+			T out_v = T(0);
+			for_b_<B_STATIC>(B, [&](uint32_t k) { out_v = fma(e0r[k], sm_S[k * pad + c], out_v); });
+			dst[p2] = out_v;
+		}
+		if (task + 1 < task_end) __syncthreads();
+	}
+
+	if constexpr (CONTRACT) {
+		if (any_contracted && active_e) {
+			T* const out_b0 = out_contraction + transform.index(group, step, b0) * 2 * mat;
+			T* const out_b1 = out_contraction + transform.index(group, step, b1) * 2 * mat;
+			if (b0 == b1) myAtomicAdd(out_b0 + e, c0_acc + c1_acc);
+			else { myAtomicAdd(out_b0 + e, c0_acc); myAtomicAdd(out_b1 + e, c1_acc); }
+		}
+	}
+}
+
+template<bool Transpose, bool CONTRACT, typename T>
+bool launch_deg2_block_op_(
+	const Transform<T>& transform, const std::type_identity_t<SigRows<const T>>& from,
+	const std::type_identity_t<SigRows<const T>>& sig, const SigRows<T>& to,
+	T* out_contraction, cudaStream_t stream
+) {
+	const EwLayout& layout = transform.layout;
+	if (layout.block < 5 || layout.block > 16) return false;
+	const uint64_t B = layout.block, nb = layout.blocks();
+	const size_t sm_vals = (CONTRACT ? 4 : 3) * B * (B + 1) + (CONTRACT ? 2 : 1) * B;
+	if (sm_vals * sizeof(T) > CUDA_BASE_DYNAMIC_SMEM) return false;
+	const uint64_t groups = to.spans.tasks() / transform.tasks;
+	const uint64_t p_chunks = (transform.tasks + DEG2_P_BATCH - 1) / DEG2_P_BATCH;
+	const uint64_t total_blocks = checked_cuda_size_mul(groups * p_chunks * to.steps, nb * nb, "CUDA ew_sig");
+	launch_blocks(total_blocks, [&](uint64_t first, unsigned int grid) {
+		if (B == 16) ew_deg2_block_op_ker<T, 16, Transpose, CONTRACT><<<grid, 256u, sm_vals * sizeof(T), stream>>>(transform, from, sig, to, out_contraction, p_chunks, first, total_blocks);
+		else if (B == 8) ew_deg2_block_op_ker<T, 8, Transpose, CONTRACT><<<grid, 64u, sm_vals * sizeof(T), stream>>>(transform, from, sig, to, out_contraction, p_chunks, first, total_blocks);
+		else ew_deg2_block_op_ker<T, 0, Transpose, CONTRACT><<<grid, team_threads(B * B), sm_vals * sizeof(T), stream>>>(transform, from, sig, to, out_contraction, p_chunks, first, total_blocks);
+	});
+	return true;
 }
 
 // Transforms every letter. `from` can be `to`.
@@ -267,7 +458,25 @@ template<bool Transpose, typename T>
 void transform_rows(
 	const Transform<T>& transform, const std::type_identity_t<SigRows<const T>>& from, const SigRows<T>& to, int degree, cudaStream_t stream
 ) {
+	const EwLayout& layout = transform.layout;
+	if (degree == 1 && layout.block > MAX_THREAD_FIBER) {
+		const uint64_t total_elems = checked_cuda_size_mul(to.spans.tasks() * to.steps, layout.dimension, "CUDA ew_sig");
+		launch_threads(total_elems, [&](uint64_t first, unsigned int grid, unsigned int threads) {
+			ew_transform_deg1_ker<T, Transpose><<<grid, threads, 0, stream>>>(transform, from, to, first, total_elems);
+		});
+		return;
+	}
+	if (degree == 2 && launch_deg2_block_op_<Transpose, false>(transform, from, from, to, static_cast<T*>(nullptr), stream)) return;
 	for (int axis = 0; axis < degree; ++axis) transform_axis<Transpose>(transform, axis == 0 ? from : to, to, degree, axis, stream);
+}
+
+template<typename T>
+bool contract_and_transform_deg2(
+	const Transform<T>& transform, const std::type_identity_t<SigRows<const T>>& derivs,
+	const std::type_identity_t<SigRows<const T>>& sig, const SigRows<T>& state_grads,
+	T* out_contraction, cudaStream_t stream
+) {
+	return launch_deg2_block_op_<true, true>(transform, derivs, sig, state_grads, out_contraction, stream);
 }
 
 // Adds the products of the values p of each fiber of `grads` with the values q of the same fiber of `rows`
@@ -302,20 +511,25 @@ __global__ void ew_contract_thread_ker(
 	});
 }
 
+constexpr int MAX_CONTRACT_THREAD_FIBER = 4;
+
 // Fibers per CUDA block and whether the sums over its fibers fit in shared memory besides them.
+// For B <= 16 (B*B <= 256), each thread owns one matrix entry in a register (no shared sums array needed).
 template<typename T>
 struct ContractTile {
-	uint32_t width;
-	bool sums;
+	uint32_t width, pad;
+	bool sums, reg_acc;
 	size_t values;
 
 	explicit ContractTile(uint64_t block) {
-		const uint64_t limit = CUDA_BASE_DYNAMIC_SMEM / sizeof(T), least = 2 * block * 8;
-		sums = block * block + least <= limit;
+		const uint64_t limit = CUDA_BASE_DYNAMIC_SMEM / sizeof(T), least = 2 * block * 9;
+		reg_acc = block <= 16;
+		sums = !reg_acc && (block * block + least <= limit);
 		const uint64_t left = limit - (sums ? block * block : 0);
 		if (left < 2 * block) throw std::invalid_argument("CUDA ew_sig: the decay blocks are too large");
-		width = static_cast<uint32_t>(std::min<uint64_t>(left / (2 * block), TILE_FIBERS));
-		values = (sums ? block * block : 0) + 2 * block * width;
+		width = static_cast<uint32_t>(std::min<uint64_t>(left / (2 * block) > 1 ? left / (2 * block) - 1 : 1, TILE_FIBERS));
+		pad = width + 1;
+		values = (sums ? block * block : 0) + 2 * block * pad;
 	}
 };
 
@@ -326,41 +540,46 @@ __global__ void ew_contract_team_ker(
 	uint32_t parts, ContractTile<T> tile, uint64_t first
 ) {
 	extern __shared__ double shared[];
-	const uint32_t b = static_cast<uint32_t>(transform.layout.block), width = tile.width;
-	T* const g = reinterpret_cast<T*>(shared);  // [block, width]
-	T* const x = g + b * width;
-	T* const sums = x + b * width;
+	const uint32_t b = static_cast<uint32_t>(transform.layout.block), width = tile.width, pad = tile.pad;
+	T* const g = reinterpret_cast<T*>(shared);  // [block, pad]
+	T* const x = g + b * pad;
+	T* const sums = x + b * pad;
 	const uint64_t index = first + blockIdx.x, total = transform.tasks * row_fibers;
 	const RowBlock at(index / parts, transform.layout, rows);  // of a group
 	if (!transform.applies(at.step)) return;
 	const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
 	out += transform.index(at.task, at.step, at.block) * 2 * transform.layout.matrix();  // see Frames::contraction()
 	if (tile.sums) for (uint32_t v = threadIdx.x; v < b * b; v += blockDim.x) sums[v] = T(0);
+	T reg = T(0);
 	for (uint64_t begin = index % parts * width; begin < total; begin += static_cast<uint64_t>(parts) * width) {
 		if (lane < width) {
 			const uint64_t i = begin + lane;
 			const uint64_t task = at.task * transform.tasks + i / row_fibers;
 			const bool active = i < total && rows.exists(task, at.step);
 			const uint64_t position = active ? fibers.position(i % row_fibers) + at.block * b * fibers.trail : 0;
+			const T* const gp = active ? (grads.at(task, at.step) + position) : nullptr;
+			const T* const xp = active ? (rows.at(task, at.step) + position) : nullptr;
 			for (uint32_t c = warp; c < b; c += warps) {
-				g[c * width + lane] = active ? grads.at(task, at.step)[position + c * fibers.trail] : T(0);
-				x[c * width + lane] = active ? rows.at(task, at.step)[position + c * fibers.trail] : T(0);
+				g[c * pad + lane] = active ? gp[c * fibers.trail] : T(0);
+				x[c * pad + lane] = active ? xp[c * fibers.trail] : T(0);
 			}
 		}
 		__syncthreads();
 		for (uint32_t v = threadIdx.x; v < b * b; v += blockDim.x) {
 			const uint32_t i = v / b;
-			const T* const left = g + i * width;
-			const T* const right = x + (v - i * b) * width;
+			const T* const left = g + i * pad;
+			const T* const right = x + (v - i * b) * pad;
 			T sum = T(0);
 #pragma unroll 4
 			for (uint32_t f = 0; f < width; ++f) sum = fma(left[f], right[f], sum);
-			if (tile.sums) sums[v] += sum;
+			if (tile.reg_acc) reg += sum;
+			else if (tile.sums) sums[v] += sum;
 			else myAtomicAdd(out + v, sum);
 		}
 		__syncthreads();
 	}
-	if (tile.sums) for (uint32_t v = threadIdx.x; v < b * b; v += blockDim.x) myAtomicAdd(out + v, sums[v]);
+	if (tile.reg_acc) { if (threadIdx.x < b * b) myAtomicAdd(out + threadIdx.x, reg); }
+	else if (tile.sums) for (uint32_t v = threadIdx.x; v < b * b; v += blockDim.x) myAtomicAdd(out + v, sums[v]);
 }
 
 template<typename T>
@@ -378,16 +597,17 @@ void contract_axis(
 		while (parts < 4096 && matrices * parts * threads < FULL_DEVICE && 2 * parts * fibers_each <= total) parts *= 2;
 		return static_cast<uint32_t>(parts);
 	};
-	dispatch_block<MAX_THREAD_FIBER>(static_cast<uint32_t>(layout.block), [&]<int B>() {
+	dispatch_block<MAX_CONTRACT_THREAD_FIBER>(static_cast<uint32_t>(layout.block), [&]<int B>() {
 		const uint32_t parts = split(32, 1, 4);
 		launch_threads(matrices * parts, [&](uint64_t first, unsigned int grid, unsigned int threads) {
 			ew_contract_thread_ker<T, B><<<grid, threads, 0, stream>>>(transform, grads, rows, out, fibers, row_fibers, parts, first, matrices);
 		});
 	}, [&]() {
 		const ContractTile<T> tile(layout.block);
-		const uint32_t parts = split(1, 256, 4 * tile.width);
+		const unsigned int threads = team_threads(layout.matrix());
+		const uint32_t parts = split(1, threads, 4 * tile.width);
 		launch_blocks(matrices * parts, [&](uint64_t first, unsigned int grid) {
-			ew_contract_team_ker<T><<<grid, team_threads(layout.matrix()), tile.values * sizeof(T), stream>>>(
+			ew_contract_team_ker<T><<<grid, threads, tile.values * sizeof(T), stream>>>(
 				transform, grads, rows, out, fibers, row_fibers, parts, tile, first);
 		});
 	});

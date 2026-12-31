@@ -580,7 +580,8 @@ EwInputs_<T> make_ew_inputs_(
 	const T* path, const T* decay, const T* clock, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size,
 	bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug, T end_time, bool scalar_term, bool stream
 ) {
-	const auto layout = EwLayout::make(dimension, length, degree, block_size, dyadic_order, time_aug, clock != nullptr, batch_decay, batch_clock);
+	auto layout = EwLayout::make(dimension, length, degree, block_size, dyadic_order, time_aug, clock != nullptr, batch_decay, batch_clock);
+	if (degree == 1) layout.substeps = 1;  // Level 1 is exact for any dyadic_order: sum W_m = phi_1(-hA)
 	const auto rows = SignatureRows::make(length, false, ::sig_length(layout.dimension, degree), scalar_term, stream);
 	const T time_step = rows.steps ? end_time / static_cast<T>(rows.steps) : static_cast<T>(0);
 	return { path, decay, clock, dimension, length, degree, layout, rows, time_aug, time_step };

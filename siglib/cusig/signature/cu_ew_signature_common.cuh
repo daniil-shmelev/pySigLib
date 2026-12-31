@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 // Split a word into the decay blocks of its letters, its block word, and the positions within the
@@ -98,7 +99,6 @@ struct BlockWord {
 	static constexpr int CAPACITY = N ? N : MAX_DEGREE;
 	static constexpr int MATRIX = B * B;
 	int n;
-	uint32_t sizes[CAPACITY + 1], offsets[CAPACITY + 2];
 	uint32_t letters[CAPACITY];
 	uint64_t base[CAPACITY];     // position in a signature of the inner word 0 of each prefix
 	uint64_t strides[CAPACITY];  // powers of the dimension
@@ -108,24 +108,21 @@ struct BlockWord {
 		n(degree), first_owned(0)
 	{
 		const uint64_t blocks = layout.blocks();
-		sizes[0] = 1;
-		offsets[0] = offsets[1] = 0;
-		repeat(this->degree(), [&](auto k) {
-			strides[k] = k == 0 ? 1 : strides[k == 0 ? 0 : k - 1] * layout.dimension;
-			sizes[k + 1] = sizes[k] * B;
-			offsets[k + 2] = offsets[k + 1] + sizes[k + 1];
-		});
+		const uint64_t dim = layout.dimension;
 		repeat(this->degree(), [&](auto i) {
 			const int k = n - 1 - i;
-			letters[k] = static_cast<uint32_t>(word % blocks);
-			word /= blocks;
+			const uint64_t q = word / blocks;
+			letters[k] = static_cast<uint32_t>(word - q * blocks);
+			word = q;
 			if (letters[k] != 0 && first_owned == 0) first_owned = k;
 		});
-		uint64_t position = 0, start = 1;
+		uint64_t position = 0, start = 1, stride = 1;
 		repeat(this->degree(), [&](auto k) {
-			position = position * layout.dimension + letters[k] * B;
+			strides[k] = stride;
+			position = position * dim + static_cast<uint64_t>(letters[k]) * B;
 			base[k] = start + position;
-			start += strides[k] * layout.dimension;
+			stride *= dim;
+			start += stride;
 		});
 	}
 
@@ -138,12 +135,12 @@ struct BlockWord {
 	template<class Level>
 	__device__ __forceinline__ uint32_t size(Level level) const {
 		if constexpr (!std::is_same_v<Level, int>) { constexpr uint32_t value = word_count(B, Level{}); return value; }
-		else return sizes[level];
+		else return static_cast<uint32_t>(word_count(B, level));
 	}
 	template<class Level>
 	__device__ __forceinline__ uint32_t offset(Level level) const {
 		if constexpr (!std::is_same_v<Level, int>) { constexpr uint32_t value = level_offset(B, Level{}); return value; }
-		else return offsets[level];
+		else return static_cast<uint32_t>(level_offset(B, level));
 	}
 
 	// Calls f(value, position in a signature) for the values of a prefix.
@@ -153,7 +150,7 @@ struct BlockWord {
 			uint32_t inner = i;
 			uint64_t position = base[k];
 			repeat(k + one, [&](auto j) {
-				position += inner % B * strides[j];
+				position += (inner % B) * strides[j];
 				inner /= B;
 			});
 			f(offset(k + one) + i, position);
@@ -182,42 +179,189 @@ struct WordOps {
 		});
 	}
 
+	// Factored depth-first Horner tree update for a fixed compile-time level L (L >= 1).
+	// Computes s[L] <- s[L] + sum_{r=0}^{L-1} (s[r] * (Sign z_r)...(Sign z_{L-1}) / (L-r)!)
+	// without allocating any temporary array and with O(B^L) FMAs instead of O(L * B^L).
+	template<int Sign, int L, int Depth>
+	__device__ __forceinline__ void multiply_exp_dfs(T* s, const T* z, T h_prev, uint32_t prefix_idx) const {
+		if constexpr (Depth == 0) {
+			constexpr T coeff = T(Sign) * (T(1) / T(L));
+			if constexpr (L == 1) {
+				unrolled(B, [&](uint32_t a) { s[a] = fma(coeff, z[a], s[a]); });
+			}
+			else {
+				unrolled(B, [&](uint32_t a) {
+					const T h = fma(coeff, z[a], s[a]);
+					multiply_exp_dfs<Sign, L, 1>(s, z, h, a);
+				});
+			}
+		}
+		else if constexpr (Depth == L - 1) {
+			constexpr uint32_t off = level_offset(B, L);
+			const T h_scaled = T(Sign) * h_prev;
+			const uint32_t base = off + prefix_idx * B;
+			unrolled(B, [&](uint32_t a) {
+				s[base + a] = fma(h_scaled, z[Depth * B + a], s[base + a]);
+			});
+		}
+		else {
+			constexpr uint32_t off = level_offset(B, Depth + 1);
+			constexpr T scale = T(Sign) * (T(1) / T(L - Depth));
+			const T h_scaled = h_prev * scale;
+			const uint32_t base = off + prefix_idx * B;
+			unrolled(B, [&](uint32_t a) {
+				const T h = fma(h_scaled, z[Depth * B + a], s[base + a]);
+				multiply_exp_dfs<Sign, L, Depth + 1>(s, z, h, prefix_idx * B + a);
+			});
+		}
+	}
+
 	// s <- s * exp(Sign z) for levels 1 to top
 	template<int Sign, class Level>
 	__device__ __forceinline__ void multiply_exp(T* s, const T* z, Level top) const {
-		repeat(top, [&](auto i) {
-			const auto level = top - i;
-			unrolled(w.size(level), [&](uint32_t inner) {
-				uint32_t prefix[Word::CAPACITY];
-				repeat(level, [&](auto j) { prefix[level - 1 - j] = j == 0 ? inner : prefix[j == 0 ? 0 : level - j] / B; });
-				T value = T(0);
-				repeat(level, [&](auto j) {
-					const uint32_t letter = j == 0 ? prefix[0] : prefix[j] - prefix[j == 0 ? 0 : j - 1] * B;
-					const T increment = T(Sign) * reciprocal<T>(level - j) * z[j * B + letter];
-					const T previous = s[w.offset(j + one) + prefix[j]];
-					value = j == 0 ? increment + previous : fma(value, increment, previous);
-				});
-				s[w.offset(level) + inner] = value;
+		if constexpr (!std::is_same_v<Level, int>) {
+			cuda_horner::static_for<Level{}>([&]<int I>() {
+				constexpr int L = Level{} - I;
+				multiply_exp_dfs<Sign, L, 0>(s, z, T(0), 0u);
 			});
+		}
+		else {
+			for (int i = 0; i < top; ++i) {
+				const int level = top - i;
+				const uint32_t lvl_sz = w.size(level);
+				const uint32_t lvl_off = w.offset(level);
+				for (uint32_t inner = 0; inner < lvl_sz; ++inner) {
+					uint32_t prefix[Word::CAPACITY];
+					uint32_t cur = inner;
+					for (int j = level - 1; j >= 0; --j) { prefix[j] = cur; cur /= B; }
+					T value = T(0);
+					for (int j = 0; j < level; ++j) {
+						const uint32_t letter = j == 0 ? prefix[0] : prefix[j] - prefix[j - 1] * B;
+						const T increment = T(Sign) * reciprocal<T>(level - j) * z[j * B + letter];
+						const T previous = s[w.offset(j + 1) + prefix[j]];
+						value = j == 0 ? increment + previous : fma(value, increment, previous);
+					}
+					s[lvl_off + inner] = value;
+				}
+			}
+		}
+	}
+
+	// Zero-buffer depth-first pull_exp for fixed compile-time level L >= 2 (replaces grad of s * exp(z) by that of s).
+	template<int L, int Depth>
+	__device__ __forceinline__ T pull_exp_dfs_level(T* grad, const T* z, uint32_t prefix_idx) const {
+		if constexpr (Depth == 0) {
+			unrolled(B, [&](uint32_t a) {
+				const T dh = pull_exp_dfs_level<L, 1>(grad, z, a);
+				grad[a] += dh;
+			});
+			return T(0);
+		}
+		else if constexpr (Depth == L - 1) {
+			constexpr uint32_t off = level_offset(B, L);
+			const uint32_t base = off + prefix_idx * B;
+			T acc = T(0);
+			unrolled(B, [&](uint32_t a) { acc = fma(grad[base + a], z[(L - 1) * B + a], acc); });
+			return acc;
+		}
+		else {
+			constexpr uint32_t off = level_offset(B, Depth + 1);
+			constexpr T invR = T(1) / T(L - Depth);
+			const uint32_t base = off + prefix_idx * B;
+			T acc = T(0);
+			unrolled(B, [&](uint32_t a) {
+				const T dh = pull_exp_dfs_level<L, Depth + 1>(grad, z, prefix_idx * B + a);
+				grad[base + a] += dh;
+				acc = fma(dh * invR, z[Depth * B + a], acc);
+			});
+			return acc;
+		}
+	}
+
+	// Zero-buffer exact analytic DFS Horner pullback for a fixed compile-time level L (L >= 1).
+	// Given s_in (levels 1..L-1 before exp(z)) and adj (containing adj_out[L]), adds contributions to
+	// adj[1..L-1] and z_grad[0..L-1]. Must be called in ASCENDING order L = 1, 2, ..., N.
+	template<int L, int Depth>
+	__device__ __forceinline__ T pull_horner_dfs_level(
+		const T* s_in, const T* z, T* adj, T* z_grad, T h_prev, uint32_t prefix_idx
+	) const {
+		if constexpr (L == 1) {
+			unrolled(B, [&](uint32_t a) { z_grad[a] += adj[a]; });
+			return T(0);
+		}
+		else if constexpr (Depth == 0) {
+			constexpr T invL = T(1) / T(L);
+			unrolled(B, [&](uint32_t a) {
+				const T h = fma(invL, z[a], s_in[a]);
+				const T dh = pull_horner_dfs_level<L, 1>(s_in, z, adj, z_grad, h, a);
+				adj[a] += dh;
+				z_grad[a] = fma(invL, dh, z_grad[a]);
+			});
+			return T(0);
+		}
+		else if constexpr (Depth == L - 1) {
+			constexpr uint32_t off = level_offset(B, L);
+			const uint32_t base = off + prefix_idx * B;
+			T dh_acc = T(0);
+			unrolled(B, [&](uint32_t a) {
+				const T g = adj[base + a];
+				z_grad[(L - 1) * B + a] = fma(g, h_prev, z_grad[(L - 1) * B + a]);
+				dh_acc = fma(g, z[(L - 1) * B + a], dh_acc);
+			});
+			return dh_acc;
+		}
+		else {
+			constexpr uint32_t off = level_offset(B, Depth + 1);
+			constexpr T invR = T(1) / T(L - Depth);
+			const T h_scaled = h_prev * invR;
+			const uint32_t base = off + prefix_idx * B;
+			T dh_acc = T(0);
+			unrolled(B, [&](uint32_t a) {
+				const T zv = z[Depth * B + a];
+				const T h = fma(h_scaled, zv, s_in[base + a]);
+				const T dh = pull_horner_dfs_level<L, Depth + 1>(s_in, z, adj, z_grad, h, prefix_idx * B + a);
+				adj[base + a] += dh;
+				const T dh_scaled = dh * invR;
+				z_grad[Depth * B + a] = fma(dh_scaled, h_prev, z_grad[Depth * B + a]);
+				dh_acc = fma(dh_scaled, zv, dh_acc);
+			});
+			return dh_acc;
+		}
+	}
+
+	// Exact analytic Horner pullback for s_out = s_in * exp(z) (compile-time N > 0, zero temporary buffer!).
+	__device__ __forceinline__ void horner_block_pullback(const T* s_in, const T* z, T* adj, T* z_grad) const {
+		static_assert(N > 0);
+		cuda_horner::static_for<N>([&]<int I>() {
+			pull_horner_dfs_level<I + 1, 0>(s_in, z, adj, z_grad, T(0), 0u);
 		});
 	}
 
-	// Replaces the gradient of s * exp(z) by that of s, as the sum of its contractions with z^k / k!.
+	// Replaces the gradient of s * exp(z) by that of s. Zero temporary buffer for compile-time N > 0.
 	__device__ __forceinline__ void pull_exp(T* grad, const T* z, T* buffer) const {
-		repeat(w.degree() - one, [&](auto i) {
-			const auto k = i + one;
-			const T* const source = k == 1 ? grad : buffer;
-			repeat(w.degree() - k, [&](auto j) {
-				const auto level = j + one;
-				unrolled(w.size(level), [&](uint32_t inner) {
-					const T* const row = source + w.offset(level + one) + inner * B;
-					T sum = T(0);
-					unrolled(B, [&](uint32_t c) { sum = fma(row[c], z[level * B + c], sum); });
-					buffer[w.offset(level) + inner] = reciprocal<T>(k) * sum;
+		if constexpr (N > 0) {
+			if constexpr (N > 1) {
+				cuda_horner::static_for<N - 1>([&]<int I>() {
+					pull_exp_dfs_level<I + 2, 0>(grad, z, 0u);
 				});
+			}
+		}
+		else {
+			repeat(w.degree() - one, [&](auto i) {
+				const auto k = i + one;
+				const T* const source = k == 1 ? grad : buffer;
+				repeat(w.degree() - k, [&](auto j) {
+					const auto level = j + one;
+					unrolled(w.size(level), [&](uint32_t inner) {
+						const T* const row = source + w.offset(level + one) + inner * B;
+						T sum = T(0);
+						unrolled(B, [&](uint32_t c) { sum = fma(row[c], z[level * B + c], sum); });
+						buffer[w.offset(level) + inner] = reciprocal<T>(k) * sum;
+					});
+				});
+				unrolled(w.offset(w.degree() - k + one), [&](uint32_t v) { grad[v] += buffer[v]; });
 			});
-			unrolled(w.offset(w.degree() - k + one), [&](uint32_t v) { grad[v] += buffer[v]; });
-		});
+		}
 	}
 
 	// out = F, or its transpose, applied to tensor index j of x
@@ -233,14 +377,41 @@ struct WordOps {
 		});
 	}
 
-	// s = F s, or with the transpose of F
+	// In-place F (or F^T) applied to tensor index j of x: uses only B registers instead of B^N.
+	template<bool Transpose, class Level, class Position>
+	__device__ __forceinline__ void apply_inplace(const T* f, T* x, Level level, Position j) const {
+		if constexpr (B == 1) {
+			const T fv = f[0];
+			unrolled(w.size(level), [&](uint32_t idx) { x[idx] *= fv; });
+		}
+		else {
+			const uint32_t trail = w.size(level - j - one);
+			const uint32_t lead_cnt = w.size(j);
+			unrolled(lead_cnt, [&](uint32_t lead) {
+				unrolled(trail, [&](uint32_t t) {
+					T* const fiber = x + lead * B * trail + t;
+					T vals[B];
+					unrolled(B, [&](uint32_t c) { vals[c] = fiber[c * trail]; });
+					unrolled(B, [&](uint32_t i) {
+						T sum = f[Transpose ? i : i * B] * vals[0];
+						cuda_horner::static_for<B - 1>([&]<int Cm1>() {
+							constexpr int c = Cm1 + 1;
+							sum = fma(f[Transpose ? c * B + i : i * B + c], vals[c], sum);
+						});
+						fiber[i * trail] = sum;
+					});
+				});
+			});
+		}
+	}
+
+	// s = F s, or with the transpose of F (in-place; buffer argument kept for signature compatibility).
 	template<bool Transpose>
-	__device__ __forceinline__ void apply_decay(T* s, const T* f, T* buffer) const {
+	__device__ __forceinline__ void apply_decay(T* s, const T* f, T* = nullptr) const {
 		repeat(w.degree(), [&](auto k) {
 			const auto level = k + one;
 			T* const x = s + w.offset(level);
-			repeat(level, [&](auto j) { apply<Transpose>(f + j * Word::MATRIX, j % 2 ? buffer : x, j % 2 ? x : buffer, level, j); });
-			if (level % 2) unrolled(w.size(level), [&](uint32_t i) { x[i] = buffer[i]; });
+			repeat(level, [&](auto j) { apply_inplace<Transpose>(f + j * Word::MATRIX, x, level, j); });
 		});
 	}
 };
@@ -262,9 +433,10 @@ __device__ __forceinline__ void load_decay(T* out, const BlockWord<N, B>& w, con
 // The change of the clock over the segments begin to end, as far as the path has them.
 template<typename T>
 __device__ __forceinline__ T elapsed(const EwInputs<T>& in, uint64_t path, uint64_t begin, uint64_t end) {
-	if (in.clock == nullptr) return in.input.time_scale * T(end - begin);
+	const uint64_t b = min(begin, in.layout.steps), e = min(end, in.layout.steps);
+	if (in.clock == nullptr) return in.input.time_scale * T(e - b);
 	const T* const clock = in.clock + path * in.layout.clock_stride;
-	return clock[min(end, in.layout.steps)] - clock[min(begin, in.layout.steps)];
+	return clock[e] - clock[b];
 }
 
 // The change of the clock for a table.
@@ -297,6 +469,206 @@ bool uses_weighted_path(const EwInputs<T>& in) { return !in.rows.stream || !fits
 
 constexpr uint64_t FULL_DEVICE = uint64_t(1) << 17;  // threads that keep a device busy
 
+inline uint64_t device_sm_count() {
+	static std::mutex mu;
+	static std::unordered_map<int, uint64_t> cache;
+	int dev = 0;
+	CUDA_CHECK(cudaGetDevice(&dev));
+	std::lock_guard lock(mu);
+	const auto it = cache.find(dev);
+	if (it != cache.end()) return it->second;
+	int sms = 0;
+	CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+	const uint64_t count = static_cast<uint64_t>(std::max(sms, 1));
+	cache.emplace(dev, count);
+	return count;
+}
+
+// Shared alignment-checked vectorized load/store helpers (safe for scalar_term=True).
+template<int TC, typename T>
+__device__ __forceinline__ void load_vec_(const T* src, T* dst, uint32_t valid = TC) {
+	if constexpr (TC == 4 && std::is_same_v<T, float>) {
+		if (valid >= 4u && (reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+			const float4 v = *reinterpret_cast<const float4*>(src);
+			dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+			return;
+		}
+	}
+	else if constexpr (TC == 2 && (std::is_same_v<T, float> || std::is_same_v<T, double>)) {
+		constexpr uintptr_t align = std::is_same_v<T, float> ? 7u : 15u;
+		if (valid >= 2u && (reinterpret_cast<uintptr_t>(src) & align) == 0) {
+			using Vec2 = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
+			const Vec2 v = *reinterpret_cast<const Vec2*>(src);
+			dst[0] = v.x; dst[1] = v.y;
+			return;
+		}
+	}
+	cuda_horner::static_for<TC>([&]<int I>() { dst[I] = (I < valid) ? src[I] : T(0); });
+}
+
+template<int TC, typename T>
+__device__ __forceinline__ void load_add_vec_(const T* src, T* dst, uint32_t valid = TC) {
+	T tmp[TC];
+	load_vec_<TC>(src, tmp, valid);
+	cuda_horner::static_for<TC>([&]<int I>() { dst[I] += tmp[I]; });
+}
+
+template<int TC, typename T>
+__device__ __forceinline__ void store_vec_(T* dst, const T* src, uint32_t valid = TC) {
+	if constexpr (TC == 4 && std::is_same_v<T, float>) {
+		if (valid >= 4u && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+			*reinterpret_cast<float4*>(dst) = make_float4(src[0], src[1], src[2], src[3]);
+			return;
+		}
+	}
+	else if constexpr (TC == 2 && (std::is_same_v<T, float> || std::is_same_v<T, double>)) {
+		constexpr uintptr_t align = std::is_same_v<T, float> ? 7u : 15u;
+		if (valid >= 2u && (reinterpret_cast<uintptr_t>(dst) & align) == 0) {
+			using Vec2 = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
+			*reinterpret_cast<Vec2*>(dst) = Vec2{ src[0], src[1] };
+			return;
+		}
+	}
+	cuda_horner::static_for<TC>([&]<int I>() { if (I < valid) dst[I] = src[I]; });
+}
+
+// Prefix-tree trailing-letter tile decoder shared by collapsed B=1 and tiled window kernels.
+template<int N, int TC>
+struct TiledPrefix {
+	uint32_t c_tiles, c0, valid;
+	uint32_t l[N - 1], run_k[N - 1], per_k[N - 1];
+	uint64_t pre_pos[N - 1], top_pos;
+	int first_owned;
+	bool pow2_dim, pow2_ct;
+
+	__device__ __forceinline__ TiledPrefix(uint64_t lane, bool active, uint32_t dim) {
+		c_tiles = (dim + TC - 1u) / TC;
+		pow2_dim = (dim & (dim - 1u)) == 0u;
+		pow2_ct = (c_tiles & (c_tiles - 1u)) == 0u;
+		const uint32_t p = active ? static_cast<uint32_t>(lane / c_tiles) : 0u;
+		const uint32_t ct = active ? static_cast<uint32_t>(lane - static_cast<uint64_t>(p) * c_tiles) : 0u;
+		c0 = ct * TC;
+		valid = (active && c0 < dim) ? min(static_cast<uint32_t>(TC), dim - c0) : 0u;
+		uint32_t tmp = p;
+		cuda_horner::static_for<N - 1>([&]<int I>() {
+			constexpr int k = (N - 2) - I;
+			const uint32_t q = tmp / dim;
+			l[k] = tmp - q * dim;
+			tmp = q;
+		});
+		first_owned = N - 1;
+		if (ct == 0u) {
+			first_owned = N - 2;
+			for (int k = N - 2; k >= 1; --k) {
+				if (l[k] == 0u) first_owned = k - 1;
+				else break;
+			}
+		}
+		uint64_t lvl_off = 0, stride = dim, idx = 0;
+		cuda_horner::static_for<N - 1>([&]<int K>() {
+			idx = idx * dim + l[K];
+			pre_pos[K] = lvl_off + idx;
+			lvl_off += stride;
+			stride *= dim;
+		});
+		top_pos = lvl_off + idx * dim + c0;
+		if (pow2_dim && pow2_ct) {
+			uint32_t r = c_tiles;
+			cuda_horner::static_for<N - 1>([&]<int I>() {
+				constexpr int k = (N - 2) - I;
+				run_k[k] = min(r, 32u);
+				per_k[k] = r * dim;
+				r *= dim;
+			});
+		}
+	}
+};
+
+// Zero-atomic per-warp butterfly reduction (when warp_buf) or warp-reduced atomicAdd into dst_row[0..dim-1].
+template<typename T, int N, int TC>
+__device__ __forceinline__ void reduce_tiled_grads_(
+	const TiledPrefix<N, TC>& tp, bool active, bool warp_buf, uint32_t lane_w,
+	T* dst_row, const T* pre_g, const T* top_g
+) {
+	if (warp_buf || (tp.pow2_ct && tp.c_tiles <= 16u)) {
+		cuda_horner::static_for<TC>([&]<int TIdx>() {
+			T v = top_g[TIdx];
+			for (uint32_t st = tp.c_tiles; st < 32u; st <<= 1) v += __shfl_down_sync(0xffffffff, v, st);
+			if (active && lane_w < tp.c_tiles && TIdx < tp.valid) {
+				if (warp_buf) dst_row[tp.c0 + TIdx] = v;
+				else myAtomicAdd(dst_row + tp.c0 + TIdx, v);
+			}
+		});
+		if (warp_buf) __syncwarp();
+	}
+	else if (active) {
+		cuda_horner::static_for<TC>([&]<int TIdx>() { if (TIdx < tp.valid) myAtomicAdd(dst_row + tp.c0 + TIdx, top_g[TIdx]); });
+	}
+	if (warp_buf || (tp.pow2_dim && tp.pow2_ct)) {
+		cuda_horner::static_for<N - 1>([&]<int K>() {
+			T v = pre_g[K];
+			const uint32_t rw = tp.run_k[K];
+			for (uint32_t st = 1u; st < rw; st <<= 1) v += __shfl_down_sync(0xffffffff, v, st);
+			for (uint32_t st = tp.per_k[K]; st < 32u; st <<= 1) v += __shfl_down_sync(0xffffffff, v, st);
+			if (active && (lane_w & (rw - 1u)) == 0u && lane_w < tp.per_k[K]) {
+				if (warp_buf) dst_row[tp.l[K]] += v;
+				else myAtomicAdd(dst_row + tp.l[K], v);
+			}
+			if (warp_buf) __syncwarp();
+		});
+	}
+	else if (active) {
+		cuda_horner::static_for<N - 1>([&]<int K>() { myAtomicAdd(dst_row + tp.l[K], pre_g[K]); });
+	}
+}
+
+// Pullback of horner_chain_eval_<T, K, L, false>(s, w):
+// Forward: h[0] = s[0] + w[0]/L, h[i] = s[i] + h[i-1] * w[i] / (L - i), out = h[K-1].
+template<typename T, int K, int L>
+__device__ __forceinline__ void horner_chain_pullback_(
+	const T* s, const T* w, T g_out, T* adj_s, T* dw
+) {
+	T h[K];
+	h[0] = fma(w[0], T(1) / T(L), s[0]);
+	cuda_horner::static_for<K - 1>([&]<int I>() {
+		h[I + 1] = fma(h[I] * (T(1) / T(L - (I + 1))), w[I + 1], s[I + 1]);
+	});
+	T d = g_out;
+	cuda_horner::static_for<K - 1>([&]<int RI>() {
+		constexpr int i = (K - 1) - RI;
+		adj_s[i] += d;
+		const T ds = d * (T(1) / T(L - i));
+		dw[i] = fma(ds, h[i - 1], dw[i]);
+		d = ds * w[i];
+	});
+	adj_s[0] += d;
+	dw[0] = fma(d, T(1) / T(L), dw[0]);
+}
+
+// Exact substep-collapsed direct kernels (B=1 uniform N=2..4; B=2 N=2 uniform streaming).
+template<typename T>
+bool uses_fast_forward(const EwInputs<T>& in) {
+	const EwLayout& l = in.layout;
+	if (l.step_tables != 0) return false;
+	if (l.block == 1 && in.degree >= 2 && in.degree <= 4 && l.dimension <= 64 &&
+		host_power(l.dimension, in.degree) <= (uint64_t(1) << 22)) {
+		return in.rows.stream || ((2 * (in.rows.size - 1) + l.decay_size()) * sizeof(T) <= CUDA_BASE_DYNAMIC_SMEM);
+	}
+	if (in.rows.stream && l.block == 2 && in.degree == 2 && l.substeps <= 32 && l.dimension * sizeof(T) <= 16384) return true;
+	return false;
+}
+
+template<typename T>
+bool uses_fast_backward(const EwInputs<T>& in) {
+	if (!in.rows.stream) return false;
+	const EwLayout& l = in.layout;
+	if (l.step_tables != 0) return false;
+	if (l.block == 1 && in.degree >= 2 && in.degree <= 4 && l.dimension <= 64 &&
+		host_power(l.dimension, in.degree) <= (uint64_t(1) << 22)) return true;
+	if (l.block == 2 && in.degree == 2 && l.substeps <= 32 && 2 * l.dimension * sizeof(T) <= 16384) return true;
+	return false;
+}
+
 // Into how many parts idle threads can split the work of `threads` threads, a power of two up to `limit`.
 inline uint64_t split_parts(uint64_t threads, uint64_t limit) {
 	uint64_t parts = 1;
@@ -304,19 +676,50 @@ inline uint64_t split_parts(uint64_t threads, uint64_t limit) {
 	return parts;
 }
 
+// Estimate total warps launched per span for `paths` paths so span splitting targets real GPU occupancy.
+template<typename T>
+uint64_t estimate_base_warps(const EwInputs<T>& in, uint64_t paths, bool backward) {
+	const EwLayout& l = in.layout;
+	const bool fast = backward ? uses_fast_backward(in) : uses_fast_forward(in);
+	const bool tiled_words = (fast && l.block == 1) || (!fast && uses_weighted_path(in) && in.degree >= 2 && in.degree <= 4);
+	if (tiled_words) {
+		const uint64_t P = host_power(l.dimension, in.degree - 1);
+		const uint64_t tc = (l.dimension >= 4 && P * ((l.dimension + 3) / 4) >= 32) ? 4
+			: ((l.dimension >= 2 && P * ((l.dimension + 1) / 2) >= 32) ? 2 : 1);
+		const uint64_t lanes = P * ((l.dimension + tc - 1) / tc);
+		return (checked_cuda_size_mul(paths, lanes, "CUDA ew_sig") + 31) / 32;
+	}
+	const uint64_t words = host_power((!fast && uses_weighted_path(in)) ? l.dimension : l.blocks(), in.degree);
+	return (checked_cuda_size_mul(paths, words, "CUDA ew_sig") + 31) / 32;
+}
+
 // The logarithm of the number of spans to split `paths` paths into that are processed together.
 template<typename T>
 uint32_t choose_span_bits(const EwInputs<T>& in, uint64_t paths, bool backward) {
 	const EwLayout& layout = in.layout;
 	uint32_t bits = 0;
+	const uint64_t sms = device_sm_count();
 	if (in.rows.stream) {
-		// The spans are taken twice, which needs idle threads and more than two spans
-		if (layout.steps < 256) return 0;
-		const uint64_t words = host_power(uses_weighted_path(in) ? layout.dimension : layout.blocks(), in.degree);
-		if (checked_cuda_size_mul(paths, words, "CUDA ew_sig") >= FULL_DEVICE / 4) return 0;
-		while ((uint64_t(128) << bits) <= layout.steps) ++bits;
+		if (layout.steps < 128) return 0;
+		const uint64_t base_warps = std::max<uint64_t>(1, estimate_base_warps(in, paths, backward));
+		const bool b1_collapsed = layout.block == 1 && layout.step_tables == 0 && in.degree >= 2 && in.degree <= 4;
+		// Splitting doubles compute (Pass 1 + Pass 2 + SpanScan), so only split when occupancy is genuinely low!
+		const uint64_t min_warps = (backward ? 8 : (b1_collapsed ? 4 : 6)) * sms;
+		const uint64_t target_warps = (backward ? (b1_collapsed ? 16 : 20) : (b1_collapsed ? 8 : 12)) * sms;
+		const uint64_t min_span_steps = backward ? 32 : 64;
+		if (base_warps < min_warps) {
+			while ((base_warps << bits) < target_warps && (min_span_steps << bits) <= layout.steps && bits < 6) ++bits;
+		}
+		while (bits > 0 && (in.rows.size << bits) > layout.steps * std::max<uint64_t>(layout.substeps, 1) * layout.dimension * 4) --bits;
 	}
 	else if (!backward) {
+		if (uses_fast_forward(in)) {
+			if (layout.steps < 256) return 0;
+			const uint64_t base_warps = std::max<uint64_t>(1, estimate_base_warps(in, paths, false));
+			const uint64_t target_warps = 8 * sms;
+			while ((base_warps << bits) < target_warps && (uint64_t(128) << bits) <= layout.steps && bits < 6) ++bits;
+			return bits;
+		}
 		while ((uint64_t(1) << 2 * bits) <= layout.steps && (uint64_t(2) << bits) <= layout.steps) ++bits;  // about 2 sqrt(steps) spans
 		// The signatures of the spans should not be larger than the path
 		while (bits > 0 && (in.rows.size << bits) > layout.steps * layout.substeps * layout.dimension) --bits;

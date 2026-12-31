@@ -87,11 +87,12 @@ void compute_span_signatures(const EwInputs<T>& in, const Spans& spans, const T*
 // increments given the signatures `sig`. These do not use F, so the gradients of the decay and the clock
 // through it are added to their outputs. `clock_out` can be null.
 template<typename T>
-void compute_weighted_states(const EwInputs<T>& in, T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream);
+void compute_weighted_states(const EwInputs<T>& in, const T* tables, T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream);
 
 template<typename T>
 void pull_weighted_states(
-	const EwInputs<T>& in, T* increments, const T* derivs, const T* sig, T* increment_grads, T* decay_out, T* clock_out,
+	const EwInputs<T>& in, const T* tables, T* increments, const T* derivs, const T* sig, T* increment_grads,
+	T* path_out, T* table_grads, T* decay_out, T* clock_out,
 	uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream);
 
 // Values of scratch space for these two.
