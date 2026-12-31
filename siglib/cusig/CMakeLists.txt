@@ -102,6 +102,8 @@ add_library(cusig SHARED
     signature/cu_signature_backprop.cu
     prefix_suffix/cu_prefix_suffix.cu
     signature/cu_sig_combine.cu
+    lasso/cu_sig_lasso.cu
+    ../shared/sig_lasso_working_set.cpp
     cache_lifecycle/cusig_lifecycle.cu
 )
 

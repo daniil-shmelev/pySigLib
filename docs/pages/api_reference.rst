@@ -17,4 +17,5 @@ The reference below describes the base ``pysiglib`` API. See :doc:`torch_api` an
 * :doc:`signature_kernels`
 * :doc:`signature_kernel_metrics`
 * :doc:`streams`
+* :doc:`models`
 * :doc:`backprop`

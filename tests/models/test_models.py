@@ -17,9 +17,17 @@ import importlib
 
 import pysiglib
 import pysiglib.models
+from pysiglib.models import SigLasso, SigLassoCV, sig_lasso_path
 
 
 def test_models_subpackage_importable():
     mod = importlib.import_module("pysiglib.models")
     assert mod is pysiglib.models
     assert hasattr(mod, "__all__")
+    assert set(mod.__all__) == {"SigLasso", "SigLassoCV", "sig_lasso_path"}
+    assert mod.SigLasso is SigLasso
+    assert mod.SigLassoCV is SigLassoCV
+    assert mod.sig_lasso_path is sig_lasso_path
+    for name in mod.__all__:
+        assert not hasattr(pysiglib, name)
+        assert not hasattr(pysiglib.torch_api, name)

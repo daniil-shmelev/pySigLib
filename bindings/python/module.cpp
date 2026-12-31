@@ -28,4 +28,5 @@ NB_MODULE(_pysiglib, m) {
     pysiglib_nb::bind_log_sig(m);
     pysiglib_nb::bind_branched(m);
     pysiglib_nb::bind_kernels(m);
+    pysiglib_nb::bind_lasso(m);
 }

@@ -19,6 +19,7 @@ add_library(cpsig SHARED
     common/cp_path_transforms.cpp
     kernels/cp_polynomial_sig_kernel.cpp
     signature/cp_sig_coef.cpp
+    lasso/cp_sig_lasso.cpp
     kernels/cp_sig_kernel.cpp
     signature/cp_signature.cpp
     common/cp_utils.cpp
@@ -30,6 +31,20 @@ add_library(cpsig SHARED
 
 include(FetchContent)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/BLAS.cmake")
+
+add_library(pysiglib_lasso_cpu OBJECT
+    ../shared/sig_lasso_working_set.cpp
+)
+target_include_directories(pysiglib_lasso_cpu PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../shared"
+)
+target_compile_features(pysiglib_lasso_cpu PRIVATE cxx_std_20)
+set_target_properties(pysiglib_lasso_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    target_compile_options(pysiglib_lasso_cpu PRIVATE /Zi)
+endif()
+target_sources(cpsig PRIVATE $<TARGET_OBJECTS:pysiglib_lasso_cpu>)
 
 set(TBB_TEST OFF CACHE BOOL "" FORCE)
 set(TBB_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -120,6 +135,7 @@ set(_cpsig_kernels
     kernels/cp_polynomial_sig_kernel_impl.cpp
     signature/cp_sig_coef_impl.cpp
     signature/cp_word_coef_impl.cpp
+    lasso/cp_sig_lasso_impl.cpp
     signature/cp_sig_combine_impl.cpp
     signature/cp_sig_join_impl.cpp
     kernels/cp_sig_kernel_impl.cpp
