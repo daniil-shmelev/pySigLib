@@ -23,6 +23,7 @@ import torch
 
 import pysiglib
 from pysiglib.models import SigLasso, SigLassoCV
+from pysiglib.models.sig_lasso import _predict_linear
 
 
 def test_response_search_under_memory_limit():
@@ -461,6 +462,24 @@ def test_pickle_round_trip(backend):
 
 
 CUDA_AVAILABLE = pysiglib.BUILT_WITH_CUDA and torch.cuda.is_available()
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")
+@pytest.mark.parametrize("degree", [5, 17])
+def test_cuda_predict_more_than_65535_words(degree):
+    words = list(product(range(16), repeat=4)) + [(0,) * degree]
+    paths = torch.zeros((1, 2, 16), device="cuda", dtype=torch.float64)
+    paths[0, 1, 0] = -1.0
+    paths[0, 1, -1] = 0.5
+    coef = paths.new_zeros((len(words), 3))
+    coef[0, 0] = coef[-2, 1] = coef[-1, 2] = 1.0
+
+    pred = _predict_linear(
+        paths, words=words, coef=coef, intercept=paths.new_zeros(3), degree=degree,
+        dimension=16, time_aug=False, lead_lag=False, end_time=1.0,
+    )
+    # On a single unit-variation segment the rescaled features are products of increments.
+    torch.testing.assert_close(pred, paths.new_tensor([[1.0, 0.5**4, (-1.0)**degree]]))
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA backend not available")

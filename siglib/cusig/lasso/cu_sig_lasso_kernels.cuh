@@ -3592,7 +3592,7 @@ __global__ void eval_words_horner_d_kernel(
     bool scale_by_factorial
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t h = blockIdx.y;
+    const uint64_t h = cuda_batch_index();
     if (i >= n_pad || h >= n_words) return;
     if (i >= n || l == 0) { out_cols_d[h * n_pad + i] = 0.0; return; }
 
@@ -3633,7 +3633,7 @@ __global__ void eval_words_general_d_kernel(
     bool scale_by_factorial
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t h = blockIdx.y;
+    const uint64_t h = cuda_batch_index();
     if (i >= n_pad || h >= n_words) return;
     if (i >= n || l == 0) { out_cols_d[h * n_pad + i] = 0.0; return; }
 

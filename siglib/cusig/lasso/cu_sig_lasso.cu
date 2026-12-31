@@ -657,18 +657,21 @@ public:
         auto d_offsets = alloc_dev<uint64_t>(h_offsets.size());
         CUDA_CHECK(cudaMemcpyAsync(d_letters.get(), h_letters.data(), h_letters.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(d_offsets.get(), h_offsets.data(), h_offsets.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
-        dim3 grid(ceil_div_u32(n_pad_, kBlockSize), static_cast<unsigned int>(h_count));
-        if (max_deg <= 16) {
-            eval_words_horner_d_kernel<<<grid, kBlockSize, 0, stream_>>>(
-                d_inc_d_.get(), d_letters.get(), d_offsets.get(), d_inv_weights_.get(), d_weights_.get(),
-                d_out.get(), h_count, n, n_pad_, l, scale_by_factorial);
-        } else {
-            auto d_scratch = alloc_dev<double>(siglasso::multiply(siglasso::multiply(h_count, max_deg + 1), n_pad_));
-            eval_words_general_d_kernel<<<grid, kBlockSize, 0, stream_>>>(
-                d_inc_d_.get(), d_letters.get(), d_offsets.get(), d_inv_weights_.get(), d_weights_.get(),
-                d_scratch.get(), d_out.get(), h_count, max_deg, n, n_pad_, l, scale_by_factorial);
+        for (size_t offset = 0; offset < h_count; ) {
+            const auto chunk = make_cuda_batch_grid_chunk(ceil_div_u32(n_pad_, kBlockSize), h_count, offset);
+            if (max_deg <= 16) {
+                eval_words_horner_d_kernel<<<chunk.grid, kBlockSize, 0, stream_>>>(
+                    d_inc_d_.get(), d_letters.get(), d_offsets.get() + offset, d_inv_weights_.get(), d_weights_.get(),
+                    d_out.get() + offset * n_pad_, chunk.size, n, n_pad_, l, scale_by_factorial);
+            } else {
+                auto d_scratch = alloc_dev<double>(siglasso::multiply(siglasso::multiply(chunk.size, max_deg + 1), n_pad_));
+                eval_words_general_d_kernel<<<chunk.grid, kBlockSize, 0, stream_>>>(
+                    d_inc_d_.get(), d_letters.get(), d_offsets.get() + offset, d_inv_weights_.get(), d_weights_.get(),
+                    d_scratch.get(), d_out.get() + offset * n_pad_, chunk.size, max_deg, n, n_pad_, l, scale_by_factorial);
+            }
+            check_cuda_kernel_launch();
+            offset += chunk.size;
         }
-        check_cuda_kernel_launch();
         return d_out;
     }
 
@@ -2507,19 +2510,20 @@ void sig_working_set_predict_cuda_impl(
                 nullptr, d_active_ch.get(), cnt, cnt_pad, length, d, n_used);
             check_cuda_kernel_launch();
         }
-        {
-            dim3 grid(ceil_div_u32(cnt_pad, kBlockSize), static_cast<unsigned int>(words));
+        for (size_t offset = 0; offset < words; ) {
+            const auto chunk = make_cuda_batch_grid_chunk(ceil_div_u32(cnt_pad, kBlockSize), words, offset);
             if (max_deg <= 16) {
-                eval_words_horner_d_kernel<<<grid, kBlockSize, 0, stream>>>(
-                    d_inc_used.get(), d_letters.get(), d_offsets.get(), d_inv_w.get(), d_w.get(),
-                    d_phi.get(), words, cnt, cnt_pad, segments, true);
+                eval_words_horner_d_kernel<<<chunk.grid, kBlockSize, 0, stream>>>(
+                    d_inc_used.get(), d_letters.get(), d_offsets.get() + offset, d_inv_w.get(), d_w.get(),
+                    d_phi.get() + offset * cnt_pad, chunk.size, cnt, cnt_pad, segments, true);
             } else {
-                StreamCudaBuf<double> d_scratch(siglasso::multiply(siglasso::multiply(words, max_deg + 1), cnt_pad) * sizeof(double), stream);
-                eval_words_general_d_kernel<<<grid, kBlockSize, 0, stream>>>(
-                    d_inc_used.get(), d_letters.get(), d_offsets.get(), d_inv_w.get(), d_w.get(),
-                    d_scratch.get(), d_phi.get(), words, max_deg, cnt, cnt_pad, segments, true);
+                StreamCudaBuf<double> d_scratch(siglasso::multiply(siglasso::multiply(chunk.size, max_deg + 1), cnt_pad) * sizeof(double), stream);
+                eval_words_general_d_kernel<<<chunk.grid, kBlockSize, 0, stream>>>(
+                    d_inc_used.get(), d_letters.get(), d_offsets.get() + offset, d_inv_w.get(), d_w.get(),
+                    d_scratch.get(), d_phi.get() + offset * cnt_pad, chunk.size, max_deg, cnt, cnt_pad, segments, true);
             }
             check_cuda_kernel_launch();
+            offset += chunk.size;
         }
 
         {
