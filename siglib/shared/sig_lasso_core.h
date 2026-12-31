@@ -29,6 +29,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -358,11 +359,38 @@ public:
             metadata = budget->reserve(multiply(o.samples, 64) + multiply(o.degree + o.dimension + o.targets, 256) + 4096, budget);
     }
     virtual ~Backend() = default;
-    virtual Array alloc(size_t size) = 0;
-    virtual void fill(const Array&, double) = 0;
-    virtual void copy(const double*, double*, size_t) = 0;
-    virtual double dot(const double*, const double*, size_t) = 0;
-    virtual double gram_dot(const double*, const double*, size_t) = 0;
+    virtual Array alloc(size_t size) {
+        const size_t bytes = multiply(size, sizeof(double));
+        budget->acquire(bytes);
+        double* data = nullptr;
+        try { data = new double[size]; } catch (...) { budget->release(bytes); throw; }
+        return {data, size, std::shared_ptr<void>(data, [account = budget, bytes](void* p) {
+            delete[] static_cast<double*>(p);
+            account->release(bytes);
+        })};
+    }
+    virtual void fill(const Array& a, double value) { std::fill_n(a.data, a.size, value); }
+    virtual void copy(const double* from, double* to, size_t n) { if (n) std::copy_n(from, n, to); }
+    virtual double dot(const double* a, const double* b, size_t n) {
+        double sum = 0.0, err = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double val = a[i] * b[i], next = sum + val;
+            err += std::abs(sum) >= std::abs(val) ? (sum - next) + val : (val - next) + sum;
+            sum = next;
+        }
+        return finite(sum + err);
+    }
+    virtual double bound_dot(const double* a, const double* b, size_t n) {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4) { s0 += a[i] * b[i]; s1 += a[i + 1] * b[i + 1]; s2 += a[i + 2] * b[i + 2]; s3 += a[i + 3] * b[i + 3]; }
+        double total = (s0 + s1) + (s2 + s3);
+        for (; i < n; ++i) total += a[i] * b[i];
+        return std::isfinite(total) ? total : std::numeric_limits<double>::infinity();
+    }
+    virtual double gram_dot(const double* a, const double* b, size_t n) {
+        return options.tolerance >= 1e-10 && n <= 65536 ? bound_dot(a, b, n) : dot(a, b, n);
+    }
     virtual void bound_dots_multi(const double* a, const double* const* bs, size_t k, size_t n, double* out) {
         for (size_t t = 0; t < k; ++t) out[t] = bound_dot(a, bs[t], n);
     }
@@ -370,28 +398,42 @@ public:
         for (size_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
     }
     virtual void parallel_for(size_t count, const std::function<void(size_t, size_t)>& fn) { fn(0, count); }
-    virtual double absolute_sum(const Array&) = 0;
-    virtual void axpy(double, const double*, double*, size_t) = 0;
-    virtual void scale(double, double*, size_t) = 0;
-    virtual double center(double*, size_t, bool) = 0;
-    virtual void correlations(const std::vector<Column>&, const Array&, std::vector<double>&) = 0;
+    virtual double absolute_sum(const Array& values) {
+        double total = 0.0;
+        for (size_t i = 0; i < values.size; ++i) total += std::abs(values.data[i]);
+        return finite(total);
+    }
+    virtual void axpy(double alpha, const double* a, double* b, size_t n) { for (size_t i = 0; i < n; ++i) b[i] += alpha * a[i]; }
+    virtual void scale(double value, double* data, size_t n) { for (size_t i = 0; i < n; ++i) data[i] *= value; }
+    virtual double center(double* data, size_t n, bool enabled) {
+        if (!enabled || !n) return 0.0;
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) sum += data[i];
+        const double mean = finite(sum / static_cast<double>(n));
+        for (size_t i = 0; i < n; ++i) data[i] -= mean;
+        return mean;
+    }
+    virtual void correlations(const std::vector<Column>& columns, const Array& v, std::vector<double>& out) {
+        out.resize(columns.size());
+        const double inv = 1.0 / static_cast<double>(v.size);
+        for (size_t j = 0; j < columns.size(); ++j) out[j] = dot(columns[j].values.data, v.data, v.size) * inv;
+    }
     virtual Channel channel(size_t a) {
         return {{increments.size ? increments.data + a * (options.length - 1) * options.samples : increments.data, 0, increments.owner}, 1};
     }
-    virtual double bound_dot(const double*, const double*, size_t) = 0;
     virtual void prepare() = 0;
     virtual std::unique_ptr<FeatureSearch> make_search();
     virtual size_t search_degree() const { return options.degree; }
-    virtual void moments(Node&) = 0;
-    virtual void begin_query(const Array&) = 0;
-    virtual double bound(const Probe&, const Array&, double threshold) = 0;
-    virtual void terminal_query(const Probe&, const Array&, double, const ActiveWords&, size_t, SearchResult&) = 0;
-    virtual NodePtr terminal_child(const Probe&) = 0;
-    virtual NodePtr child(const NodePtr&, size_t letter) = 0;
-    virtual NodePtr prediction_child(const NodePtr&, size_t letter, bool extendible) = 0;
+    virtual void moments(Node&) {}
+    virtual void begin_query(const Array&) {}
+    virtual double bound(const Probe&, const Array&, double) { return 0.0; }
+    virtual void terminal_query(const Probe&, const Array&, double, const ActiveWords&, size_t, SearchResult&) {}
+    virtual NodePtr terminal_child(const Probe&) { return {}; }
+    virtual NodePtr child(const NodePtr&, size_t) { return {}; }
+    virtual NodePtr prediction_child(const NodePtr&, size_t, bool) { return {}; }
     virtual Array response(size_t target) = 0;
     virtual void export_result(const Result&, const SigLassoOutput&) = 0;
-    virtual bool parallel_search(const NodePtr&, const Array&, double, const ActiveWords&, size_t, SearchResult&) = 0;
+    virtual bool parallel_search(const NodePtr&, const Array&, double, const ActiveWords&, size_t, SearchResult&) { return false; }
     virtual Word to_external_word(const Word& w) const { return w; }
     virtual Word to_internal_word(const Word& w) const { return w; }
     virtual bool has_channel_permutation() const { return false; }
@@ -607,5 +649,166 @@ inline std::unique_ptr<FeatureSearch> Backend::make_search() { return std::make_
 Array null_residual(Backend&, size_t target);
 Result fit(Backend&, const std::vector<double>& alphas, const std::vector<Word>& initial,
            FeatureSearch* prepared = nullptr, const Result* previous = nullptr);
+
+inline SearchOptions parse_search_options(const SigLassoOptions* options, uint32_t flags,
+                                          const uint64_t* letters, const uint64_t* offsets, uint64_t words, bool predict) {
+    const bool exact_deg = !predict && (flags & 0x100u) != 0;
+    if ((flags & ~(0x100u | SIG_LASSO_REPORT | SIG_LASSO_HISTORY | SIG_LASSO_COUNT_BOUNDS)) != 0 || (predict && flags != 0))
+        throw std::invalid_argument("Invalid Lasso flags");
+    if (!options || !options->samples || !options->length || !options->dimension || !options->targets || !options->degree || options->degree > 170)
+        throw std::invalid_argument("Invalid Lasso dimensions or degree");
+    if (words && (!letters || !offsets || offsets[0] != 0))
+        throw std::invalid_argument("Invalid packed Lasso words");
+    for (size_t j = 0; j < words; ++j) {
+        if (offsets[j + 1] <= offsets[j] || offsets[j + 1] - offsets[j] > options->degree ||
+            (exact_deg && offsets[j + 1] - offsets[j] != options->degree))
+            throw std::invalid_argument("Invalid Lasso word length");
+        for (size_t k = offsets[j]; k < offsets[j + 1]; ++k)
+            if (letters[k] >= options->dimension) throw std::invalid_argument("Invalid Lasso word letter");
+    }
+    SearchOptions result(*options, predict);
+    result.exact_degree = exact_deg;
+    result.report = flags & SIG_LASSO_REPORT;
+    result.history = flags & SIG_LASSO_HISTORY;
+    result.count_bounds = flags & (SIG_LASSO_COUNT_BOUNDS | SIG_LASSO_HISTORY);
+    if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= 8) {
+        const size_t batch = ((result.degree == 2 || result.degree == 3) && result.dimension < 96) ? 5 : max_response_batch;
+        result.response_batch_size = std::min<size_t>(batch, result.targets);
+    }
+    return result;
+}
+
+inline std::vector<Word> unpack_initial_words(const uint64_t* letters, const uint64_t* offsets, uint64_t words) {
+    std::vector<Word> initial;
+    initial.reserve(words);
+    for (size_t j = 0; j < words; ++j) initial.emplace_back(letters + offsets[j], letters + offsets[j + 1]);
+    return initial;
+}
+
+template<typename BackendType>
+std::pair<double, size_t> compute_grid_scales(BackendType& backend, FeatureSearch& search, bool per_target, std::vector<double>& scales) {
+    const auto& settings = backend.options;
+    const size_t targets = settings.targets;
+    scales.assign(targets, 1.0);
+    std::vector<Array> null_res;
+    null_res.reserve(targets);
+    for (size_t t = 0; t < targets; ++t) null_res.push_back(null_residual(backend, t));
+    std::vector<double> lbs(targets, 0.0);
+    std::vector<size_t> lb_degs(targets, settings.exact_degree ? settings.degree : 1);
+    backend.probe_max_lower_bounds(null_res, settings.exact_degree, lbs, lb_degs);
+    std::vector<double> batch_scales = lbs;
+    size_t batch_deg = settings.exact_degree ? settings.degree : 1, scale_degree = 1;
+    double best_lb = 0.0, scale = 1.0;
+    for (size_t t = 0; t < targets; ++t) if (lbs[t] > best_lb) { best_lb = lbs[t]; batch_deg = lb_degs[t]; }
+    if (search.query_max_batch(null_res, per_target, batch_scales, batch_deg)) {
+        double highest = 0.0;
+        for (size_t t = 0; t < targets; ++t) if (batch_scales[t] > 0.0) { scales[t] = batch_scales[t]; highest = std::max(highest, batch_scales[t]); }
+        if (highest > 0.0) { scale = highest; scale_degree = batch_deg; if (!per_target) std::fill(scales.begin(), scales.end(), scale); }
+        return {scale, scale_degree};
+    }
+    double highest = 0.0;
+    if (!per_target) {
+        const double seed_max = *std::max_element(lbs.begin(), lbs.end());
+        for (size_t t = 0; t < targets; ++t) {
+            if (!backend.absolute_sum(null_res[t])) continue;
+            const double seed = highest > 0.0 ? highest : (seed_max > 0.0 ? seed_max * (1.0 - 1e-5) : 0.0);
+            const auto found = search.query(null_res[t], seed, {}, 1);
+            if (!found.candidates.empty() && found.candidates.front().score > highest) {
+                highest = found.candidates.front().score; scale_degree = found.candidates.front().word.size();
+            }
+        }
+        if (highest > 0.0) { scale = highest; std::fill(scales.begin(), scales.end(), scale); }
+        return {scale, scale_degree};
+    }
+    std::vector<std::pair<Array, double>> seen_cols;
+    for (size_t t = 0; t < targets; ++t) {
+        if (!backend.absolute_sum(null_res[t])) continue;
+        double lb = lbs[t];
+        for (const auto& [col, wgt] : seen_cols)
+            lb = std::max(lb, std::abs(backend.dot(col.data, null_res[t].data, null_res[t].size)) / null_res[t].size * wgt);
+        const auto found = search.query(null_res[t], lb > 0.0 ? lb * (1.0 - 1e-5) : 0.0, {}, 1);
+        if (!found.candidates.empty() && found.candidates.front().score > 0.0) {
+            const auto& top = found.candidates.front();
+            scales[t] = top.score;
+            if (top.values.owner) seen_cols.emplace_back(top.values, backend.column_scale(top.word.size()));
+            if (top.score > highest) { highest = top.score; scale_degree = top.word.size(); }
+        }
+    }
+    if (highest > 0.0) scale = highest;
+    return {scale, scale_degree};
+}
+
+template<typename BackendType, typename T>
+void fit_penalties_driver(const T* path, const T* y, const double* grid, size_t steps, uint32_t relative,
+                          const std::vector<Word>& initial, SearchOptions settings,
+                          SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) {
+    auto budget = std::make_shared<Budget>(settings.memory_limit);
+    std::unique_ptr<BackendType> backend;
+    std::unique_ptr<FeatureSearch> search;
+    Result previous;
+    std::vector<double> penalties(settings.targets), scales(settings.targets, 1.0);
+    double scale = 1.0;
+    size_t scale_degree = 1;
+    for (size_t j = 0; j < steps; ++j) {
+        const auto started = Clock::now();
+        if (backend) backend->reset_stats();
+        for (;;) {
+            try {
+                if (!backend) {
+                    backend = std::make_unique<BackendType>(settings, path, y, budget);
+                    backend->prepare();
+                    search = backend->make_search();
+                    if (relative == 1 || relative == 2) { std::tie(scale, scale_degree) = compute_grid_scales(*backend, *search, relative == 2, scales); relative = 0; }
+                    backend->stats.preparation_seconds = elapsed(backend->started);
+                }
+                backend->started = started;
+                for (size_t t = 0; t < penalties.size(); ++t) {
+                    penalties[t] = finite(grid[j * penalties.size() + t] * scales[t]);
+                    if (penalties[t] == 0.0) throw std::underflow_error("Scaled Lasso penalty underflowed");
+                }
+                previous = fit(*backend, penalties, initial, search.get(), j ? &previous : nullptr);
+                break;
+            } catch (const BudgetExceeded&) {
+                if (settings.response_batch_size <= 1 && settings.subtree_workers <= 1) throw;
+                search.reset(); backend.reset();
+                settings.response_batch_size = (settings.response_batch_size + 1) / 2;
+                settings.subtree_workers = (settings.subtree_workers + 1) / 2;
+            }
+        }
+        if (j + 1 == steps || (settings.memory_limit && budget->available() < budget->peak())) { search.reset(); backend->release_fit_workspace(); }
+        if (export_result(*backend, previous, allocate, context, visit, j, scale, scale_degree)) {
+            search.reset(); backend->release_fit_workspace(); break;
+        }
+        if (!search) backend.reset();
+    }
+}
+
+template<typename BackendType, typename T, typename MakeOpts>
+void run_working_set_fit(const T* path, const T* y, const double* alphas, const uint64_t* letters, const uint64_t* offsets,
+                         uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate,
+                         void* context, MakeOpts&& make_opts) {
+    if (!path || !y || !alphas || !allocate) throw std::invalid_argument("Missing working-set input or output allocator");
+    const auto settings = make_opts(options, flags, letters, offsets, words, false);
+    if (!options->max_iter || !std::isfinite(options->tolerance) || options->tolerance <= 0 || options->loss > 3)
+        throw std::invalid_argument("Invalid working-set size, loss or tolerance");
+    for (size_t t = 0; t < options->targets; ++t)
+        if (!std::isfinite(alphas[t]) || alphas[t] <= 0) throw std::invalid_argument("Expected a positive finite penalty");
+    fit_penalties_driver<BackendType>(path, y, alphas, 1, 0, unpack_initial_words(letters, offsets, words), settings, allocate, nullptr, context);
+}
+
+template<typename BackendType, typename T, typename MakeOpts>
+void run_working_set_grid(const T* path, const T* y, const double* grid, uint64_t steps, uint32_t relative,
+                          const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags,
+                          const SigLassoOptions* options, SigLassoAllocator allocate, SigLassoGridVisitor visit,
+                          void* context, MakeOpts&& make_opts) {
+    const auto settings = make_opts(options, flags, letters, offsets, words, false);
+    if (!path || !y || !grid || !steps || !allocate || !visit || relative > 2 || options->loss > 3 ||
+        !options->max_iter || !std::isfinite(options->tolerance) || options->tolerance <= 0)
+        throw std::invalid_argument("Invalid Lasso penalty grid or fitting options");
+    const size_t count = multiply(steps, options->targets);
+    for (size_t j = 0; j < count; ++j)
+        if (!std::isfinite(grid[j]) || grid[j] <= 0) throw std::invalid_argument("Expected positive finite penalties");
+    fit_penalties_driver<BackendType>(path, y, grid, steps, relative, unpack_initial_words(letters, offsets, words), settings, allocate, visit, context);
+}
 
 } // namespace siglasso

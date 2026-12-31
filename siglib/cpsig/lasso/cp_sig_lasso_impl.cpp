@@ -3075,183 +3075,25 @@ public:
 
 static siglasso::SearchOptions search_options(const SigLassoOptions* options, uint32_t flags,
         const uint64_t* letters, const uint64_t* offsets, uint64_t words, bool predict) {
-    const bool exact_deg = !predict && (flags & 0x100u) != 0;
-    if ((flags & ~(0x100u | SIG_LASSO_REPORT | SIG_LASSO_HISTORY | SIG_LASSO_COUNT_BOUNDS)) != 0 || (predict && flags != 0))
-        throw std::invalid_argument("Invalid Lasso flags");
-    if (!options || !options->samples || !options->length || !options->dimension || !options->targets ||
-        !options->degree || options->degree > 170)
-        throw std::invalid_argument("Invalid Lasso dimensions or degree");
-    if (words && (!letters || !offsets || offsets[0] != 0))
-        throw std::invalid_argument("Invalid packed Lasso words");
-    for (size_t j = 0; j < words; ++j) {
-        if (offsets[j + 1] <= offsets[j] || offsets[j + 1] - offsets[j] > options->degree ||
-            (exact_deg && offsets[j + 1] - offsets[j] != options->degree))
-            throw std::invalid_argument("Invalid Lasso word length");
-        for (size_t k = offsets[j]; k < offsets[j + 1]; ++k)
-            if (letters[k] >= options->dimension) throw std::invalid_argument("Invalid Lasso word letter");
-    }
-    siglasso::SearchOptions result(*options, predict);
-    result.exact_degree = exact_deg;
-    result.report = flags & SIG_LASSO_REPORT;
-    result.history = flags & SIG_LASSO_HISTORY;
-    result.count_bounds = flags & (SIG_LASSO_COUNT_BOUNDS | SIG_LASSO_HISTORY);
+    auto result = siglasso::parse_search_options(options, flags, letters, offsets, words, predict);
     const int64_t jobs = options->n_jobs < 0 ? int64_t(get_max_threads()) + 1 + options->n_jobs : options->n_jobs;
     if (jobs < 1 || jobs > std::numeric_limits<int>::max()) throw std::invalid_argument("Invalid n_jobs");
     result.n_jobs = static_cast<int>(jobs);
     if (!predict && result.degree > 1) result.subtree_workers = std::min<size_t>(jobs, result.dimension);
-    if (!predict && !result.loss && !result.single_precision && result.dimension >= 2 && result.degree >= 2 && result.degree <= 8) {
-        size_t batch = siglasso::max_response_batch;
-        if ((result.degree == 2 || result.degree == 3) && result.dimension < 96) batch = 5;
-        result.response_batch_size = std::min<size_t>(batch, result.targets);
-    }
     return result;
-}
-
-static std::vector<siglasso::Word> initial_words(const uint64_t* letters, const uint64_t* offsets, uint64_t words) {
-    std::vector<siglasso::Word> initial;
-    initial.reserve(words);
-    for (size_t j = 0; j < words; ++j) initial.emplace_back(letters + offsets[j], letters + offsets[j + 1]);
-    return initial;
-}
-
-static std::pair<double, size_t> grid_scales(LassoCPU& backend, siglasso::FeatureSearch& search,
-        bool per_target, std::vector<double>& scales) {
-    const auto& settings = backend.options;
-    const size_t targets = settings.targets;
-    scales.assign(targets, 1.);
-    std::vector<siglasso::Array> null_res;
-    null_res.reserve(targets);
-    for (size_t t = 0; t < targets; ++t) null_res.push_back(siglasso::null_residual(backend, t));
-    std::vector<double> lbs(targets, 0.);
-    std::vector<size_t> lb_degs(targets, settings.exact_degree ? settings.degree : 1);
-    backend.probe_max_lower_bounds(null_res, settings.exact_degree, lbs, lb_degs);
-    std::vector<double> batch_scales = lbs;
-    size_t batch_deg = settings.exact_degree ? settings.degree : 1;
-    double best_lb = 0.;
-    for (size_t t = 0; t < targets; ++t) if (lbs[t] > best_lb) { best_lb = lbs[t]; batch_deg = lb_degs[t]; }
-    double scale = 1.;
-    size_t scale_degree = 1;
-    if (search.query_max_batch(null_res, per_target, batch_scales, batch_deg)) {
-        double highest = 0.;
-        for (size_t t = 0; t < targets; ++t) if (batch_scales[t] > 0.) {
-            scales[t] = batch_scales[t];
-            highest = std::max(highest, batch_scales[t]);
-        }
-        if (highest > 0.) {
-            scale = highest; scale_degree = batch_deg;
-            if (!per_target) std::fill(scales.begin(), scales.end(), scale);
-        }
-        return {scale, scale_degree};
-    }
-    if (!per_target) {
-        double highest = 0., seed_max = 0.;
-        for (double v : lbs) seed_max = std::max(seed_max, v);
-        for (size_t t = 0; t < targets; ++t) {
-            if (!backend.absolute_sum(null_res[t])) continue;
-            const double seed = highest > 0. ? highest : (seed_max > 0. ? seed_max * (1. - 1e-5) : 0.);
-            const auto found = search.query(null_res[t], seed, {}, 1);
-            if (!found.candidates.empty() && found.candidates.front().score > highest) {
-                highest = found.candidates.front().score;
-                scale_degree = found.candidates.front().word.size();
-            }
-        }
-        if (highest > 0.) { scale = highest; std::fill(scales.begin(), scales.end(), scale); }
-        return {scale, scale_degree};
-    }
-    double highest = 0.;
-    std::vector<std::pair<siglasso::Array, double>> seen_cols;
-    for (size_t t = 0; t < targets; ++t) {
-        if (!backend.absolute_sum(null_res[t])) continue;
-        double lb = lbs[t];
-        for (const auto& [col, wgt] : seen_cols)
-            lb = std::max(lb, std::abs(backend.dot(col.data, null_res[t].data, null_res[t].size)) / null_res[t].size * wgt);
-        const double seed_alpha = lb > 0. ? lb * (1. - 1e-5) : 0.;
-        const auto found = search.query(null_res[t], seed_alpha, {}, 1);
-        if (!found.candidates.empty() && found.candidates.front().score > 0.) {
-            const auto& top = found.candidates.front();
-            scales[t] = top.score;
-            if (top.values.owner) seen_cols.emplace_back(top.values, backend.column_scale(top.word.size()));
-            if (top.score > highest) { highest = top.score; scale_degree = top.word.size(); }
-        }
-    }
-    if (highest > 0.) scale = highest;
-    return {scale, scale_degree};
-}
-
-template<typename T>
-static void fit_penalties(const T* path, const T* y, const double* grid, size_t steps, uint32_t relative,
-        const std::vector<siglasso::Word>& initial, siglasso::SearchOptions settings,
-        SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) {
-    auto budget = std::make_shared<siglasso::Budget>(settings.memory_limit);
-    std::unique_ptr<LassoCPU> backend;
-    std::unique_ptr<siglasso::FeatureSearch> search;
-    siglasso::Result previous;
-    std::vector<double> penalties(settings.targets), scales(settings.targets, 1.);
-    double scale = 1.;
-    size_t scale_degree = 1;
-    for (size_t j = 0; j < steps; ++j) {
-        const auto started = siglasso::Clock::now();
-        if (backend) backend->reset_stats();
-        for (;;) {
-            try {
-                if (!backend) {
-                    backend = std::make_unique<LassoCPU>(settings, path, y, budget);
-                    backend->prepare();
-                    search = backend->make_search();
-                    if (relative == 1 || relative == 2) {
-                        std::tie(scale, scale_degree) = grid_scales(*backend, *search, relative == 2, scales);
-                        relative = 0;
-                    }
-                    backend->stats.preparation_seconds = siglasso::elapsed(backend->started);
-                }
-                backend->started = started;
-                for (size_t t = 0; t < penalties.size(); ++t) {
-                    penalties[t] = siglasso::finite(grid[j * penalties.size() + t] * scales[t]);
-                    if (penalties[t] == 0.) throw std::underflow_error("Scaled Lasso penalty underflowed");
-                }
-                previous = siglasso::fit(*backend, penalties, initial, search.get(), j ? &previous : nullptr);
-                break;
-            } catch (const siglasso::BudgetExceeded&) {
-                if (settings.response_batch_size == 1 && settings.subtree_workers == 1) throw;
-                search.reset(); backend.reset();
-                settings.response_batch_size = (settings.response_batch_size + 1) / 2;
-                settings.subtree_workers = (settings.subtree_workers + 1) / 2;
-            }
-        }
-        if (j + 1 == steps || (settings.memory_limit && budget->available() < budget->peak())) {
-            search.reset(); backend->release_fit_workspace();
-        }
-        if (siglasso::export_result(*backend, previous, allocate, context, visit, j, scale, scale_degree)) {
-            search.reset(); backend->release_fit_workspace(); break;
-        }
-        if (!search) backend.reset();
-    }
 }
 
 template<typename T>
 void sig_working_set_(const T* path, const T* y, const double* alphas, const uint64_t* letters,
     const uint64_t* offsets, uint64_t words, uint32_t flags, const SigLassoOptions* options, SigLassoAllocator allocate, void* context) {
-    if (!path || !y || !alphas || !allocate) throw std::invalid_argument("Missing working-set input or output allocator");
-    const auto settings = search_options(options, flags, letters, offsets, words, false);
-    if (!options->max_iter || !std::isfinite(options->tolerance) || options->tolerance <= 0 || options->loss > 3)
-        throw std::invalid_argument("Invalid working-set size, loss or tolerance");
-    for (size_t t = 0; t < options->targets; ++t)
-        if (!std::isfinite(alphas[t]) || alphas[t] <= 0) throw std::invalid_argument("Expected a positive finite penalty");
-    fit_penalties(path, y, alphas, 1, 0, initial_words(letters, offsets, words), settings, allocate, nullptr, context);
+    siglasso::run_working_set_fit<LassoCPU>(path, y, alphas, letters, offsets, words, flags, options, allocate, context, search_options);
 }
 
 template<typename T>
 void sig_working_set_grid_(const T* path, const T* y, const double* grid, uint64_t steps, uint32_t relative,
         const uint64_t* letters, const uint64_t* offsets, uint64_t words, uint32_t flags,
         const SigLassoOptions* options, SigLassoAllocator allocate, SigLassoGridVisitor visit, void* context) {
-    const auto settings = search_options(options, flags, letters, offsets, words, false);
-    if (!path || !y || !grid || !steps || !allocate || !visit || relative > 2 || options->loss > 3 ||
-        !options->max_iter || !std::isfinite(options->tolerance) || options->tolerance <= 0)
-        throw std::invalid_argument("Invalid Lasso penalty grid or fitting options");
-    const size_t count = siglasso::multiply(steps, options->targets);
-    for (size_t j = 0; j < count; ++j)
-        if (!std::isfinite(grid[j]) || grid[j] <= 0) throw std::invalid_argument("Expected positive finite penalties");
-    fit_penalties(path, y, grid, steps, relative, initial_words(letters, offsets, words), settings, allocate, visit, context);
+    siglasso::run_working_set_grid<LassoCPU>(path, y, grid, steps, relative, letters, offsets, words, flags, options, allocate, visit, context, search_options);
 }
 
 template<typename T>
