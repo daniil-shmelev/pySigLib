@@ -53,12 +53,9 @@ inline void dispatch_single_target(bool single_t, Fn&& fn) {
 
 template<typename Fn>
 inline void dispatch_gemm_tile(uint64_t M, uint64_t N, uint64_t B, Fn&& fn) {
-    if (M <= 20)
+    if (M <= 24)
         fn(std::integral_constant<int, 16>{}, std::integral_constant<int, 128>{},
            dim3(ceil_div_u32(N, 128), ceil_div_u32(M, 16), static_cast<unsigned int>(B)));
-    else if (M <= 32)
-        fn(std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
-           dim3(ceil_div_u32(N, 128), ceil_div_u32(M, 32), static_cast<unsigned int>(B)));
     else
         fn(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{},
            dim3(ceil_div_u32(N, 64), ceil_div_u32(M, 64), static_cast<unsigned int>(B)));
@@ -163,7 +160,6 @@ class LassoCUDA final : public siglasso::Backend {
     std::unique_ptr<PinnedScratch, PinnedDeleter> pinned_;
 
     siglasso::Array responses_;
-    std::vector<size_t> ext_of_int_, int_of_ext_;
 
     DevBuf<double> d_inc_d_, d_tv_d_, d_endpoints_d_, d_weights_, d_inv_weights_;
     DevBuf<float> d_inc_f_, d_tail_inc_f_, d_term_norms_, d_tail_l2_, d_leaf_boxes_;
@@ -235,21 +231,6 @@ public:
     size_t panels() const { const size_t pw = panel_width(); return (options.length - 1 + pw - 1) / pw; }
     bool joint_search_enabled() const { return options.response_batch_size > 1; }
     size_t search_degree() const override { return proposal_degree_ ? proposal_degree_ : options.degree; }
-    bool has_channel_permutation() const override { return !ext_of_int_.empty(); }
-
-    siglasso::Word to_external_word(const siglasso::Word& w) const override {
-        if (ext_of_int_.empty()) return w;
-        siglasso::Word out(w.size());
-        for (size_t i = 0; i < w.size(); ++i) out[i] = ext_of_int_[w[i]];
-        return out;
-    }
-
-    siglasso::Word to_internal_word(const siglasso::Word& w) const override {
-        if (int_of_ext_.empty()) return w;
-        siglasso::Word out(w.size());
-        for (size_t i = 0; i < w.size(); ++i) out[i] = int_of_ext_[w[i]];
-        return out;
-    }
 
     template<typename T>
     LassoCUDA(const siglasso::SearchOptions& o, const T* d_paths, const T* d_y, std::shared_ptr<siglasso::Budget> bdg = {})
@@ -312,55 +293,25 @@ public:
         if (segments == 0) return;
 
         const size_t inc_elems = siglasso::multiply(siglasso::multiply(d, segments), n_pad_);
-        auto d_inc_raw = alloc_dev<double>(inc_elems);
-        const bool permute = !o.selected_only && d > 1 && o.degree > 1;
-        DevBuf<double> d_energy;
-        if (permute) {
-            d_energy = alloc_dev<double>(d);
-            CUDA_CHECK(cudaMemsetAsync(d_energy.get(), 0, d * sizeof(double), stream_));
-        }
+        d_inc_d_ = alloc_dev<double>(inc_elems);
         extract_increments_tiled_kernel<T><<<dim3(ceil_div_u32(n_pad_, 32), ceil_div_u32(d, 32)), dim3(32, 8), 0, stream_>>>(
-            d_paths, d_total_v.get(), d_inv_v.get(), d_inc_raw.get(),
-            permute ? d_energy.get() : nullptr, nullptr, n, n_pad_, length, d, d);
+            d_paths, d_total_v.get(), d_inv_v.get(), d_inc_d_.get(), nullptr, n, n_pad_, length, d, d);
         check_cuda_kernel_launch();
 
         if (!o.selected_only) {
             d_tv_d_ = alloc_dev<double>(n);
             compute_normalized_tv_kernel<<<ceil_div_u32(n, kBlockSize), kBlockSize, 0, stream_>>>(
-                d_inc_raw.get(), d_tv_d_.get(), n, n_pad_, segments, d);
+                d_inc_d_.get(), d_tv_d_.get(), n, n_pad_, segments, d);
             check_cuda_kernel_launch();
-        }
-
-        DevBuf<uint64_t> d_ext;
-        if (permute) {
-            std::vector<double> total_energy(d, 0.0);
-            CUDA_CHECK(cudaMemcpyAsync(total_energy.data(), d_energy.get(), d * sizeof(double), cudaMemcpyDeviceToHost, stream_));
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-            std::vector<std::pair<double, size_t>> rank(d);
-            for (size_t a = 0; a < d; ++a) rank[a] = {-total_energy[a], a};
-            std::sort(rank.begin(), rank.end());
-            ext_of_int_.resize(d); int_of_ext_.resize(d);
-            std::vector<uint64_t> ext_u64(d);
-            for (size_t r = 0; r < d; ++r) {
-                ext_of_int_[r] = ext_u64[r] = rank[r].second;
-                int_of_ext_[rank[r].second] = r;
+            if (o.degree > 1) {
+                d_inc_f_ = alloc_dev<float>(inc_elems);
+                if (!o.memory_limit || inc_elems * sizeof(float) <= budget->available() / 4)
+                    d_tail_inc_f_ = alloc_dev<float>(inc_elems);
+                dim3 grid(ceil_div_u32(n_pad_, kBlockSize), static_cast<unsigned int>(d));
+                cast_increments_kernel<<<grid, kBlockSize, 0, stream_>>>(
+                    d_inc_d_.get(), d_inc_f_.get(), d_tail_inc_f_.get(), n, n_pad_, segments, d);
+                check_cuda_kernel_launch();
             }
-            d_ext = alloc_dev<uint64_t>(d);
-            CUDA_CHECK(cudaMemcpyAsync(d_ext.get(), ext_u64.data(), d * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
-            d_inc_d_ = alloc_dev<double>(inc_elems);
-        } else {
-            d_inc_d_ = std::move(d_inc_raw);
-        }
-
-        if (permute || (!o.selected_only && o.degree > 1)) {
-            d_inc_f_ = alloc_dev<float>(inc_elems);
-            if (!o.memory_limit || inc_elems * sizeof(float) <= budget->available() / 4)
-                d_tail_inc_f_ = alloc_dev<float>(inc_elems);
-            dim3 grid(ceil_div_u32(n_pad_, kBlockSize), static_cast<unsigned int>(d));
-            permute_and_cast_increments_kernel<<<grid, kBlockSize, 0, stream_>>>(
-                permute ? d_inc_raw.get() : d_inc_d_.get(), permute ? d_inc_d_.get() : nullptr,
-                d_inc_f_.get(), d_tail_inc_f_.get(), d_ext.get(), n, n_pad_, segments, d);
-            check_cuda_kernel_launch();
         }
     }
 
@@ -845,11 +796,8 @@ public:
 
         if (!ran_gemm) {
             CUDA_CHECK(cudaMemsetAsync(qctx.counters_d.get(), 0, sizeof(uint32_t), stream_));
-            uint32_t splits_y = (n > 1024 && n_tiles < 96)
-                ? std::min(ceil_div_u32(n, kBlockSize), std::max<uint32_t>(1u, 192u / n_tiles)) : 1u;
             auto d_tile_dots = alloc_dev<double>(siglasso::multiply(static_cast<size_t>(n_tiles) * 4, qctx.n_targets));
-            if (splits_y > 1) CUDA_CHECK(cudaMemsetAsync(d_tile_dots.get(), 0, d_tile_dots.count * sizeof(double), stream_));
-            contract_tiles_onthefly_kernel<IsQ2><<<dim3(n_tiles, splits_y), kBlockSize, 0, stream_>>>(
+            contract_tiles_onthefly_kernel<IsQ2><<<n_tiles, kBlockSize, 0, stream_>>>(
                 d_tiles.get(), n_tiles, d_surv_mb_chunk, d_I_f, d_J_f, d_inc_f_.get(), qctx.res_d.get(), qp, d_tile_dots.get());
             check_cuda_kernel_launch();
             check_contract_dots_kernel<IsQ2><<<ceil_div_u32(n_tiles, kBlockSize), kBlockSize, 0, stream_>>>(
@@ -1639,7 +1587,7 @@ void sig_working_set_predict_cuda_impl(
             tile_path, d_total_v.get(), d_inv_v.get(), cnt, length, d, d_err.get() + 2);
         check_cuda_kernel_launch();
         extract_increments_tiled_kernel<T><<<dim3(ceil_div_u32(cnt_pad, 32), ceil_div_u32(n_used, 32)), dim3(32, 8), 0, stream>>>(
-            tile_path, d_total_v.get(), d_inv_v.get(), d_inc_used.get(), nullptr, d_active_ch.get(), cnt, cnt_pad, length, d, n_used);
+            tile_path, d_total_v.get(), d_inv_v.get(), d_inc_used.get(), d_active_ch.get(), cnt, cnt_pad, length, d, n_used);
         check_cuda_kernel_launch();
         launch_eval_words_batched(
             d_inc_used.get(), d_letters.get(), d_offsets.get(), d_inv_w.get(), d_w.get(), d_phi.get(),

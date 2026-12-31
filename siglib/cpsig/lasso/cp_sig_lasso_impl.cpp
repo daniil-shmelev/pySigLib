@@ -52,8 +52,7 @@ class LassoCPU final : public siglasso::Backend {
         return {data, size, std::shared_ptr<void>(data, [account = budget, bytes](void* p) { delete[] static_cast<float*>(p); account->release(bytes); })};
     }
     static float upper_float(double value) {
-        const auto code = static_cast<float>(value);
-        return code < value ? std::nextafter(code, std::numeric_limits<float>::infinity()) : code;
+        return value <= 0. ? 0.f : static_cast<float>(value * (1.0 + 1.5e-7) + 1e-37);
     }
     static double panel_value(uint16_t bits) {
         return std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
@@ -91,7 +90,6 @@ class LassoCPU final : public siglasso::Backend {
     FloatBuf tt_suffix_;
     siglasso::Array responses_, endpoints_cache_;
     std::vector<size_t> channel_map_, ext_of_int_, int_of_ext_;
-    std::vector<double> channel_energy_;
 
     bool joint_search_enabled() const { return options.response_batch_size > 1; }
 
@@ -99,9 +97,7 @@ class LassoCPU final : public siglasso::Backend {
     siglasso::NodePtr terminal_node_;
     std::weak_ptr<siglasso::Node> terminal_parent_;
     siglasso::Array terminal_basis_;
-    std::vector<uint8_t> a_mask_;
-    std::vector<size_t> common_a_, pair01_a_, pair23_a_;
-    std::array<std::vector<size_t>, 4> extra_a_;
+    std::vector<size_t> surv_a_;
     std::vector<double> tt_panel_acc_, tt_l2_acc_, contract_acc_;
     size_t compact_hot_target_ = 0;
 
@@ -111,16 +107,12 @@ class LassoCPU final : public siglasso::Backend {
     LassoCPU* channel_source_ = nullptr;
 
     FloatBuf terminal_sample_norms_, tail_l2_norms_;
-    siglasso::Array channel_group_norms_;
-    FloatBuf projection_boxes_, leaf_boxes_, projection_workspace_f_;
+    FloatBuf leaf_boxes_, projection_workspace_f_;
     std::vector<FloatBuf> batch_signed_f_, batch_abs_f_;
     FloatBuf single_signed_f_, single_abs_f_;
     double proj_r_scale_ = 0.;
     static constexpr size_t projection_panels = 4;
     static constexpr size_t leaf_planes = projection_panels + 1;
-    static constexpr size_t box_planes = 2 * projection_panels + 1;
-    static constexpr size_t sample_groups = 8;
-    std::vector<double> root_work_;
     std::array<double, 2> terminal_caps_{};
     double residual_mass_ = 0.;
 
@@ -137,19 +129,7 @@ class LassoCPU final : public siglasso::Backend {
     template<class T>
     static double step_variation(const T* previous, const T* next, size_t dimension) {
         double maximum = 0.;
-        size_t a = 0;
-        const hn::ScalableTag<T> tag;
-        const size_t lanes = hn::Lanes(tag);
-        auto largest = hn::Zero(tag);
-        auto valid = hn::Eq(largest, largest);
-        for (; a + lanes <= dimension; a += lanes) {
-            const auto delta = hn::Sub(hn::LoadU(tag, next + a), hn::LoadU(tag, previous + a));
-            valid = hn::And(valid, hn::IsFinite(delta));
-            largest = hn::Max(largest, hn::Abs(delta));
-        }
-        if (hn::AllTrue(tag, valid)) maximum = static_cast<double>(hn::ReduceMax(tag, largest));
-        else a = 0;
-        for (; a < dimension; ++a) {
+        for (size_t a = 0; a < dimension; ++a) {
             if (!std::isfinite(next[a])) throw std::invalid_argument("Paths must be finite");
             maximum = std::max(maximum, std::abs(siglasso::finite(double(next[a]) - previous[a])));
         }
@@ -213,34 +193,6 @@ class LassoCPU final : public siglasso::Backend {
         return std::isfinite(value) ? value : std::numeric_limits<double>::infinity();
     }
 
-    // Monotonic nonnegative dot product with early abort once sum >= limit.
-    double bound_dot_cutoff(const float* a, const double* b, size_t n, double limit) const {
-        if (n <= 512 || !(limit < std::numeric_limits<double>::infinity())) return reduction(a, b, n);
-        const hn::ScalableTag<double> tag;
-        const hn::Rebind<float, decltype(tag)> ftag;
-        const size_t lanes = hn::Lanes(tag);
-        double total = 0.;
-        constexpr size_t B = 512;
-        for (size_t i0 = 0; i0 < n; i0 += B) {
-            const size_t end = std::min(n, i0 + B);
-            auto s0 = hn::Zero(tag), s1 = s0, s2 = s0, s3 = s0;
-            size_t i = i0;
-            for (; i + 4 * lanes <= end; i += 4 * lanes) {
-                s0 = hn::MulAdd(hn::PromoteTo(tag, hn::LoadU(ftag, a + i)), hn::LoadU(tag, b + i), s0);
-                s1 = hn::MulAdd(hn::PromoteTo(tag, hn::LoadU(ftag, a + i + lanes)), hn::LoadU(tag, b + i + lanes), s1);
-                s2 = hn::MulAdd(hn::PromoteTo(tag, hn::LoadU(ftag, a + i + 2 * lanes)), hn::LoadU(tag, b + i + 2 * lanes), s2);
-                s3 = hn::MulAdd(hn::PromoteTo(tag, hn::LoadU(ftag, a + i + 3 * lanes)), hn::LoadU(tag, b + i + 3 * lanes), s3);
-            }
-            auto sum = hn::Add(hn::Add(s0, s1), hn::Add(s2, s3));
-            for (; i + lanes <= end; i += lanes)
-                sum = hn::MulAdd(hn::PromoteTo(tag, hn::LoadU(ftag, a + i)), hn::LoadU(tag, b + i), sum);
-            total += hn::ReduceSum(tag, sum);
-            for (; i < end; ++i) total += double(a[i]) * b[i];
-            if (!(total < limit)) return total;
-        }
-        return std::isfinite(total) ? total : std::numeric_limits<double>::infinity();
-    }
-
     double bound_dot(const double* a, const double* b, size_t n) override { return reduction(a, b, n); }
 
     template<typename Function> void batch(size_t count, Function action) {
@@ -254,12 +206,10 @@ public:
         weights = source.weights;
         tt_suffix_ = source.tt_suffix_;
         terminal_only_ = source.terminal_only_;
-        channel_group_norms_ = source.channel_group_norms_;
         ext_of_int_ = source.ext_of_int_;
         int_of_ext_ = source.int_of_ext_;
         endpoints_cache_ = source.endpoints_cache_;
         inc_tiled_ = source.inc_tiled_;
-        projection_boxes_ = source.projection_boxes_;
         leaf_boxes_ = source.leaf_boxes_;
         terminal_sample_norms_ = source.terminal_sample_norms_;
         tail_l2_norms_ = source.tail_l2_norms_;
@@ -332,11 +282,10 @@ public:
             std::vector<std::pair<double, size_t>> rank(o.dimension);
             for (size_t a = 0; a < o.dimension; ++a) rank[a] = {-total_energy[a], a};
             std::sort(rank.begin(), rank.end());
-            ext_of_int_.resize(o.dimension); int_of_ext_.resize(o.dimension); channel_energy_.resize(o.dimension);
+            ext_of_int_.resize(o.dimension); int_of_ext_.resize(o.dimension);
             for (size_t r = 0; r < o.dimension; ++r) {
                 ext_of_int_[r] = rank[r].second;
                 int_of_ext_[rank[r].second] = r;
-                channel_energy_[r] = -rank[r].first;
             }
         }
     }
@@ -386,49 +335,15 @@ public:
     }
 
     void axpy(double alpha, const double* a, double* b, size_t n) override {
-        const hn::ScalableTag<double> d;
-        const auto lanes = hn::Lanes(d);
-        const auto factor = hn::Set(d, alpha);
-        size_t j = 0;
-        for (; j + lanes <= n; j += lanes) hn::StoreU(hn::MulAdd(factor, hn::LoadU(d, a + j), hn::LoadU(d, b + j)), d, b + j);
-        for (; j < n; ++j) b[j] += alpha * a[j];
-    }
-
-    void axpy4(double a0, double a1, double a2, double a3, const double* x,
-               double* y0, double* y1, double* y2, double* y3, size_t n) const {
-        const hn::ScalableTag<double> d;
-        const auto lanes = hn::Lanes(d);
-        const auto v0 = hn::Set(d, a0), v1 = hn::Set(d, a1), v2 = hn::Set(d, a2), v3 = hn::Set(d, a3);
-        size_t j = 0;
-        for (; j + lanes <= n; j += lanes) {
-            const auto xv = hn::LoadU(d, x + j);
-            hn::StoreU(hn::MulAdd(v0, xv, hn::LoadU(d, y0 + j)), d, y0 + j);
-            hn::StoreU(hn::MulAdd(v1, xv, hn::LoadU(d, y1 + j)), d, y1 + j);
-            hn::StoreU(hn::MulAdd(v2, xv, hn::LoadU(d, y2 + j)), d, y2 + j);
-            hn::StoreU(hn::MulAdd(v3, xv, hn::LoadU(d, y3 + j)), d, y3 + j);
-        }
-        for (; j < n; ++j) {
-            const double xv = x[j];
-            y0[j] += a0 * xv; y1[j] += a1 * xv; y2[j] += a2 * xv; y3[j] += a3 * xv;
-        }
+        for (size_t j = 0; j < n; ++j) b[j] += alpha * a[j];
     }
 
     void mul_arrays(const double* a, const double* b, double* out, size_t n) override {
-        const hn::ScalableTag<double> tag;
-        const size_t lanes = hn::Lanes(tag);
-        size_t i = 0;
-        for (; i + lanes <= n; i += lanes) hn::StoreU(hn::Mul(hn::LoadU(tag, a + i), hn::LoadU(tag, b + i)), tag, out + i);
-        for (; i < n; ++i) out[i] = a[i] * b[i];
+        for (size_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
     }
 
     void mul_float_array(const float* a, const double* b, double* out, size_t n) const {
-        const hn::ScalableTag<double> tag;
-        const hn::Rebind<float, decltype(tag)> ftag;
-        const size_t lanes = hn::Lanes(tag);
-        size_t i = 0;
-        for (; i + lanes <= n; i += lanes)
-            hn::StoreU(hn::Mul(hn::PromoteTo(tag, hn::LoadU(ftag, a + i)), hn::LoadU(tag, b + i)), tag, out + i);
-        for (; i < n; ++i) out[i] = double(a[i]) * b[i];
+        for (size_t i = 0; i < n; ++i) out[i] = double(a[i]) * b[i];
     }
 
     void parallel_for(size_t count, const std::function<void(size_t, size_t)>& fn) override { batch(count, fn); }
@@ -464,49 +379,21 @@ public:
     }
 
     double absolute_sum(const siglasso::Array& values) override {
-        const hn::ScalableTag<double> tag;
-        const size_t lanes = hn::Lanes(tag);
-        auto s0 = hn::Zero(tag), s1 = s0;
-        size_t j = 0;
-        for (; j + 2 * lanes <= values.size; j += 2 * lanes) {
-            s0 = hn::Add(s0, hn::Abs(hn::LoadU(tag, values.data + j)));
-            s1 = hn::Add(s1, hn::Abs(hn::LoadU(tag, values.data + j + lanes)));
-        }
-        auto sum = hn::Add(s0, s1);
-        for (; j + lanes <= values.size; j += lanes) sum = hn::Add(sum, hn::Abs(hn::LoadU(tag, values.data + j)));
-        double result = hn::ReduceSum(tag, sum);
-        for (; j < values.size; ++j) result += std::abs(values.data[j]);
+        double result = 0.;
+        for (size_t j = 0; j < values.size; ++j) result += std::abs(values.data[j]);
         return siglasso::finite(result);
     }
 
     void scale(double value, double* data, size_t n) override {
-        const hn::ScalableTag<double> tag;
-        const size_t lanes = hn::Lanes(tag);
-        const auto vv = hn::Set(tag, value);
-        size_t j = 0;
-        for (; j + lanes <= n; j += lanes) hn::StoreU(hn::Mul(hn::LoadU(tag, data + j), vv), tag, data + j);
-        for (; j < n; ++j) data[j] *= value;
+        for (size_t j = 0; j < n; ++j) data[j] *= value;
     }
 
     double center(double* data, size_t n, bool enabled) override {
         if (!enabled || !n) return 0;
-        const hn::ScalableTag<double> tag;
-        const size_t lanes = hn::Lanes(tag);
-        auto s0 = hn::Zero(tag), s1 = s0;
-        size_t j = 0;
-        for (; j + 2 * lanes <= n; j += 2 * lanes) {
-            s0 = hn::Add(s0, hn::LoadU(tag, data + j));
-            s1 = hn::Add(s1, hn::LoadU(tag, data + j + lanes));
-        }
-        auto sum = hn::Add(s0, s1);
-        for (; j + lanes <= n; j += lanes) sum = hn::Add(sum, hn::LoadU(tag, data + j));
-        double total = hn::ReduceSum(tag, sum);
-        for (; j < n; ++j) total += data[j];
+        double total = 0.;
+        for (size_t j = 0; j < n; ++j) total += data[j];
         const double mean = siglasso::finite(total / n);
-        const auto vmean = hn::Set(tag, mean);
-        j = 0;
-        for (; j + lanes <= n; j += lanes) hn::StoreU(hn::Sub(hn::LoadU(tag, data + j), vmean), tag, data + j);
-        for (; j < n; ++j) data[j] -= mean;
+        for (size_t j = 0; j < n; ++j) data[j] -= mean;
         return mean;
     }
 
@@ -657,15 +544,6 @@ public:
             if (high - low == 1) leaf_block[low] = block;
         }
         batch(d, [&](size_t begin, size_t end) {
-            const hn::ScalableTag<double> tag;
-            const hn::Rebind<float, decltype(tag)> ftag;
-            const hn::Rebind<uint32_t, decltype(tag)> u32tag;
-            const hn::Rebind<uint16_t, decltype(tag)> u16tag;
-            const size_t lanes = hn::Lanes(tag);
-            const auto vup_mul = hn::Set(tag, 1.0 + 1.5e-7);
-            const auto vup_add = hn::Set(tag, 1e-37);
-            const auto vzero = hn::Zero(tag);
-            const auto vround = hn::Set(u32tag, 0xFFFFu);
             for (size_t r = begin; r < end; ++r) {
                 const auto steps = channel(r);
                 const size_t blk = leaf_block[r];
@@ -673,21 +551,11 @@ public:
                     uint16_t* out = table.codes.data() + (blk * count + g) * n;
                     for (size_t j = g * pw; j < std::min(l, (g + 1) * pw); ++j) {
                         const double* x = steps.values.data + j * n;
-                        size_t i = 0;
-                        for (; i + lanes <= n; i += lanes) {
-                            const auto ax = hn::Abs(hn::LoadU(tag, x + i));
-                            const auto up = hn::IfThenElseZero(hn::Gt(ax, vzero), hn::MulAdd(ax, vup_mul, vup_add));
-                            const auto u32 = hn::BitCast(u32tag, hn::DemoteTo(ftag, up));
-                            const auto code = hn::DemoteTo(u16tag, hn::ShiftRight<16>(hn::Add(u32, vround)));
-                            hn::StoreU(hn::Max(hn::LoadU(u16tag, out + i), code), u16tag, out + i);
-                        }
-                        for (; i < n; ++i) out[i] = std::max(out[i], upper_panel(std::abs(x[i])));
+                        for (size_t i = 0; i < n; ++i) out[i] = std::max(out[i], upper_panel(std::abs(x[i])));
                     }
                 }
             }
         });
-        const hn::ScalableTag<uint16_t> u16tag;
-        const size_t u16_lanes = hn::Lanes(u16tag);
         for (size_t block = alphabet.size(); block-- > 0;) {
             const auto [low, high] = alphabet[block];
             if (high - low == 1) continue;
@@ -695,10 +563,7 @@ public:
             const uint16_t* left_child = table.codes.data() + (block + 1) * stride;
             const uint16_t* right_child = table.codes.data() + right * stride;
             uint16_t* out = table.codes.data() + block * stride;
-            size_t i = 0;
-            for (; i + u16_lanes <= stride; i += u16_lanes)
-                hn::StoreU(hn::Max(hn::LoadU(u16tag, left_child + i), hn::LoadU(u16tag, right_child + i)), u16tag, out + i);
-            for (; i < stride; ++i) out[i] = std::max(left_child[i], right_child[i]);
+            for (size_t i = 0; i < stride; ++i) out[i] = std::max(left_child[i], right_child[i]);
         }
     }
 
@@ -711,11 +576,7 @@ public:
             tail_l2_norms_ = alloc_float(siglasso::multiply(n, alphabet.size()));
         if (l && !options.memory_limit) endpoints_cache_ = alloc(siglasso::multiply(d, n));
         const size_t ps = proj_stride();
-        if (l) {
-            leaf_boxes_ = alloc_float(siglasso::multiply(leaf_planes * d, ps));
-            if (alphabet.size() > d)
-                projection_boxes_ = alloc_float(siglasso::multiply(box_planes * (alphabet.size() - d), ps));
-        }
+        if (l) leaf_boxes_ = alloc_float(siglasso::multiply(leaf_planes * d, ps));
         // Build L1-friendly [t4][d][l][tw] tiled increments (eliminates 4KB aliasing & shared_ptr contention).
         {
             const size_t tw = hn::Lanes(hn::ScalableTag<double>());
@@ -738,24 +599,14 @@ public:
                 });
             }
         }
-        channel_group_norms_ = alloc(alphabet.size() * sample_groups);
         const double error = siglasso::terminal_roundoff(0, n * l, l);
-        const double sqrt_l = std::sqrt(static_cast<double>(l));
         const double tiny_l = 32. * (l + 1) * std::numeric_limits<double>::min();
-        const double tiny_n = 32. * (n + 1) * std::numeric_limits<double>::min();
         const bool need_tail = l && tail_l2_norms_.owner;
         const bool need_ep = l && endpoints_cache_.owner;
 
         batch(d, [&](size_t begin, size_t end) {
-            const hn::ScalableTag<double> tag;
-            const hn::Rebind<float, decltype(tag)> ftag;
-            const size_t lanes = hn::Lanes(tag);
-            const auto vup_mul = hn::Set(tag, 1.0 + 1.5e-7), vup_add = hn::Set(tag, 1e-37);
-            const auto to_up_f = [&](auto v) { return hn::DemoteTo(ftag, hn::MulAdd(v, vup_mul, vup_add)); };
-            const auto verr1 = hn::Set(tag, 1. + error), vtiny_l = hn::Set(tag, tiny_l);
-            const auto vpad_mul = hn::Set(tag, error * sqrt_l), vsqrt_l = hn::Set(tag, sqrt_l);
             constexpr size_t B = 64;
-            alignas(32) double tmp_norm[B], tmp_end[B], tmp_tail[B], tmp_rem[B], tmp_mean[B];
+            double tmp_norm[B], tmp_end[B], tmp_tail[B], tmp_rem[B], tmp_mean[B];
             for (size_t r = begin; r < end; ++r) {
                 const auto steps = channel(r);
                 float* norms_out = terminal_sample_norms_.data + r * n;
@@ -768,33 +619,14 @@ public:
                     if (need_tail) std::fill_n(tmp_tail, len, 0.);
                     for (size_t j = l; j-- > 0;) {
                         const double* dx = steps.values.data + j * n + i0;
-                        size_t k = 0;
-                        for (; k + lanes <= len; k += lanes) {
-                            const auto v = hn::LoadU(tag, dx + k);
-                            hn::StoreU(hn::MulAdd(v, v, hn::LoadU(tag, tmp_norm + k)), tag, tmp_norm + k);
-                            const auto e = hn::Add(hn::LoadU(tag, tmp_end + k), v);
-                            hn::StoreU(e, tag, tmp_end + k);
-                            if (need_tail && j) hn::StoreU(hn::MulAdd(e, e, hn::LoadU(tag, tmp_tail + k)), tag, tmp_tail + k);
-                        }
-                        for (; k < len; ++k) {
+                        for (size_t k = 0; k < len; ++k) {
                             tmp_norm[k] += dx[k] * dx[k];
                             tmp_end[k] += dx[k];
                             if (need_tail && j) tmp_tail[k] += tmp_end[k] * tmp_end[k];
                         }
                     }
                     if (ep_out) std::memcpy(ep_out + i0, tmp_end, len * sizeof(double));
-                    size_t k = 0;
-                    for (; k + lanes <= len; k += lanes) {
-                        const auto nrm = hn::Mul(hn::Sqrt(hn::Add(hn::LoadU(tag, tmp_norm + k), vtiny_l)), verr1);
-                        hn::StoreU(to_up_f(nrm), ftag, norms_out + i0 + k);
-                        if (tail_out) {
-                            const auto e = hn::LoadU(tag, tmp_end + k);
-                            const auto ft = hn::MulAdd(vsqrt_l, hn::Mul(vpad_mul, nrm),
-                                hn::Mul(hn::Sqrt(hn::MulAdd(e, e, hn::LoadU(tag, tmp_tail + k))), verr1));
-                            hn::StoreU(to_up_f(ft), ftag, tail_out + i0 + k);
-                        }
-                    }
-                    for (; k < len; ++k) {
+                    for (size_t k = 0; k < len; ++k) {
                         const double nrm = std::sqrt(tmp_norm[k] + tiny_l) * (1. + error);
                         norms_out[i0 + k] = upper_float(nrm);
                         if (tail_out)
@@ -809,9 +641,7 @@ public:
                             std::fill_n(tmp_mean, len, 0.);
                             for (size_t j = first; j < stop; ++j) {
                                 const double* dx = steps.values.data + j * n + i0;
-                                size_t m = 0;
-                                for (; m + lanes <= len; m += lanes) hn::StoreU(hn::Add(hn::LoadU(tag, tmp_mean + m), hn::LoadU(tag, dx + m)), tag, tmp_mean + m);
-                                for (; m < len; ++m) tmp_mean[m] += dx[m];
+                                for (size_t m = 0; m < len; ++m) tmp_mean[m] += dx[m];
                             }
                             float* mean_out = box + p * ps + i0;
                             for (size_t m = 0; m < len; ++m) {
@@ -823,12 +653,7 @@ public:
                             }
                             for (size_t j = first; j < stop; ++j) {
                                 const double* dx = steps.values.data + j * n + i0;
-                                size_t m2 = 0;
-                                for (; m2 + lanes <= len; m2 += lanes) {
-                                    const auto delta = hn::Sub(hn::LoadU(tag, dx + m2), hn::LoadU(tag, tmp_mean + m2));
-                                    hn::StoreU(hn::MulAdd(delta, delta, hn::LoadU(tag, tmp_rem + m2)), tag, tmp_rem + m2);
-                                }
-                                for (; m2 < len; ++m2) { const double delta = dx[m2] - tmp_mean[m2]; tmp_rem[m2] += delta * delta; }
+                                for (size_t m = 0; m < len; ++m) { const double delta = dx[m] - tmp_mean[m]; tmp_rem[m] += delta * delta; }
                             }
                         }
                         float* remainder = box + projection_panels * ps + i0;
@@ -836,89 +661,22 @@ public:
                             remainder[m] = upper_float(std::sqrt(tmp_rem[m] + std::numeric_limits<double>::min()) * (1. + error));
                     }
                 }
-                for (size_t g = 0; g < sample_groups; ++g) {
-                    const size_t first = n * g / sample_groups, stop = n * (g + 1) / sample_groups;
-                    double sum = 0.;
-                    for (size_t i = first; i < stop; ++i) { const double v = norms_out[i]; sum += v * v; }
-                    channel_group_norms_.data[r * sample_groups + g] = std::sqrt(sum + tiny_n);
-                }
             }
         });
 
-        root_work_.resize(alphabet.size());
-        for (size_t block = alphabet.size(); block-- > 0;) {
-            const auto [lo, hi] = alphabet[block];
-            root_work_[block] = (hi - lo == 1)
-                ? (!channel_energy_.empty() ? channel_energy_[lo]
-                    : bound_dot(channel_group_norms_.data + lo * sample_groups, channel_group_norms_.data + lo * sample_groups, sample_groups))
-                : (root_work_[block + 1] + root_work_[block + 2 * ((hi - lo) / 2)]);
-        }
-
         batch(n, [&](uint64_t begin, uint64_t end) {
-            const hn::ScalableTag<float> ftag;
-            const size_t flanes = hn::Lanes(ftag);
-            const hn::ScalableTag<double> dtag;
-            const hn::Rebind<float, decltype(dtag)> dftag;
-            const size_t dlanes = hn::Lanes(dtag);
-            const auto vhalf = hn::Set(dtag, 0.5), vup_mul = hn::Set(dtag, 1.0 + 1.5e-7), vup_add = hn::Set(dtag, 1e-37);
-            const auto to_up_f = [&](auto v) { return hn::DemoteTo(dftag, hn::MulAdd(v, vup_mul, vup_add)); };
-            const auto vmax_merge = [&](float* dst_p, const float* a_p, const float* b_p) {
-                size_t i = begin;
-                for (; i + flanes <= end; i += flanes) hn::StoreU(hn::Max(hn::LoadU(ftag, a_p + i), hn::LoadU(ftag, b_p + i)), ftag, dst_p + i);
-                for (; i < end; ++i) dst_p[i] = std::max(a_p[i], b_p[i]);
+            const auto max_merge = [&](float* dst_p, const float* a_p, const float* b_p) {
+                for (size_t i = begin; i < end; ++i) dst_p[i] = std::max(a_p[i], b_p[i]);
             };
             for (size_t block = alphabet.size(); block-- > 0;) {
                 const auto [low, high] = alphabet[block];
                 if (high - low == 1) continue;
                 const size_t right = block + 2 * ((low + high) / 2 - low);
                 const size_t dst = norm_index(block), left = norm_index(block + 1), other = norm_index(right);
-                vmax_merge(terminal_sample_norms_.data + dst * n, terminal_sample_norms_.data + left * n, terminal_sample_norms_.data + other * n);
-                if (tail_l2_norms_.owner) vmax_merge(tail_l2_norms_.data + dst * n, tail_l2_norms_.data + left * n, tail_l2_norms_.data + other * n);
-                if (projection_boxes_.owner) {
-                    const bool left_leaf = left < d, other_leaf = other < d;
-                    const float* x = left_leaf ? leaf_boxes_.data + leaf_planes * left * ps : projection_boxes_.data + box_planes * (left - d) * ps;
-                    const float* y = other_leaf ? leaf_boxes_.data + leaf_planes * other * ps : projection_boxes_.data + box_planes * (other - d) * ps;
-                    float* box = projection_boxes_.data + box_planes * (dst - d) * ps;
-                    for (size_t p = 0; p < projection_panels; ++p) {
-                        const float* xm_p = x + (left_leaf ? p : 2 * p) * ps, *xw_p = left_leaf ? nullptr : x + (2 * p + 1) * ps;
-                        const float* ym_p = y + (other_leaf ? p : 2 * p) * ps, *yw_p = other_leaf ? nullptr : y + (2 * p + 1) * ps;
-                        float* out_m = box + 2 * p * ps, *out_w = out_m + ps;
-                        size_t i = begin;
-                        for (; i + dlanes <= end; i += dlanes) {
-                            const auto xm = hn::PromoteTo(dtag, hn::LoadU(dftag, xm_p + i));
-                            const auto xw = xw_p ? hn::PromoteTo(dtag, hn::LoadU(dftag, xw_p + i)) : hn::Zero(dtag);
-                            const auto ym = hn::PromoteTo(dtag, hn::LoadU(dftag, ym_p + i));
-                            const auto yw = yw_p ? hn::PromoteTo(dtag, hn::LoadU(dftag, yw_p + i)) : hn::Zero(dtag);
-                            const auto lo = hn::Min(hn::Sub(xm, xw), hn::Sub(ym, yw));
-                            const auto hi = hn::Max(hn::Add(xm, xw), hn::Add(ym, yw));
-                            const auto mid_f = hn::DemoteTo(dftag, hn::Mul(hn::Add(lo, hi), vhalf));
-                            const auto mid_d = hn::PromoteTo(dtag, mid_f);
-                            hn::StoreU(mid_f, dftag, out_m + i);
-                            hn::StoreU(to_up_f(hn::Max(hn::Sub(hi, mid_d), hn::Sub(mid_d, lo))), dftag, out_w + i);
-                        }
-                        for (; i < end; ++i) {
-                            const double xm = double(xm_p[i]), xw = xw_p ? double(xw_p[i]) : 0.;
-                            const double ym = double(ym_p[i]), yw = yw_p ? double(yw_p[i]) : 0.;
-                            const double lo = std::min(xm - xw, ym - yw), hi = std::max(xm + xw, ym + yw);
-                            const float mid = static_cast<float>(std::midpoint(lo, hi));
-                            out_m[i] = mid;
-                            out_w[i] = upper_float(std::max(hi - double(mid), double(mid) - lo));
-                        }
-                    }
-                    vmax_merge(box + (box_planes - 1) * ps,
-                               x + (left_leaf ? projection_panels : box_planes - 1) * ps,
-                               y + (other_leaf ? projection_panels : box_planes - 1) * ps);
-                }
+                max_merge(terminal_sample_norms_.data + dst * n, terminal_sample_norms_.data + left * n, terminal_sample_norms_.data + other * n);
+                if (tail_l2_norms_.owner) max_merge(tail_l2_norms_.data + dst * n, tail_l2_norms_.data + left * n, tail_l2_norms_.data + other * n);
             }
         });
-        for (size_t block = alphabet.size(); block-- > 0;) {
-            const auto [lo, hi] = alphabet[block];
-            if (hi - lo == 1) continue;
-            auto* out = channel_group_norms_.data + norm_index(block) * sample_groups;
-            const auto* left = channel_group_norms_.data + norm_index(block + 1) * sample_groups;
-            const auto* right = channel_group_norms_.data + norm_index(block + 2 * ((lo + hi) / 2 - lo)) * sample_groups;
-            for (size_t g = 0; g < sample_groups; ++g) out[g] = std::max(left[g], right[g]);
-        }
         if (terminal_only_) return;
         if (l) prepare_compact_panels();
         prepare_tt();
@@ -936,92 +694,51 @@ public:
         tt_suffix_ = alloc_float(siglasso::multiply(planes, siglasso::multiply(n, l)));
         std::fill_n(tt_suffix_.data, tt_suffix_.size, 0.f);
         const double eps1 = 16. * static_cast<double>(l + 2) * std::numeric_limits<double>::epsilon();
-        const hn::ScalableTag<double> tag;
-        const hn::Rebind<float, decltype(tag)> ftag;
-        const size_t lanes = hn::Lanes(tag);
-        const auto vup_mul = hn::Set(tag, 1.0 + 1.5e-7), vup_add = hn::Set(tag, 1e-37), veps1 = hn::Set(tag, eps1);
-        const auto to_up_f = [&](auto v) { return hn::DemoteTo(ftag, hn::MulAdd(v, vup_mul, vup_add)); };
-
         constexpr size_t tile_b = 32;
-        const bool use_local_suf = planes * l * tile_b * sizeof(float) <= 65536;
         const size_t n_tiles = (n + tile_b - 1) / tile_b;
         batch(n_tiles, [&](uint64_t t_begin, uint64_t t_end) {
-            std::vector<double> st_v(tile_b), at_v(tile_b);
-            std::vector<float> local_suf(use_local_suf ? planes * l * tile_b : 0);
+            double st_v[tile_b], at_v[tile_b];
             for (size_t tid = t_begin; tid < t_end; ++tid) {
                 const size_t i0 = tid * tile_b, B = std::min(tile_b, n - i0);
-                if (use_local_suf) std::fill_n(local_suf.data(), planes * l * B, 0.f);
                 const auto suf_ptr = [&](size_t q, size_t a, size_t j) -> float* {
-                    return use_local_suf ? local_suf.data() + (suffix_plane(q, a) * l + j) * B
-                                         : tt_suffix_.data + (suffix_plane(q, a) * l + j) * n + i0;
+                    return tt_suffix_.data + (suffix_plane(q, a) * l + j) * n + i0;
                 };
                 for (size_t c = 0; c < d; ++c) {
                     const auto steps = channel(c);
-                    std::fill_n(st_v.data(), B, 0.); std::fill_n(at_v.data(), B, 0.);
+                    std::fill_n(st_v, B, 0.); std::fill_n(at_v, B, 0.);
                     for (size_t j = l; j-- > 0;) {
                         const double* dxp = steps.values.data + j * n + i0;
                         for (size_t a = 1; a + 1 <= m; ++a) {
                             float* out = suf_ptr(1, a, j);
                             const double inv_a1 = 1. / weights[a + 1], inv_a = 1. / weights[a];
-                            const auto via1 = hn::Set(tag, inv_a1), via = hn::Set(tag, inv_a);
-                            size_t kk = 0;
-                            for (; kk + lanes <= B; kk += lanes) {
-                                const auto dx = hn::LoadU(tag, dxp + kk), adx = hn::Abs(dx);
-                                const auto val = hn::MulAdd(dx, via1, hn::Mul(hn::LoadU(tag, st_v.data() + kk), via));
-                                const auto err = hn::Mul(veps1, hn::MulAdd(adx, via1, hn::Mul(hn::LoadU(tag, at_v.data() + kk), via)));
-                                hn::StoreU(hn::Max(hn::LoadU(ftag, out + kk), to_up_f(hn::Add(hn::Abs(val), err))), ftag, out + kk);
-                            }
-                            for (; kk < B; ++kk) {
+                            for (size_t kk = 0; kk < B; ++kk) {
                                 const double dx = dxp[kk];
                                 const double val = dx * inv_a1 + st_v[kk] * inv_a;
                                 const double err = eps1 * (std::abs(dx) * inv_a1 + at_v[kk] * inv_a);
-                                out[kk] = std::max(out[kk], upper_float(siglasso::finite(std::abs(val) + err)));
+                                out[kk] = std::max(out[kk], upper_float(std::abs(val) + err));
                             }
                         }
-                        size_t kk = 0;
-                        for (; kk + lanes <= B; kk += lanes) {
-                            const auto dx = hn::LoadU(tag, dxp + kk);
-                            hn::StoreU(hn::Add(hn::LoadU(tag, st_v.data() + kk), dx), tag, st_v.data() + kk);
-                            hn::StoreU(hn::Add(hn::LoadU(tag, at_v.data() + kk), hn::Abs(dx)), tag, at_v.data() + kk);
-                        }
-                        for (; kk < B; ++kk) { st_v[kk] += dxp[kk]; at_v[kk] += std::abs(dxp[kk]); }
+                        for (size_t kk = 0; kk < B; ++kk) { st_v[kk] += dxp[kk]; at_v[kk] += std::abs(dxp[kk]); }
                     }
                 }
                 for (size_t q = 2; q < m; ++q) {
                     for (size_t c = 0; c < d; ++c) {
                         const auto steps = channel(c);
-                        std::fill_n(st_v.data(), B, 0.);
+                        std::fill_n(st_v, B, 0.);
                         for (size_t j = l; j-- > 0;) {
                             const double* dxp = steps.values.data + j * n + i0;
                             for (size_t a = 1; a + q <= m; ++a) {
                                 float* out = suf_ptr(q, a, j);
                                 const float* nextp = suf_ptr(q - 1, a + 1, j);
                                 const double inv_a = 1. / weights[a];
-                                const auto via = hn::Set(tag, inv_a);
-                                size_t kk = 0;
-                                for (; kk + lanes <= B; kk += lanes) {
-                                    const auto inc = hn::Abs(hn::LoadU(tag, dxp + kk));
-                                    const auto cand = to_up_f(hn::MulAdd(inc, hn::PromoteTo(tag, hn::LoadU(ftag, nextp + kk)),
-                                        hn::Mul(hn::LoadU(tag, st_v.data() + kk), via)));
-                                    hn::StoreU(hn::Max(hn::LoadU(ftag, out + kk), cand), ftag, out + kk);
-                                }
-                                for (; kk < B; ++kk)
-                                    out[kk] = std::max(out[kk], upper_float(siglasso::finite(std::abs(dxp[kk]) * double(nextp[kk]) + st_v[kk] * inv_a)));
+                                for (size_t kk = 0; kk < B; ++kk)
+                                    out[kk] = std::max(out[kk], upper_float(std::abs(dxp[kk]) * double(nextp[kk]) + st_v[kk] * inv_a));
                             }
                             const float* p1 = suf_ptr(q - 1, 1, j);
-                            size_t kk = 0;
-                            for (; kk + lanes <= B; kk += lanes) {
-                                const auto inc = hn::Abs(hn::LoadU(tag, dxp + kk));
-                                hn::StoreU(hn::MulAdd(inc, hn::PromoteTo(tag, hn::LoadU(ftag, p1 + kk)), hn::LoadU(tag, st_v.data() + kk)), tag, st_v.data() + kk);
-                            }
-                            for (; kk < B; ++kk) st_v[kk] += std::abs(dxp[kk]) * double(p1[kk]);
+                            for (size_t kk = 0; kk < B; ++kk) st_v[kk] += std::abs(dxp[kk]) * double(p1[kk]);
                         }
                     }
                 }
-                if (use_local_suf)
-                    for (size_t pl = 0; pl < planes; ++pl)
-                        for (size_t j = 0; j < l; ++j)
-                            std::memcpy(tt_suffix_.data + (pl * l + j) * n + i0, local_suf.data() + (pl * l + j) * B, B * sizeof(float));
             }
         });
     }
@@ -1078,7 +795,7 @@ public:
                 integral[i] = iv;
                 if (linear) linear[i] = lv;
                 if (pacc) {
-                    const double sc = siglasso::finite((std::abs(iv) + eps_k * av) * scale);
+                    const double sc = (std::abs(iv) + eps_k * av) * scale;
                     pacc[i] += sc; lacc[i] += sc * sc;
                 }
             }
@@ -1099,7 +816,7 @@ public:
             float* out = q1_moments + g * n;
             size_t i = 0;
             for (; i + lanes <= n; i += lanes) hn::StoreU(to_up_f(hn::LoadU(tag, tt_panel_acc_.data() + i)), ftag, out + i);
-            for (; i < n; ++i) out[i] = upper_float(siglasso::finite(tt_panel_acc_[i]));
+            for (; i < n; ++i) out[i] = upper_float(tt_panel_acc_[i]);
         }
         const auto vpad = hn::Set(tag, l2_pad), vtiny = hn::Set(tag, tiny);
         size_t i = 0;
@@ -1150,14 +867,14 @@ public:
                         double value = (pstart ? std::abs(pstart[i]) : 1.) * (suf1 ? double(suf1[i]) : 1.);
                         for (size_t a = 1; a <= k; ++a)
                             value += std::abs(ttj[(a - 1) * n + i]) * (suf1 ? double(tt_suffix_.data[(suffix_plane(q - 1, a + 1) * l + j) * n + i]) : (1. / weights[a + 1]));
-                        const double sc = siglasso::finite(value * scale);
+                        const double sc = value * scale;
                         panel_acc[i] += sc; l2_acc[i] += sc * sc;
                     }
                 }
                 float* out = node.moments.data + (plane * count + g) * n;
                 size_t i = 0;
                 for (; i + lanes <= n; i += lanes) hn::StoreU(to_up_f(hn::LoadU(tag, panel_acc + i)), ftag, out + i);
-                for (; i < n; ++i) out[i] = upper_float(siglasso::finite(panel_acc[i]));
+                for (; i < n; ++i) out[i] = upper_float(panel_acc[i]);
             }
             float* l2_out = node.moment_l2.data + plane * n;
             const auto vpad = hn::Set(tag, l2_pad), vtiny = hn::Set(tag, tiny);
@@ -1191,54 +908,6 @@ public:
         if (k) compute_integrals_only(node, levels == 2, need_q1 ? node.moments.data : nullptr, need_q1 ? node.moment_l2.data : nullptr);
         if (!terminal_only_) tt_moments(node, need_q1);
         if (k && levels == 1) { node.coefficients = {}; node.tt_state = {}; }
-    }
-
-    template<size_t K, typename D>
-    void selected_block(D tag, const std::array<siglasso::Channel, 4>& channels, size_t i, double* output) {
-        using V = decltype(hn::Zero(tag));
-        V signature[K + 1];
-        signature[0] = hn::Set(tag, 1.);
-        for (size_t end = 1; end <= K; ++end) signature[end] = hn::Zero(tag);
-        const size_t n = options.samples;
-        constexpr double inverse_factorial[] = {1., 1., .5, 1. / 6, 1. / 24};
-        for (size_t j = 0; j + 1 < options.length; ++j) {
-            V steps[K];
-            for (size_t a = 0; a < K; ++a) steps[a] = hn::LoadU(tag, channels[a].values.data + j * n + i);
-            for (size_t end = K; end > 0; --end) {
-                auto product = hn::Set(tag, 1.);
-                auto value = signature[end];
-                for (size_t cut = end; cut-- > 0;) {
-                    product = hn::Mul(product, steps[cut]);
-                    value = hn::MulAdd(hn::Mul(product, hn::Set(tag, inverse_factorial[end - cut])), signature[cut], value);
-                }
-                signature[end] = value;
-            }
-        }
-        hn::StoreU(signature[K], tag, output + i);
-    }
-
-    template<size_t K>
-    void selected_values(const std::array<siglasso::Channel, 4>& channels, double* output) {
-        const hn::ScalableTag<double> tag;
-        const size_t width = hn::Lanes(tag), n = options.samples;
-        size_t i = 0;
-        for (; i + width <= n; i += width) selected_block<K>(tag, channels, i, output);
-        for (; i < n; ++i) selected_block<K>(hn::CappedTag<double, 1>(), channels, i, output);
-    }
-
-    siglasso::NodePtr selected_word(const siglasso::Word& word) {
-        std::array<siglasso::Channel, 4> channels;
-        if (word.empty() || word.size() > channels.size()) throw std::logic_error("Unexpected selected word degree");
-        auto node = std::make_shared<siglasso::Node>();
-        node->word = word; node->values = alloc(options.samples);
-        for (size_t a = 0; a < word.size(); ++a) channels[a] = channel(word[a]);
-        switch (word.size()) {
-        case 1: selected_values<1>(channels, node->values.data); break;
-        case 2: selected_values<2>(channels, node->values.data); break;
-        case 3: selected_values<3>(channels, node->values.data); break;
-        case 4: selected_values<4>(channels, node->values.data); break;
-        }
-        return node;
     }
 
     class BatchedSearch final : public siglasso::FeatureSearch {
@@ -1385,8 +1054,7 @@ public:
         }
         siglasso::NodePtr selected(const siglasso::Word& word, bool keep) override {
             if (lower_degree_ && word.size() >= b_.options.degree) complete_dictionary();
-            if (keep || word.size() > 4) return tree_->selected(word, keep);
-            return b_.selected_word(word);
+            return tree_->selected(word, keep);
         }
         siglasso::SearchResult query(const siglasso::Array& r, double alpha,
                 const siglasso::ActiveWords& active, size_t capacity) override {
@@ -1527,17 +1195,10 @@ public:
         const size_t n = options.samples, l = options.length - 1;
         const double* p = ch.values.data;
         std::fill_n(values, n, 0.);
-        const hn::ScalableTag<double> tag;
-        const size_t lanes = hn::Lanes(tag);
         for (size_t j = 0; j < l; ++j) {
             const double* pj = p + j * n, *fj = factors ? factors + j * n : nullptr;
-            size_t i = 0;
-            for (; i + lanes <= n; i += lanes) {
-                const auto xv = hn::LoadU(tag, pj + i);
-                hn::StoreU(fj ? hn::MulAdd(xv, hn::LoadU(tag, fj + i), hn::LoadU(tag, values + i))
-                              : hn::Add(hn::LoadU(tag, values + i), xv), tag, values + i);
-            }
-            for (; i < n; ++i) values[i] += fj ? pj[i] * fj[i] : pj[i];
+            if (fj) for (size_t i = 0; i < n; ++i) values[i] += pj[i] * fj[i];
+            else for (size_t i = 0; i < n; ++i) values[i] += pj[i];
         }
     }
 
@@ -1574,10 +1235,9 @@ public:
         }
     }
 
-    // L1-resident tiled NB-by-cnt (cnt <= 8) contraction + multi/single-target dot product.
-    // Uses 2 b x 4 a (11 YMM regs, zero spills, zero 4KB aliasing, zero shared_ptr ops).
-    template<size_t NB, bool SingleTarget>
-    void contract_tiled_batch(const size_t* a_ids, size_t cnt, const double* const fac[NB],
+    // L1-resident tiled 1b-by-cnt (cnt <= 8) contraction + multi/single-target dot product.
+    template<bool SingleTarget>
+    void contract_tiled_batch(const size_t* a_ids, size_t cnt, const double* fac,
                               const double* const* res_ptrs, size_t n_t,
                               double* dots_out) {
         const size_t n = options.samples, l = options.length - 1, d = options.dimension;
@@ -1589,8 +1249,8 @@ public:
         size_t ch_off[8];
         for (size_t u = 0; u < cnt; ++u) ch_off[u] = a_ids[u] * l * tw;
         for (size_t u = cnt; u < n_sub * 4; ++u) ch_off[u] = ch_off[0];
-        const size_t acc_len = n_sub * n_t * NB * 4 * tw;
-        alignas(64) double acc_small[2 * NB * 4 * 8];
+        const size_t acc_len = n_sub * n_t * 4 * tw;
+        alignas(64) double acc_small[2 * 4 * 8];
         double* acc_buf = acc_small;
         if constexpr (!SingleTarget) {
             if (contract_acc_.size() < acc_len) contract_acc_.resize(acc_len);
@@ -1602,91 +1262,49 @@ public:
         for (size_t t4 = 0; t4 < n_tiles; ++t4) {
             const size_t i0 = t4 * tw;
             const double* tile_c = inc_base + t4 * tile_stride;
-            const size_t f_off = t4 * l * tw;
-            const double* f_t[NB];
-            for (size_t r = 0; r < NB; ++r) f_t[r] = fac[r] ? fac[r] + f_off : nullptr;
+            const double* f0 = fac ? fac + t4 * l * tw : nullptr;
             for (size_t s = 0; s < n_sub; ++s) {
                 const double* c0 = tile_c + ch_off[s * 4 + 0];
                 const double* c1 = tile_c + ch_off[s * 4 + 1];
                 const double* c2 = tile_c + ch_off[s * 4 + 2];
                 const double* c3 = tile_c + ch_off[s * 4 + 3];
-                for (size_t r = 0; r + 2 <= NB; r += 2) {
-                    const double* f0 = f_t[r], *f1 = f_t[r + 1];
-                    auto v00 = hn::Zero(tag), v01 = v00, v02 = v00, v03 = v00;
-                    auto v10 = v00, v11 = v00, v12 = v00, v13 = v00;
+                auto v0 = hn::Zero(tag), v1 = v0, v2 = v0, v3 = v0;
+                if (f0) {
                     for (size_t j = 0; j < l; ++j) {
                         const size_t off = j * tw;
                         const auto h0 = hn::LoadU(tag, f0 + off);
-                        const auto h1 = hn::LoadU(tag, f1 + off);
-                        const auto x0 = hn::LoadU(tag, c0 + off);
-                        v00 = hn::MulAdd(x0, h0, v00); v10 = hn::MulAdd(x0, h1, v10);
-                        const auto x1 = hn::LoadU(tag, c1 + off);
-                        v01 = hn::MulAdd(x1, h0, v01); v11 = hn::MulAdd(x1, h1, v11);
-                        const auto x2 = hn::LoadU(tag, c2 + off);
-                        v02 = hn::MulAdd(x2, h0, v02); v12 = hn::MulAdd(x2, h1, v12);
-                        const auto x3 = hn::LoadU(tag, c3 + off);
-                        v03 = hn::MulAdd(x3, h0, v03); v13 = hn::MulAdd(x3, h1, v13);
+                        v0 = hn::MulAdd(hn::LoadU(tag, c0 + off), h0, v0);
+                        v1 = hn::MulAdd(hn::LoadU(tag, c1 + off), h0, v1);
+                        v2 = hn::MulAdd(hn::LoadU(tag, c2 + off), h0, v2);
+                        v3 = hn::MulAdd(hn::LoadU(tag, c3 + off), h0, v3);
                     }
-                    auto accum2 = [&](size_t t, const auto& rv) {
-                        double* ap = acc_buf + ((s * n_t + t) * NB + r) * 4 * tw;
-                        hn::StoreU(hn::MulAdd(v00, rv, hn::LoadU(tag, ap + 0 * tw)), tag, ap + 0 * tw);
-                        hn::StoreU(hn::MulAdd(v01, rv, hn::LoadU(tag, ap + 1 * tw)), tag, ap + 1 * tw);
-                        hn::StoreU(hn::MulAdd(v02, rv, hn::LoadU(tag, ap + 2 * tw)), tag, ap + 2 * tw);
-                        hn::StoreU(hn::MulAdd(v03, rv, hn::LoadU(tag, ap + 3 * tw)), tag, ap + 3 * tw);
-                        hn::StoreU(hn::MulAdd(v10, rv, hn::LoadU(tag, ap + 4 * tw)), tag, ap + 4 * tw);
-                        hn::StoreU(hn::MulAdd(v11, rv, hn::LoadU(tag, ap + 5 * tw)), tag, ap + 5 * tw);
-                        hn::StoreU(hn::MulAdd(v12, rv, hn::LoadU(tag, ap + 6 * tw)), tag, ap + 6 * tw);
-                        hn::StoreU(hn::MulAdd(v13, rv, hn::LoadU(tag, ap + 7 * tw)), tag, ap + 7 * tw);
-                    };
-                    if constexpr (SingleTarget) accum2(0, hn::LoadU(tag, r0 + i0));
-                    else for (size_t t = 0; t < n_t; ++t) accum2(t, hn::LoadU(tag, res_ptrs[t] + i0));
-                }
-                if constexpr (NB & 1) {
-                    constexpr size_t r = NB - 1;
-                    const double* f0 = f_t[r];
-                    auto v0 = hn::Zero(tag), v1 = v0, v2 = v0, v3 = v0;
-                    if (f0) {
-                        for (size_t j = 0; j < l; ++j) {
-                            const size_t off = j * tw;
-                            const auto h0 = hn::LoadU(tag, f0 + off);
-                            v0 = hn::MulAdd(hn::LoadU(tag, c0 + off), h0, v0);
-                            v1 = hn::MulAdd(hn::LoadU(tag, c1 + off), h0, v1);
-                            v2 = hn::MulAdd(hn::LoadU(tag, c2 + off), h0, v2);
-                            v3 = hn::MulAdd(hn::LoadU(tag, c3 + off), h0, v3);
-                        }
-                    } else {
-                        for (size_t j = 0; j < l; ++j) {
-                            const size_t off = j * tw;
-                            v0 = hn::Add(v0, hn::LoadU(tag, c0 + off));
-                            v1 = hn::Add(v1, hn::LoadU(tag, c1 + off));
-                            v2 = hn::Add(v2, hn::LoadU(tag, c2 + off));
-                            v3 = hn::Add(v3, hn::LoadU(tag, c3 + off));
-                        }
+                } else {
+                    for (size_t j = 0; j < l; ++j) {
+                        const size_t off = j * tw;
+                        v0 = hn::Add(v0, hn::LoadU(tag, c0 + off));
+                        v1 = hn::Add(v1, hn::LoadU(tag, c1 + off));
+                        v2 = hn::Add(v2, hn::LoadU(tag, c2 + off));
+                        v3 = hn::Add(v3, hn::LoadU(tag, c3 + off));
                     }
-                    auto accum1 = [&](size_t t, const auto& rv) {
-                        double* ap = acc_buf + ((s * n_t + t) * NB + r) * 4 * tw;
-                        hn::StoreU(hn::MulAdd(v0, rv, hn::LoadU(tag, ap + 0 * tw)), tag, ap + 0 * tw);
-                        hn::StoreU(hn::MulAdd(v1, rv, hn::LoadU(tag, ap + 1 * tw)), tag, ap + 1 * tw);
-                        hn::StoreU(hn::MulAdd(v2, rv, hn::LoadU(tag, ap + 2 * tw)), tag, ap + 2 * tw);
-                        hn::StoreU(hn::MulAdd(v3, rv, hn::LoadU(tag, ap + 3 * tw)), tag, ap + 3 * tw);
-                    };
-                    if constexpr (SingleTarget) accum1(0, hn::LoadU(tag, r0 + i0));
-                    else for (size_t t = 0; t < n_t; ++t) accum1(t, hn::LoadU(tag, res_ptrs[t] + i0));
                 }
+                auto accum1 = [&](size_t t, const auto& rv) {
+                    double* ap = acc_buf + (s * n_t + t) * 4 * tw;
+                    hn::StoreU(hn::MulAdd(v0, rv, hn::LoadU(tag, ap + 0 * tw)), tag, ap + 0 * tw);
+                    hn::StoreU(hn::MulAdd(v1, rv, hn::LoadU(tag, ap + 1 * tw)), tag, ap + 1 * tw);
+                    hn::StoreU(hn::MulAdd(v2, rv, hn::LoadU(tag, ap + 2 * tw)), tag, ap + 2 * tw);
+                    hn::StoreU(hn::MulAdd(v3, rv, hn::LoadU(tag, ap + 3 * tw)), tag, ap + 3 * tw);
+                };
+                if constexpr (SingleTarget) accum1(0, hn::LoadU(tag, r0 + i0));
+                else for (size_t t = 0; t < n_t; ++t) accum1(t, hn::LoadU(tag, res_ptrs[t] + i0));
             }
         }
-        for (size_t r = 0; r < NB; ++r) {
-            for (size_t u = 0; u < cnt; ++u) {
-                const size_t s = u / 4, u4 = u & 3;
-                if constexpr (SingleTarget) {
-                    const double* ap = acc_buf + ((s * NB + r) * 4 + u4) * tw;
-                    dots_out[r * cnt + u] = hn::ReduceSum(tag, hn::LoadU(tag, ap));
-                } else {
-                    for (size_t t = 0; t < n_t; ++t) {
-                        const double* ap = acc_buf + (((s * n_t + t) * NB + r) * 4 + u4) * tw;
-                        dots_out[(r * cnt + u) * n_t + t] = hn::ReduceSum(tag, hn::LoadU(tag, ap));
-                    }
-                }
+        for (size_t u = 0; u < cnt; ++u) {
+            const size_t s = u / 4, u4 = u & 3;
+            if constexpr (SingleTarget) {
+                dots_out[u] = hn::ReduceSum(tag, hn::LoadU(tag, acc_buf + (s * 4 + u4) * tw));
+            } else {
+                for (size_t t = 0; t < n_t; ++t)
+                    dots_out[u * n_t + t] = hn::ReduceSum(tag, hn::LoadU(tag, acc_buf + ((s * n_t + t) * 4 + u4) * tw));
             }
         }
         if (n_vec < n) {
@@ -1694,24 +1312,11 @@ public:
                 const auto ch = channel(a_ids[u]);
                 for (size_t i = n_vec; i < n; ++i) {
                     const size_t tail_off = n_vec * l + (i - n_vec) * l;
-                    double v[NB]{};
-                    if (fac[0]) {
-                        for (size_t j = 0; j < l; ++j) {
-                            const double xv = ch.values.data[j * n + i];
-                            for (size_t r = 0; r < NB; ++r) v[r] += xv * fac[r][tail_off + j];
-                        }
-                    } else {
-                        for (size_t j = 0; j < l; ++j) v[0] += ch.values.data[j * n + i];
-                    }
-                    if constexpr (SingleTarget) {
-                        const double rv = r0[i];
-                        for (size_t r = 0; r < NB; ++r) dots_out[r * cnt + u] += v[r] * rv;
-                    } else {
-                        for (size_t t = 0; t < n_t; ++t) {
-                            const double rv = res_ptrs[t][i];
-                            for (size_t r = 0; r < NB; ++r) dots_out[(r * cnt + u) * n_t + t] += v[r] * rv;
-                        }
-                    }
+                    double v = 0.;
+                    if (fac) for (size_t j = 0; j < l; ++j) v += ch.values.data[j * n + i] * fac[tail_off + j];
+                    else for (size_t j = 0; j < l; ++j) v += ch.values.data[j * n + i];
+                    if constexpr (SingleTarget) dots_out[u] += v * r0[i];
+                    else for (size_t t = 0; t < n_t; ++t) dots_out[u * n_t + t] += v * res_ptrs[t][i];
                 }
             }
         }
@@ -1787,35 +1392,22 @@ public:
         }
     }
 
-    template<bool IsLeaf, bool StoreMW>
+    template<bool StoreMW>
     std::pair<double, double> projected_eval_f(const float* box, const float* sum, const float* rf, const float* arf,
                                                float* m_buf, float* w_buf) const {
         const size_t n = options.samples, ps = proj_stride();
-        const float* bm0 = box;
-        const float* bm1 = IsLeaf ? box + ps : box + 2 * ps;
-        const float* bm2 = IsLeaf ? box + 2 * ps : box + 4 * ps;
-        const float* bm3 = IsLeaf ? box + 3 * ps : box + 6 * ps;
-        const float* rem = IsLeaf ? box + 4 * ps : box + 8 * ps;
-        const float* bw0 = box + ps, *bw1 = box + 3 * ps, *bw2 = box + 5 * ps, *bw3 = box + 7 * ps;
+        const float* bm0 = box, *bm1 = box + ps, *bm2 = box + 2 * ps, *bm3 = box + 3 * ps, *rem = box + 4 * ps;
         const float* sp0 = sum, *sp1 = sum + ps, *sp2 = sum + 2 * ps, *sp3 = sum + 3 * ps, *perp = sum + 4 * ps;
         const hn::ScalableTag<float> ftag;
         const size_t lanes = hn::Lanes(ftag);
         auto c0 = hn::Zero(ftag), w0 = c0;
         size_t i = 0;
         for (; i + lanes <= n; i += lanes) {
-            const auto s0 = hn::LoadU(ftag, sp0 + i), s1 = hn::LoadU(ftag, sp1 + i);
-            const auto s2 = hn::LoadU(ftag, sp2 + i), s3 = hn::LoadU(ftag, sp3 + i);
-            auto M = hn::Mul(s0, hn::LoadU(ftag, bm0 + i));
-            M = hn::MulAdd(s1, hn::LoadU(ftag, bm1 + i), M);
-            M = hn::MulAdd(s2, hn::LoadU(ftag, bm2 + i), M);
-            M = hn::MulAdd(s3, hn::LoadU(ftag, bm3 + i), M);
-            auto W = hn::Mul(hn::LoadU(ftag, perp + i), hn::LoadU(ftag, rem + i));
-            if constexpr (!IsLeaf) {
-                W = hn::MulAdd(hn::Abs(s0), hn::LoadU(ftag, bw0 + i), W);
-                W = hn::MulAdd(hn::Abs(s1), hn::LoadU(ftag, bw1 + i), W);
-                W = hn::MulAdd(hn::Abs(s2), hn::LoadU(ftag, bw2 + i), W);
-                W = hn::MulAdd(hn::Abs(s3), hn::LoadU(ftag, bw3 + i), W);
-            }
+            auto M = hn::Mul(hn::LoadU(ftag, sp0 + i), hn::LoadU(ftag, bm0 + i));
+            M = hn::MulAdd(hn::LoadU(ftag, sp1 + i), hn::LoadU(ftag, bm1 + i), M);
+            M = hn::MulAdd(hn::LoadU(ftag, sp2 + i), hn::LoadU(ftag, bm2 + i), M);
+            M = hn::MulAdd(hn::LoadU(ftag, sp3 + i), hn::LoadU(ftag, bm3 + i), M);
+            const auto W = hn::Mul(hn::LoadU(ftag, perp + i), hn::LoadU(ftag, rem + i));
             if constexpr (StoreMW) { hn::StoreU(M, ftag, m_buf + i); hn::StoreU(W, ftag, w_buf + i); }
             c0 = hn::MulAdd(hn::LoadU(ftag, rf + i), M, c0);
             w0 = hn::MulAdd(hn::LoadU(ftag, arf + i), W, w0);
@@ -1824,76 +1416,29 @@ public:
         double ws = static_cast<double>(hn::ReduceSum(ftag, w0));
         for (; i < n; ++i) {
             const float M = sp0[i] * bm0[i] + sp1[i] * bm1[i] + sp2[i] * bm2[i] + sp3[i] * bm3[i];
-            float W = perp[i] * rem[i];
-            if constexpr (!IsLeaf)
-                W += std::abs(sp0[i]) * bw0[i] + std::abs(sp1[i]) * bw1[i]
-                   + std::abs(sp2[i]) * bw2[i] + std::abs(sp3[i]) * bw3[i];
+            const float W = perp[i] * rem[i];
             if constexpr (StoreMW) { m_buf[i] = M; w_buf[i] = W; }
             cs += double(rf[i]) * double(M); ws += double(arf[i]) * double(W);
         }
         return {cs, ws};
     }
 
-    template<size_t K>
-    bool check_proj_rem_f(const size_t* ts, const float* m_buf, const float* w_buf,
-                          double r_scale, double float_pad, double c_err,
-                          double scale_q, double slack, double tiny, double cut_now,
-                          double& max_radius, size_t& hot_target) const {
-        const size_t n = options.samples;
-        const hn::ScalableTag<float> ftag;
-        const size_t lanes = hn::Lanes(ftag);
-        using VF = decltype(hn::Zero(ftag));
-        const float* rf[K], *arf[K];
-        VF cv[K], wv[K];
-        for (size_t u = 0; u < K; ++u) {
-            rf[u] = batch_signed_f_[ts[u]].data;
-            arf[u] = batch_abs_f_[ts[u]].data;
-            cv[u] = hn::Zero(ftag); wv[u] = hn::Zero(ftag);
-        }
-        size_t j = 0;
-        for (; j + lanes <= n; j += lanes) {
-            const auto mv = hn::LoadU(ftag, m_buf + j), wvec = hn::LoadU(ftag, w_buf + j);
-            for (size_t u = 0; u < K; ++u) {
-                cv[u] = hn::MulAdd(hn::LoadU(ftag, rf[u] + j), mv, cv[u]);
-                wv[u] = hn::MulAdd(hn::LoadU(ftag, arf[u] + j), wvec, wv[u]);
-            }
-        }
-        double cs[K], ws[K];
-        for (size_t u = 0; u < K; ++u) {
-            cs[u] = static_cast<double>(hn::ReduceSum(ftag, cv[u]));
-            ws[u] = static_cast<double>(hn::ReduceSum(ftag, wv[u]));
-        }
-        for (; j < n; ++j) {
-            const double mv = m_buf[j], wvec = w_buf[j];
-            for (size_t u = 0; u < K; ++u) { cs[u] += double(rf[u][j]) * mv; ws[u] += double(arf[u][j]) * wvec; }
-        }
-        for (size_t u = 0; u < K; ++u) {
-            const double val = (std::abs(cs[u]) + ws[u] * (1. + float_pad)) * r_scale + c_err;
-            if (!std::isfinite(val) || !((val + tiny) * scale_q + slack < target_cut(ts[u], cut_now))) { hot_target = ts[u]; return false; }
-            max_radius = std::max(max_radius, val);
-        }
-        return true;
-    }
-
-    bool projected_radii_check(size_t index, const float* proj_sum, double coarse_bound, size_t targets,
+    bool projected_radii_check(size_t a, const float* proj_sum, double coarse_bound, size_t targets,
                                double scale_q, double slack, double tiny, double cut_now,
                                double& max_radius, size_t& hot_target) {
-        const size_t n = options.samples, l = options.length - 1, d = options.dimension, ps = proj_stride();
+        const size_t n = options.samples, l = options.length - 1, ps = proj_stride();
         const double r_scale = proj_r_scale_;
         if (!(r_scale > 0.)) { max_radius = 0.; return true; }
         const double flt_eps = static_cast<double>(std::numeric_limits<float>::epsilon());
         const double flt_min = static_cast<double>(std::numeric_limits<float>::min());
         const double float_pad = (2. * static_cast<double>(n) + 64.) * flt_eps;
         const double c_err = float_pad * coarse_bound + 64. * static_cast<double>(n + 1) * static_cast<double>(l + 1) * r_scale * flt_min;
-        const bool is_leaf = index < d;
-        const float* box = is_leaf ? (leaf_boxes_.data + leaf_planes * index * ps)
-                                   : (projection_boxes_.data + box_planes * (index - d) * ps);
+        const float* box = leaf_boxes_.data + leaf_planes * a * ps;
         max_radius = 0.;
         if (targets == 1) {
             const float* rf = batch_signed_f_.empty() ? single_signed_f_.data : batch_signed_f_[0].data;
             const float* arf = batch_abs_f_.empty() ? single_abs_f_.data : batch_abs_f_[0].data;
-            const auto [cs, ws] = is_leaf ? projected_eval_f<true, false>(box, proj_sum, rf, arf, nullptr, nullptr)
-                                          : projected_eval_f<false, false>(box, proj_sum, rf, arf, nullptr, nullptr);
+            const auto [cs, ws] = projected_eval_f<false>(box, proj_sum, rf, arf, nullptr, nullptr);
             const double val = (std::abs(cs) + ws * (1. + float_pad)) * r_scale + c_err;
             if (!std::isfinite(val) || !((val + tiny) * scale_q + slack < target_cut(0, cut_now))) return false;
             max_radius = val;
@@ -1902,26 +1447,29 @@ public:
         if (hot_target >= targets) hot_target = 0;
         float* m_buf = projection_workspace_f_.data;
         float* w_buf = projection_workspace_f_.data + ps;
-        const auto [cs_h, ws_h] = is_leaf
-            ? projected_eval_f<true, true>(box, proj_sum, batch_signed_f_[hot_target].data, batch_abs_f_[hot_target].data, m_buf, w_buf)
-            : projected_eval_f<false, true>(box, proj_sum, batch_signed_f_[hot_target].data, batch_abs_f_[hot_target].data, m_buf, w_buf);
+        const auto [cs_h, ws_h] = projected_eval_f<true>(box, proj_sum, batch_signed_f_[hot_target].data, batch_abs_f_[hot_target].data, m_buf, w_buf);
         {
             const double val = (std::abs(cs_h) + ws_h * (1. + float_pad)) * r_scale + c_err;
             if (!std::isfinite(val) || !((val + tiny) * scale_q + slack < target_cut(hot_target, cut_now))) return false;
             max_radius = val;
         }
-        size_t rem_t[siglasso::max_response_batch], n_rem = 0;
-        for (size_t t = 0; t < targets; ++t) if (t != hot_target) rem_t[n_rem++] = t;
-        size_t idx = 0;
-        while (idx < n_rem) {
-            const size_t left = n_rem - idx;
-            bool ok = true;
-            if (left >= 5) { ok = check_proj_rem_f<5>(rem_t + idx, m_buf, w_buf, r_scale, float_pad, c_err, scale_q, slack, tiny, cut_now, max_radius, hot_target); idx += 5; }
-            else if (left == 4) { ok = check_proj_rem_f<4>(rem_t + idx, m_buf, w_buf, r_scale, float_pad, c_err, scale_q, slack, tiny, cut_now, max_radius, hot_target); idx += 4; }
-            else if (left == 3) { ok = check_proj_rem_f<3>(rem_t + idx, m_buf, w_buf, r_scale, float_pad, c_err, scale_q, slack, tiny, cut_now, max_radius, hot_target); idx += 3; }
-            else if (left == 2) { ok = check_proj_rem_f<2>(rem_t + idx, m_buf, w_buf, r_scale, float_pad, c_err, scale_q, slack, tiny, cut_now, max_radius, hot_target); idx += 2; }
-            else { ok = check_proj_rem_f<1>(rem_t + idx, m_buf, w_buf, r_scale, float_pad, c_err, scale_q, slack, tiny, cut_now, max_radius, hot_target); idx += 1; }
-            if (!ok) return false;
+        const hn::ScalableTag<float> ftag;
+        const size_t lanes = hn::Lanes(ftag);
+        for (size_t t = 0; t < targets; ++t) {
+            if (t == hot_target) continue;
+            const float* rf = batch_signed_f_[t].data, *arf = batch_abs_f_[t].data;
+            auto cv = hn::Zero(ftag), wv = cv;
+            size_t j = 0;
+            for (; j + lanes <= n; j += lanes) {
+                cv = hn::MulAdd(hn::LoadU(ftag, rf + j), hn::LoadU(ftag, m_buf + j), cv);
+                wv = hn::MulAdd(hn::LoadU(ftag, arf + j), hn::LoadU(ftag, w_buf + j), wv);
+            }
+            double cs = static_cast<double>(hn::ReduceSum(ftag, cv));
+            double ws = static_cast<double>(hn::ReduceSum(ftag, wv));
+            for (; j < n; ++j) { cs += double(rf[j]) * m_buf[j]; ws += double(arf[j]) * w_buf[j]; }
+            const double val = (std::abs(cs) + ws * (1. + float_pad)) * r_scale + c_err;
+            if (!std::isfinite(val) || !((val + tiny) * scale_q + slack < target_cut(t, cut_now))) { hot_target = t; return false; }
+            max_radius = std::max(max_radius, val);
         }
         return true;
     }
@@ -1947,16 +1495,12 @@ public:
         const bool root_node = (k == 0);
         const bool use_tiled = inc_tiled_.owner && (root_node || node.tiled_integrals);
         const size_t ps = proj_stride();
-        const size_t extra_proj_bytes = leaf_boxes_.owner ? (4 * (projection_panels + 1) * ps * sizeof(float)) : 0;
-        const size_t max_b_batch = (levels == 2 && d >= 4 && use_tiled && l * n <= 16384 &&
-            (!options.memory_limit || (4 * l * n * sizeof(double) + extra_proj_bytes) <= budget->available() / 8)) ? 4 : 1;
-        const size_t size = (levels == 2 ? max_b_batch * (l + 1) + 5 : 3) * n;
+        const size_t size = (levels == 2 ? l + 6 : 3) * n;
         if (terminal_workspace_.size < size) terminal_workspace_ = alloc(size);
         float* proj_slots_base = nullptr;
         if (leaf_boxes_.owner) {
             const size_t mw_planes = batch_signed.size() > 1 ? 2 : 0;
-            const size_t proj_slots = levels == 2 ? max_b_batch : 1;
-            const size_t proj_size = (mw_planes + proj_slots * (projection_panels + 1)) * ps;
+            const size_t proj_size = (mw_planes + projection_panels + 1) * ps;
             if (projection_workspace_f_.size < proj_size) projection_workspace_f_ = alloc_float(proj_size);
             proj_slots_base = projection_workspace_f_.data + mw_planes * ps;
         }
@@ -1965,8 +1509,8 @@ public:
         double* operators = norms + n;
         double* maxI_buf = levels == 2 ? operators + n : nullptr;
         double* maxJ_buf = levels == 2 ? maxI_buf + n : nullptr;
-        double* batch_norms_buf = levels == 2 ? maxJ_buf + n : nullptr;
-        double* products_buf = levels == 2 ? batch_norms_buf + max_b_batch * n : nullptr;
+        double* norm_b = levels == 2 ? maxJ_buf + n : nullptr;
+        double* prod_b = levels == 2 ? norm_b + n : nullptr;
 
         const auto cutoff = [&] {
             double c = capacity && result.candidates.size() == capacity ? std::max(alpha, result.candidates.front().score) : alpha;
@@ -1988,8 +1532,6 @@ public:
             return true;
         };
         const bool need_deg1 = !highest_degree_only || k + 1 == options.degree;
-        const bool implicit_lin = node.implicit_linear;
-        const siglasso::Channel dx0_ch = implicit_lin ? channel(node.word[0]) : siglasso::Channel{};
         const double* max_I_ptr = nullptr, *max_J_ptr = nullptr;
         const hn::ScalableTag<double> tag;
         const hn::Rebind<float, decltype(tag)> ftag;
@@ -2110,7 +1652,7 @@ public:
         if (levels == 2) {
             if constexpr (Count) ++bounds[k + 1].whole;
             const bool has_tail = root_tail != nullptr;
-            if (excluded(bound_dot_cutoff(root_norm, operators, n, raw_limit(2)), 2) ||
+            if (excluded(reduction(root_norm, operators, n), 2) ||
                 (!has_tail && individual(operators, root_norm, 2)) ||
                 (has_tail && tail_pair_excluded(root_norm, root_tail, 2))) {
                 if constexpr (Count) ++bounds[k + 1].pruned;
@@ -2119,27 +1661,13 @@ public:
             }
         }
 
-        const auto grouped_norm = [&](const double* v) {
-            std::array<double, sample_groups> gn{};
-            for (size_t g = 0; g < sample_groups; ++g) {
-                const size_t first = n * g / sample_groups, end = n * (g + 1) / sample_groups;
-                gn[g] = std::sqrt(bound_dot(v + first, v + first, end - first) + tiny);
-            }
-            return gn;
-        };
-        const auto coarse = [&](const auto& group, size_t a) {
-            double sum = 0.;
-            for (size_t g = 0; g < sample_groups; ++g) sum += group[g] * channel_group_norms_.data[a * sample_groups + g];
-            return sum;
-        };
-
         siglasso::Word word = node.word; word.push_back(0);
         const double single_err_pad = !visit_column
             ? ((64. * (n + 1) * std::numeric_limits<double>::epsilon()) * 2. * (residual_mass_ / n) + std::numeric_limits<double>::min())
             : 0.;
 
-        const auto screened_channels = [&](size_t first, size_t end, size_t block, const auto& group,
-                size_t q, auto&& refine, auto&& visit_range) {
+        const auto screened_channels = [&](size_t first, size_t end, size_t block,
+                size_t q, auto&& prune_group, auto&& visit_range) {
             if (end <= first + 3) { visit_range(first, end); return; }
             while (block < alphabet.size()) {
                 const auto [lo, hi] = alphabet[block];
@@ -2148,9 +1676,7 @@ public:
                 if (hi <= first) { block += 2 * span - 1; continue; }
                 if (span >= 4) {
                     if constexpr (Count) ++bounds[k + q - 1].groups;
-                    const auto index = norm_index(block);
-                    const double cval = coarse(group, index);
-                    if (excluded(cval, q) || refine(index, cval)) {
+                    if (prune_group(norm_index(block))) {
                         if constexpr (Count) ++bounds[k + q - 1].pruned;
                         block += 2 * span - 1; continue;
                     }
@@ -2205,35 +1731,33 @@ public:
 
         const auto screen_a = [&](size_t q, const double* factors, const double* norm_vec, const float* pre_proj, auto&& on_survive) {
             if constexpr (Count) ++bounds[k + q - 1].whole;
-            if (excluded(bound_dot_cutoff(first_norm, norm_vec, n, raw_limit(q)), q) || individual(norm_vec, first_norm, q)) {
+            if (excluded(reduction(first_norm, norm_vec, n), q) || individual(norm_vec, first_norm, q)) {
                 if constexpr (Count) ++bounds[k + q - 1].pruned;
                 return;
             }
-            const auto group = grouped_norm(norm_vec);
             const float* proj_ptr = pre_proj;
             size_t hot_target = 0;
-            const auto projection = [&](size_t index, double coarse_val) {
-                if (!leaf_boxes_.owner || (index < d && l < 6)) return false;
+            const auto leaf_projection = [&](size_t a, double norm_val) {
+                if (!leaf_has_proj) return false;
                 if (!proj_ptr) { project_terminal(factors, use_tiled, rounding, tiny, proj_slots_base); proj_ptr = proj_slots_base; }
                 const double cut_now = cutoff(), scale_q = (1 + rounding) * weights[k + q] / n;
                 double maximum = 0.;
-                if (!projected_radii_check(index, proj_ptr, coarse_val, std::max<size_t>(1, batch_signed.size()), scale_q, slack, tiny, cut_now, maximum, hot_target))
+                if (!projected_radii_check(a, proj_ptr, norm_val, std::max<size_t>(1, batch_signed.size()), scale_q, slack, tiny, cut_now, maximum, hot_target))
                     return false;
                 return target_scaled_cut_ ? true : excluded(maximum, q);
             };
-            screened_channels(task.low, task.high, task.block, group, q, projection, [&](size_t low, size_t high) {
+            const auto prune_group = [&](size_t index) {
+                const float* gn = terminal_sample_norms_.data + index * n;
+                return excluded(reduction(gn, norm_vec, n), q) || individual(norm_vec, gn, q);
+            };
+            screened_channels(task.low, task.high, task.block, q, prune_group, [&](size_t low, size_t high) {
                 if constexpr (Count) bounds[k + q - 1].singletons += high - low;
                 for (size_t a = low; a < high; ++a) {
                     word[k] = a;
-                    const double cval = coarse(group, a);
-                    if (excluded(cval, q)) {
-                        if constexpr (Count) ++bounds[k + q - 1].pruned;
-                        continue;
-                    }
                     if (!active.empty() && active.count(word)) continue;
-                    if (excluded(bound_dot_cutoff(terminal_sample_norms_.data + a * n, norm_vec, n, raw_limit(q)), q) ||
-                        (!leaf_has_proj && individual(norm_vec, terminal_sample_norms_.data + a * n, q)) ||
-                        projection(a, cval)) {
+                    const float* an = terminal_sample_norms_.data + a * n;
+                    const double nval = reduction(an, norm_vec, n);
+                    if (excluded(nval, q) || (!leaf_has_proj && individual(norm_vec, an, q)) || leaf_projection(a, nval)) {
                         if constexpr (Count) ++bounds[k + q - 1].pruned;
                         continue;
                     }
@@ -2242,13 +1766,13 @@ public:
             });
         };
 
-        // Evaluate NB factors (NB in {1, 2, 3, 4}) against a list of surviving a-channels.
-        const auto eval_batch = [&]<size_t NB>(size_t q, const size_t* b_ids_p, const double* const* fac_p, const std::vector<size_t>& a_list) {
+        // Evaluate a single factor against a list of surviving a-channels.
+        const auto eval_batch = [&](size_t q, const double* fac, const std::vector<size_t>& a_list) {
             if (a_list.empty()) return;
             const size_t cnt_total = a_list.size();
-            stats.terminal_correlations += NB * cnt_total;
-            stats.evaluated += NB * cnt_total;
-            if (NB == 1 && !fac_p[0] && endpoints_cache_.owner) {
+            stats.terminal_correlations += cnt_total;
+            stats.evaluated += cnt_total;
+            if (!fac && endpoints_cache_.owner) {
                 for (size_t a : a_list) {
                     const double* ep = endpoints_cache_.data + a * n;
                     if (!visit_column) check_single_hit(a, nullptr, bound_dot(ep, residual.data, n), q);
@@ -2261,123 +1785,58 @@ public:
                 return;
             }
             if (use_tiled) {
-                const double* f_arr[NB];
-                for (size_t r = 0; r < NB; ++r) f_arr[r] = fac_p[r];
                 const double* r1[1]{residual.data};
                 const bool single_mode = !visit_column;
                 const bool multi_mode = visit_column && batch_leaf_count_ > 0;
                 const double* const* rptrs = single_mode ? r1 : batch_leaf_res_;
                 const size_t nt = single_mode ? 1 : batch_leaf_count_;
                 if (single_mode || multi_mode) {
-                    double dots[NB * 8 * siglasso::max_response_batch];
+                    double dots[8 * siglasso::max_response_batch];
                     for (size_t u0 = 0; u0 < cnt_total; u0 += 8) {
                         const size_t cnt = std::min<size_t>(8, cnt_total - u0);
-                        if (single_mode) contract_tiled_batch<NB, true>(a_list.data() + u0, cnt, f_arr, rptrs, 1, dots);
-                        else contract_tiled_batch<NB, false>(a_list.data() + u0, cnt, f_arr, rptrs, nt, dots);
-                        for (size_t r = 0; r < NB; ++r) {
-                            if (b_ids_p) word[k + 1] = b_ids_p[r];
-                            for (size_t u = 0; u < cnt; ++u) {
-                                const size_t a = a_list[u0 + u];
-                                if (single_mode) check_single_hit(a, f_arr[r], dots[r * cnt + u], q);
-                                else check_multi_hit(a, f_arr[r], dots + (r * cnt + u) * nt, q);
-                            }
+                        if (single_mode) contract_tiled_batch<true>(a_list.data() + u0, cnt, fac, rptrs, 1, dots);
+                        else contract_tiled_batch<false>(a_list.data() + u0, cnt, fac, rptrs, nt, dots);
+                        for (size_t u = 0; u < cnt; ++u) {
+                            const size_t a = a_list[u0 + u];
+                            if (single_mode) check_single_hit(a, fac, dots[u], q);
+                            else check_multi_hit(a, fac, dots + u * nt, q);
                         }
                     }
                     return;
                 }
-                for (size_t r = 0; r < NB; ++r) {
-                    if (b_ids_p) word[k + 1] = b_ids_p[r];
-                    for (size_t a : a_list) {
-                        word[k] = a;
-                        contract_terminal_tiled(a, f_arr[r], values);
-                        visit_column(word, values);
-                    }
+                for (size_t a : a_list) {
+                    word[k] = a;
+                    contract_terminal_tiled(a, fac, values);
+                    visit_column(word, values);
                 }
                 return;
             }
-            // Fallback when inc_tiled_ is unavailable (cold channels / tight memory_limit / n < lanes).
-            for (size_t r = 0; r < NB; ++r) {
-                if (b_ids_p) word[k + 1] = b_ids_p[r];
-                for (size_t a : a_list) {
-                    contract_terminal(channel(a), fac_p[r], values);
-                    if (!visit_column) check_single_hit(a, fac_p[r], bound_dot(values, residual.data, n), q);
-                    else if (batch_leaf_count_ > 0) {
-                        double d1[siglasso::max_response_batch];
-                        bound_dots_multi(values, batch_leaf_res_, batch_leaf_count_, n, d1);
-                        check_multi_hit(a, fac_p[r], d1, q);
-                    } else { word[k] = a; visit_column(word, values); }
-                }
+            for (size_t a : a_list) {
+                contract_terminal(channel(a), fac, values);
+                if (!visit_column) check_single_hit(a, fac, bound_dot(values, residual.data, n), q);
+                else if (batch_leaf_count_ > 0) {
+                    double d1[siglasso::max_response_batch];
+                    bound_dots_multi(values, batch_leaf_res_, batch_leaf_count_, n, d1);
+                    check_multi_hit(a, fac, d1, q);
+                } else { word[k] = a; visit_column(word, values); }
             }
         };
 
         if (need_deg1) {
-            common_a_.clear();
+            surv_a_.clear();
             const double* f1 = root_node ? nullptr : node.integrals.data;
-            screen_a(1, f1, norms, nullptr, [&](size_t a) { common_a_.push_back(a); });
-            eval_batch.template operator()<1>(1, nullptr, &f1, common_a_);
+            screen_a(1, f1, norms, nullptr, [&](size_t a) { surv_a_.push_back(a); });
+            eval_batch(1, f1, surv_a_);
         }
 
         if (levels == 2 && !skip_pairs) {
             word.push_back(0);
-            const auto group = grouped_norm(operators);
             const bool use_tail = tail_l2_norms_.owner != nullptr;
-            const auto block_tail_refine = [&](size_t index, double) {
-                return use_tail && tail_pair_excluded(terminal_sample_norms_.data + index * n, tail_l2_norms_.data + index * n, 2);
+            const auto prune_b_group = [&](size_t index) {
+                const float* gn = terminal_sample_norms_.data + index * n;
+                if (excluded(reduction(gn, operators, n), 2)) return true;
+                return use_tail && tail_pair_excluded(gn, tail_l2_norms_.data + index * n, 2);
             };
-            size_t b_ids[4];
-            const double* b_prods[4];
-            const double* b_norms[4];
-            const float* b_projs[4]{};
-            size_t nb = 0;
-
-            const auto flush_b_batch = [&] {
-                if (!nb) return;
-                if (nb == 1) {
-                    word[k + 1] = b_ids[0];
-                    common_a_.clear();
-                    screen_a(2, b_prods[0], b_norms[0], b_projs[0], [&](size_t a) { common_a_.push_back(a); });
-                    eval_batch.template operator()<1>(2, b_ids, b_prods, common_a_);
-                    nb = 0;
-                    return;
-                }
-                if (a_mask_.size() < d) a_mask_.resize(d);
-                std::fill_n(a_mask_.data() + task.low, task.high - task.low, uint8_t{0});
-                for (size_t r = 0; r < nb; ++r) {
-                    word[k + 1] = b_ids[r];
-                    const uint8_t bit = static_cast<uint8_t>(1u << r);
-                    screen_a(2, b_prods[r], b_norms[r], b_projs[r], [&](size_t a) { a_mask_[a] |= bit; });
-                }
-                const uint8_t full = static_cast<uint8_t>((1u << nb) - 1);
-                common_a_.clear(); pair01_a_.clear(); pair23_a_.clear();
-                for (size_t r = 0; r < nb; ++r) extra_a_[r].clear();
-                for (size_t a = task.low; a < task.high; ++a) {
-                    const uint8_t msk = a_mask_[a];
-                    if (!msk) continue;
-                    if (msk == full) common_a_.push_back(a);
-                    else if (nb >= 3 && (msk & 3u) == 3u) {
-                        pair01_a_.push_back(a);
-                        if (msk & 4u) extra_a_[2].push_back(a);
-                        if (msk & 8u) extra_a_[3].push_back(a);
-                    } else if (nb == 4 && (msk & 12u) == 12u) {
-                        pair23_a_.push_back(a);
-                        if (msk & 1u) extra_a_[0].push_back(a);
-                        if (msk & 2u) extra_a_[1].push_back(a);
-                    } else {
-                        for (size_t r = 0; r < nb; ++r) if (msk & (1u << r)) extra_a_[r].push_back(a);
-                    }
-                }
-                if (!common_a_.empty()) {
-                    if (nb == 2) eval_batch.template operator()<2>(2, b_ids, b_prods, common_a_);
-                    else if (nb == 3) eval_batch.template operator()<3>(2, b_ids, b_prods, common_a_);
-                    else eval_batch.template operator()<4>(2, b_ids, b_prods, common_a_);
-                }
-                if (!pair01_a_.empty()) eval_batch.template operator()<2>(2, b_ids, b_prods, pair01_a_);
-                if (!pair23_a_.empty()) eval_batch.template operator()<2>(2, b_ids + 2, b_prods + 2, pair23_a_);
-                for (size_t r = 0; r < nb; ++r)
-                    if (!extra_a_[r].empty()) eval_batch.template operator()<1>(2, b_ids + r, b_prods + r, extra_a_[r]);
-                nb = 0;
-            };
-
             size_t p_first[projection_panels], p_end[projection_panels];
             double p_inv[projection_panels];
             for (size_t p = 0; p < projection_panels; ++p) {
@@ -2386,27 +1845,23 @@ public:
                 p_inv[p] = p_end[p] > p_first[p] ? 1. / static_cast<double>(p_end[p] - p_first[p]) : 0.;
             }
             const auto second_letters = [&](size_t low, size_t high) {
-                const auto vhalf = hn::Set(tag, 0.5), v12th = hn::Set(tag, 1. / 12.), vtiny = hn::Set(tag, tiny);
+                const auto vhalf = hn::Set(tag, 0.5), vtiny = hn::Set(tag, tiny);
                 const auto vround = hn::Set(tag, rounding), vzero = hn::Zero(tag), vone = hn::Set(tag, 1.);
                 const auto vup_mul = hn::Set(tag, 1.0 + 1.5e-7), vup_add = hn::Set(tag, 1e-37);
                 const auto to_up_f = [&](auto v) { return hn::DemoteTo(ftag, hn::MulAdd(v, vup_mul, vup_add)); };
                 const size_t tw = lanes, n_tiles = n / tw, n_vec = n_tiles * tw;
                 const size_t tile_stride = d * l * tw;
-                const size_t dx0_ch_off = implicit_lin ? node.word[0] * l * tw : 0;
                 const bool fuse_proj = use_tiled && leaf_boxes_.owner != nullptr;
+                float* proj_b = fuse_proj ? proj_slots_base : nullptr;
                 if constexpr (Count) {
                     bounds[k + 1].singletons += high - low;
                     bounds[k + 1].pruned += high - low;
                 }
                 for (size_t b = low; b < high; ++b) {
-                    if (excluded(coarse(group, b), 2)) continue;
-                    if (excluded(bound_dot_cutoff(terminal_sample_norms_.data + b * n, operators, n, raw_limit(2)), 2)) continue;
+                    if (excluded(reduction(terminal_sample_norms_.data + b * n, operators, n), 2)) continue;
                     if (use_tail) {
                         if (tail_pair_excluded(terminal_sample_norms_.data + b * n, tail_l2_norms_.data + b * n, 2)) continue;
                     } else if (individual(operators, terminal_sample_norms_.data + b * n, 2)) continue;
-                    double* prod_b = products_buf + nb * l * n;
-                    double* norm_b = batch_norms_buf + nb * n;
-                    float* proj_b = fuse_proj ? (proj_slots_base + nb * (projection_panels + 1) * ps) : nullptr;
                     if (use_tiled) {
                         const double* inc_base = inc_tiled_.data;
                         const auto run_tiled = [&](auto do_proj_tag) {
@@ -2415,36 +1870,21 @@ public:
                                 const size_t i0 = t4 * tw;
                                 const double* step_t = inc_base + t4 * tile_stride + b * l * tw;
                                 const double* iv_t = root_node ? nullptr : node.integrals.data + t4 * l * tw;
-                                const double* d0_t = implicit_lin ? (inc_base + t4 * tile_stride + dx0_ch_off) : nullptr;
-                                const double* lv_t = (!root_node && !implicit_lin) ? (node.linear_integrals.data + t4 * l * tw) : nullptr;
+                                const double* lv_t = root_node ? nullptr : node.linear_integrals.data + t4 * l * tw;
                                 double* prod_t = prod_b + t4 * l * tw;
                                 auto tv = hn::Zero(tag), nv = hn::Zero(tag), proj_v = hn::Zero(tag);
                                 for (size_t p = projection_panels; p-- > 0;) {
                                     auto sp = hn::Zero(tag);
-                                    if (!root_node && !implicit_lin) {
-                                        for (size_t j = p_end[p]; j-- > p_first[p];) {
-                                            const size_t off = j * tw;
-                                            const auto st = hn::LoadU(tag, step_t + off);
-                                            const auto iv = hn::LoadU(tag, iv_t + off);
-                                            const auto lv = hn::LoadU(tag, lv_t + off);
-                                            tv = hn::Add(tv, st);
-                                            const auto hv = hn::NegMulAdd(lv, st, hn::Mul(iv, tv));
-                                            hn::StoreU(hv, tag, prod_t + off);
-                                            nv = hn::MulAdd(hv, hv, nv);
-                                            if constexpr (do_proj) sp = hn::Add(sp, hv);
-                                        }
-                                    } else {
-                                        for (size_t j = p_end[p]; j-- > p_first[p];) {
-                                            const size_t off = j * tw;
-                                            const auto st = hn::LoadU(tag, step_t + off);
-                                            const auto iv = root_node ? vone : hn::LoadU(tag, iv_t + off);
-                                            const auto lv = root_node ? vhalf : hn::MulAdd(v12th, hn::LoadU(tag, d0_t + off), hn::Mul(vhalf, iv));
-                                            tv = hn::Add(tv, st);
-                                            const auto hv = hn::NegMulAdd(lv, st, hn::Mul(iv, tv));
-                                            hn::StoreU(hv, tag, prod_t + off);
-                                            nv = hn::MulAdd(hv, hv, nv);
-                                            if constexpr (do_proj) sp = hn::Add(sp, hv);
-                                        }
+                                    for (size_t j = p_end[p]; j-- > p_first[p];) {
+                                        const size_t off = j * tw;
+                                        const auto st = hn::LoadU(tag, step_t + off);
+                                        const auto iv = root_node ? vone : hn::LoadU(tag, iv_t + off);
+                                        const auto lv = root_node ? vhalf : hn::LoadU(tag, lv_t + off);
+                                        tv = hn::Add(tv, st);
+                                        const auto hv = hn::NegMulAdd(lv, st, hn::Mul(iv, tv));
+                                        hn::StoreU(hv, tag, prod_t + off);
+                                        nv = hn::MulAdd(hv, hv, nv);
+                                        if constexpr (do_proj) sp = hn::Add(sp, hv);
                                     }
                                     if constexpr (do_proj) {
                                         hn::StoreU(hn::DemoteTo(ftag, sp), ftag, proj_b + p * ps + i0);
@@ -2470,9 +1910,7 @@ public:
                                     for (size_t j = p_end[p]; j-- > p_first[p];) {
                                         const double st = dx.values.data[j * n + i];
                                         const double iv = root_node ? 1. : node.integrals.data[tail_off + j];
-                                        const double lv = root_node ? 0.5
-                                            : (implicit_lin ? (0.5 * iv + (1. / 12.) * dx0_ch.values.data[j * n + i])
-                                                            : node.linear_integrals.data[tail_off + j]);
+                                        const double lv = root_node ? 0.5 : node.linear_integrals.data[tail_off + j];
                                         tv += st;
                                         const double hv = iv * tv - lv * st;
                                         prod_b[tail_off + j] = hv;
@@ -2493,9 +1931,7 @@ public:
                             for (size_t j = l; j-- > 0;) {
                                 const double st = dx.values.data[j * n + i];
                                 const double iv = root_node ? 1. : node.integrals.data[j * n + i];
-                                const double lv = root_node ? 0.5
-                                    : (implicit_lin ? (0.5 * iv + (1. / 12.) * dx0_ch.values.data[j * n + i])
-                                                    : node.linear_integrals.data[j * n + i]);
+                                const double lv = root_node ? 0.5 : node.linear_integrals.data[j * n + i];
                                 tv += st;
                                 const double hv = iv * tv - lv * st;
                                 prod_b[j * n + i] = hv;
@@ -2504,14 +1940,15 @@ public:
                             norm_b[i] = std::abs(residual.data[i]) * std::sqrt(nv + tiny);
                         }
                     }
-                    if (excluded(bound_dot_cutoff(first_norm, norm_b, n, raw_limit(2)), 2) || individual(norm_b, first_norm, 2)) continue;
+                    if (excluded(reduction(first_norm, norm_b, n), 2) || individual(norm_b, first_norm, 2)) continue;
                     if constexpr (Count) --bounds[k + 1].pruned;
-                    b_ids[nb] = b; b_prods[nb] = prod_b; b_norms[nb] = norm_b; b_projs[nb] = proj_b;
-                    if (++nb == max_b_batch) flush_b_batch();
+                    word[k + 1] = b;
+                    surv_a_.clear();
+                    screen_a(2, prod_b, norm_b, proj_b, [&](size_t a) { surv_a_.push_back(a); });
+                    eval_batch(2, prod_b, surv_a_);
                 }
             };
-            screened_channels(0, d, 0, group, 2, block_tail_refine, second_letters);
-            flush_b_batch();
+            screened_channels(0, d, 0, 2, prune_b_group, second_letters);
         }
         if (correlations_before == stats.terminal_correlations) ++stats.terminal_pruned;
     }
@@ -2578,11 +2015,9 @@ public:
         child->coefficients = {}; child->tt_state = {}; child->moments = {}; child->moment_l2 = {};
         if (!child->metadata) child->metadata = account(512 + options.degree * 64);
         const bool two = (proposal_degree ? proposal_degree : options.degree) - k - 1 == 2;
-        const bool implicit_lin = two && k == 0;
-        child->implicit_linear = implicit_lin;
         child->tiled_integrals = false;
         const size_t stats_n = two ? 4 * n : n;
-        const size_t lin_n = (two && !implicit_lin) ? n * l : 0;
+        const size_t lin_n = two ? n * l : 0;
         const size_t slab_size = n + n * l + lin_n + stats_n;
         if (terminal_child_storage_.size < slab_size || terminal_child_storage_.owner.use_count() != 1)
             terminal_child_storage_ = alloc(slab_size);
@@ -2736,7 +2171,6 @@ public:
         return child;
     }
 
-    // Sequential j-outer / i-inner prediction_child (zero 4KB aliasing, val kept in YMM across a=0..h-1).
     siglasso::NodePtr prediction_child(const siglasso::NodePtr& parent, size_t letter, bool extendible) override {
         const size_t n = options.samples, l = options.length - 1, h = parent->word.size() + 1;
         auto node = std::make_shared<siglasso::Node>();
@@ -2792,7 +2226,6 @@ public:
         return node;
     }
 
-    // Fused j-outer child() building values, coefficients, and [j][a][n] tt_state in one pass over dx.
     siglasso::NodePtr child(const siglasso::NodePtr& parent, size_t letter) override {
         const size_t n = options.samples, l = options.length - 1, k = parent->word.size();
         auto node = std::make_shared<siglasso::Node>();
@@ -2825,9 +2258,8 @@ public:
             }
             if (keep_state) {
                 double* dst_base = node->tt_state.data + j * (k + 1) * n;
-                if (p_root) {
-                    copy(step, dst_base, n);
-                } else {
+                if (p_root) copy(step, dst_base, n);
+                else {
                     const double* pstart = prefix_start(*parent, j);
                     const double* ptt = parent->tt_state.data + j * k * n;
                     for (size_t a = 0; a <= k; ++a) {
@@ -2880,8 +2312,8 @@ public:
         responses_ = {}; endpoints_cache_ = {};
         terminal_workspace_ = {}; terminal_child_storage_ = {}; inc_tiled_ = {};
         terminal_node_.reset(); terminal_basis_ = {}; terminal_parent_.reset();
-        terminal_sample_norms_ = {}; tail_l2_norms_ = {}; channel_group_norms_ = {};
-        projection_boxes_ = {}; leaf_boxes_ = {}; projection_workspace_f_ = {};
+        terminal_sample_norms_ = {}; tail_l2_norms_ = {};
+        leaf_boxes_ = {}; projection_workspace_f_ = {};
         single_signed_f_ = {}; single_abs_f_ = {}; batch_signed_f_.clear(); batch_abs_f_.clear();
     }
 
@@ -2894,18 +2326,13 @@ public:
             frontier_.push_back(0);
             while (frontier_.size() < std::min(parts, static_cast<size_t>(options.dimension))) {
                 auto largest = std::max_element(frontier_.begin(), frontier_.end(), [&](size_t a, size_t b) {
-                    const size_t x = alphabet[a].second - alphabet[a].first, y = alphabet[b].second - alphabet[b].first;
-                    if (root_work_.empty() || x == 1 || y == 1 || root_work_[a] == root_work_[b]) return x < y;
-                    return root_work_[a] < root_work_[b];
+                    return (alphabet[a].second - alphabet[a].first) < (alphabet[b].second - alphabet[b].first);
                 });
                 const auto [low, high] = alphabet[*largest];
                 const size_t block = *largest;
                 *largest = block + 1; frontier_.push_back(block + 2 * ((low + high) / 2 - low));
             }
-            if (root_work_.empty()) std::sort(frontier_.begin(), frontier_.end());
-            else std::sort(frontier_.begin(), frontier_.end(), [&](size_t a, size_t b) {
-                return root_work_[a] == root_work_[b] ? a < b : root_work_[a] > root_work_[b];
-            });
+            std::sort(frontier_.begin(), frontier_.end());
             auto single = options;
             single.n_jobs = 1;
             single.subtree_workers = 1;
@@ -2920,53 +2347,10 @@ public:
             }
         }
         std::vector<siglasso::Probe> probes;
-        probes.reserve(frontier_.size() + 32);
-        // Split top heaviest root channels at depth 1 so heavy channels never bottleneck tail threads.
-        const bool split_depth1 = !options.memory_limit && !terminal_only_ && search_degree() >= 4 && options.dimension >= 2;
-        const size_t max_split = std::min({size_t(options.dimension), threads, size_t{6}});
-        if (split_depth1) begin_query(residual);
-        size_t split_done = 0;
+        probes.reserve(frontier_.size());
         for (size_t blk : frontier_) {
             const auto [low, high] = alphabet[blk];
-            if (split_depth1 && split_done < max_split && high - low == 1) {
-                ++split_done;
-                double thresh = alpha;
-                if (shared_cutoff) thresh = std::max(thresh, shared_cutoff->load(std::memory_order_relaxed));
-                const siglasso::Probe rprobe{root, low, high, blk};
-                const double est = bound(rprobe, residual, thresh) * (1. + 1e-10);
-                const double bnd = est >= 0 && std::isfinite(est) ? siglasso::guard(est) : std::numeric_limits<double>::infinity();
-                ++stats.block_queries;
-                if (options.count_bounds) ++bounds[0].singletons;
-                if (bnd < thresh) {
-                    result.omitted = std::max(result.omitted, bnd);
-                    ++stats.pruned;
-                    if (options.count_bounds) ++bounds[0].pruned;
-                    continue;
-                }
-                auto node = child(root, low);
-                moments(*node);
-                ++stats.cache_misses; ++stats.constructed; ++stats.evaluated;
-                if ((!highest_degree_only || node->word.size() == options.degree) &&
-                    (active.empty() || !active.count(node->word))) {
-                    if (visit_column) visit_column(node->word, node->values.data);
-                    else {
-                        const double score = siglasso::finite(std::abs(dot(node->values.data, residual.data, residual.size) / residual.size) * weights[node->word.size()]);
-                        result.omitted = std::max(result.omitted, siglasso::guard(score));
-                        if (score > alpha) siglasso::shortlist(result.candidates, capacity, node->word, score, [&] { return node->values; });
-                    }
-                }
-                const auto push_split = [&](size_t sub_blk) {
-                    const auto [slo, shi] = alphabet[sub_blk];
-                    if (shi - slo >= 4) {
-                        const size_t smid = slo + (shi - slo) / 2;
-                        probes.push_back({node, slo, smid, sub_blk + 1});
-                        probes.push_back({node, smid, shi, sub_blk + 2 * (smid - slo)});
-                    } else probes.push_back({node, slo, shi, sub_blk});
-                };
-                const size_t mid0 = options.dimension / 2;
-                push_split(1);
-                push_split(2 * mid0);
-            } else probes.push_back({root, low, high, blk});
+            probes.push_back({root, low, high, blk});
         }
         const size_t heap_bytes = siglasso::multiply(capacity, 3 * sizeof(siglasso::Candidate) + options.degree * sizeof(uint64_t));
         auto frontier_storage = account(siglasso::multiply(probes.size(), sizeof(siglasso::SearchResult) + heap_bytes));
@@ -3148,18 +2532,7 @@ void sig_working_set_predict_(const T* path, const T* coefficients, const T* int
             const auto node = search->selected(word, extendible);
             const double weight = backend.column_scale(word.size());
             const double* vals = node->values.data;
-            size_t t = 0;
-            for (; t + 4 <= targets; t += 4) {
-                const double b0 = weight * coefficients[j * targets + t];
-                const double b1 = weight * coefficients[j * targets + t + 1];
-                const double b2 = weight * coefficients[j * targets + t + 2];
-                const double b3 = weight * coefficients[j * targets + t + 3];
-                if (b0 || b1 || b2 || b3)
-                    backend.axpy4(b0, b1, b2, b3, vals,
-                        prediction.data + t * count, prediction.data + (t + 1) * count,
-                        prediction.data + (t + 2) * count, prediction.data + (t + 3) * count, count);
-            }
-            for (; t < targets; ++t) {
+            for (size_t t = 0; t < targets; ++t) {
                 const double beta = coefficients[j * targets + t];
                 if (beta) backend.axpy(weight * beta, vals, prediction.data + t * count, count);
             }

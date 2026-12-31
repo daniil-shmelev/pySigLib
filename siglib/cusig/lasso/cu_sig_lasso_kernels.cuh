@@ -319,7 +319,7 @@ __global__ void compute_variation_kernel(
 template<typename T>
 __global__ void extract_increments_tiled_kernel(
     const T* __restrict__ path, const double* __restrict__ total_v, const double* __restrict__ inv_v,
-    double* __restrict__ inc_raw_d, double* __restrict__ ch_energy, const uint64_t* __restrict__ active_letters,
+    double* __restrict__ inc_d, const uint64_t* __restrict__ active_letters,
     uint64_t n, uint64_t n_pad, uint64_t length, uint64_t d, uint64_t eff_d
 ) {
     const uint64_t i0 = static_cast<uint64_t>(blockIdx.x) * 32, s0 = static_cast<uint64_t>(blockIdx.y) * 32;
@@ -344,7 +344,7 @@ __global__ void extract_increments_tiled_kernel(
     }
     __syncthreads();
 
-    double prev_pos[4] = {0.0, 0.0, 0.0, 0.0}, energy[4] = {0.0, 0.0, 0.0, 0.0};
+    double prev_pos[4] = {0.0, 0.0, 0.0, 0.0};
     const uint64_t gi_write = i0 + tx;
     const bool valid_i = (gi_write < n), inv_fin = isfinite(s_inv[tx]);
     const double tot = s_tot[tx], inv = s_inv[tx];
@@ -365,55 +365,39 @@ __global__ void extract_increments_tiled_kernel(
                     const double pos = (tot != 0.0) ? (inv_fin ? (delta * inv) : (delta / tot)) : 0.0;
                     step = pos - prev_pos[r];
                     prev_pos[r] = pos;
-                    energy[r] += step * step;
                 }
-                inc_raw_d[((s0 + u) * l + j) * n_pad + gi_write] = step;
+                inc_d[((s0 + u) * l + j) * n_pad + gi_write] = step;
             }
         }
         __syncthreads();
     }
-
-    if (ch_energy) {
-        #pragma unroll
-        for (uint32_t r = 0; r < 4; ++r) {
-            const uint32_t u = ty + r * 8;
-            if (u < ns) {
-                const double wsum = warp_reduce_sum_d(energy[r]);
-                if (tx == 0 && wsum != 0.0) atomicAdd(&ch_energy[s0 + u], wsum);
-            }
-        }
-    }
 }
 
 __global__ void compute_normalized_tv_kernel(
-    const double* __restrict__ inc_raw_d, double* __restrict__ tv_out, uint64_t n, uint64_t n_pad, uint64_t l, uint64_t d
+    const double* __restrict__ inc_d, double* __restrict__ tv_out, uint64_t n, uint64_t n_pad, uint64_t l, uint64_t d
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     double norm_tot = 0.0;
     for (uint64_t j = 0; j < l; ++j) {
         double seg_max = 0.0;
-        for (uint64_t a = 0; a < d; ++a) seg_max = fmax(seg_max, fabs(inc_raw_d[(a * l + j) * n_pad + i]));
+        for (uint64_t a = 0; a < d; ++a) seg_max = fmax(seg_max, fabs(inc_d[(a * l + j) * n_pad + i]));
         norm_tot += seg_max;
     }
     tv_out[i] = norm_tot;
 }
 
-__global__ void permute_and_cast_increments_kernel(
-    const double* __restrict__ inc_raw_d, double* __restrict__ inc_d, float* __restrict__ inc_f,
-    float* __restrict__ tail_inc_f, const uint64_t* __restrict__ ext_of_int,
-    uint64_t n, uint64_t n_pad, uint64_t l, uint64_t d
+__global__ void cast_increments_kernel(
+    const double* __restrict__ inc_d, float* __restrict__ inc_f,
+    float* __restrict__ tail_inc_f, uint64_t n, uint64_t n_pad, uint64_t l, uint64_t d
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (i >= n_pad || r >= d) return;
-    const uint64_t src_r = ext_of_int ? ext_of_int[r] : r;
     float tv = 0.0f;
     for (uint64_t j = l; j-- > 0;) {
-        const double v = (i < n) ? inc_raw_d[(src_r * l + j) * n_pad + i] : 0.0;
-        const float vf = static_cast<float>(v);
+        const float vf = (i < n) ? static_cast<float>(inc_d[(r * l + j) * n_pad + i]) : 0.0f;
         tv += vf;
-        if (inc_d && inc_d != inc_raw_d) inc_d[(r * l + j) * n_pad + i] = v;
-        if (inc_f) inc_f[(r * l + j) * n_pad + i] = vf;
+        inc_f[(r * l + j) * n_pad + i] = vf;
         if (tail_inc_f) tail_inc_f[(r * l + j) * n_pad + i] = tv;
     }
 }
@@ -1406,11 +1390,9 @@ __global__ void screen_first_letters_block_kernel(
 
 template<int BM, int BN, int BK, typename LoadStepFn, typename StoreOutFn>
 __device__ __forceinline__ void gemm_tn_core(uint64_t M, uint64_t N, uint64_t total_steps, LoadStepFn load_step, StoreOutFn store_out) {
-    static_assert(BK == 16 && ((BM == 16 && BN == 128) || (BM == 32 && BN == 128) || (BM == 64 && BN == 64)),
-                  "Unsupported tile shape");
+    static_assert(BK == 16 && ((BM == 16 && BN == 128) || (BM == 64 && BN == 64)), "Unsupported tile shape");
     constexpr int NA_LOAD = (BM == 64) ? 2 : 1, NB_LOAD = BN / 32;
-    constexpr int RM_ROWS = (BM == 64) ? 8 : 4, RN_COLS = (BM == 32) ? 8 : 4;
-    constexpr int RM_VEC = RM_ROWS / 4, RN_VEC = RN_COLS / 4;
+    constexpr int RM_ROWS = (BM == 64) ? 8 : 4, RM_VEC = RM_ROWS / 4;
 
     __shared__ __align__(16) float sA[2][BK][BM + 4];
     __shared__ __align__(16) float sB[2][BK][BN + 4];
@@ -1419,11 +1401,11 @@ __device__ __forceinline__ void gemm_tn_core(uint64_t M, uint64_t N, uint64_t to
     const uint32_t tid = threadIdx.x, k4 = tid & 3u, row_base = tid >> 2;
     const uint32_t tm = (BM == 16) ? (tid & 3u) : (tid & 7u), tn = (BM == 16) ? (tid >> 2) : (tid >> 3);
 
-    float acc[RM_ROWS][RN_COLS];
+    float acc[RM_ROWS][4];
     #pragma unroll
     for (int rm = 0; rm < RM_ROWS; ++rm)
         #pragma unroll
-        for (int rn = 0; rn < RN_COLS; ++rn) acc[rm][rn] = 0.0f;
+        for (int rn = 0; rn < 4; ++rn) acc[rm][rn] = 0.0f;
 
     auto store_smem = [&](uint32_t buf, const float4 pA[NA_LOAD], const float4 pB[NB_LOAD]) {
         #pragma unroll
@@ -1456,24 +1438,20 @@ __device__ __forceinline__ void gemm_tn_core(uint64_t M, uint64_t N, uint64_t to
 
         #pragma unroll
         for (int kk = 0; kk < BK; ++kk) {
-            float4 av[RM_VEC], bv[RN_VEC];
+            float4 av[RM_VEC];
             #pragma unroll
             for (int r = 0; r < RM_VEC; ++r) av[r] = *reinterpret_cast<const float4*>(&sA[buf][kk][(tm + r * 8) * 4]);
-            #pragma unroll
-            for (int c = 0; c < RN_VEC; ++c) bv[c] = *reinterpret_cast<const float4*>(&sB[buf][kk][(tn + c * 16) * 4]);
+            const float4 bv = *reinterpret_cast<const float4*>(&sB[buf][kk][tn * 4]);
             #pragma unroll
             for (int r = 0; r < RM_VEC; ++r) {
                 const float a4[4] = {av[r].x, av[r].y, av[r].z, av[r].w};
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int rm = r * 4 + i;
-                    #pragma unroll
-                    for (int c = 0; c < RN_VEC; ++c) {
-                        acc[rm][c * 4 + 0] = fmaf(a4[i], bv[c].x, acc[rm][c * 4 + 0]);
-                        acc[rm][c * 4 + 1] = fmaf(a4[i], bv[c].y, acc[rm][c * 4 + 1]);
-                        acc[rm][c * 4 + 2] = fmaf(a4[i], bv[c].z, acc[rm][c * 4 + 2]);
-                        acc[rm][c * 4 + 3] = fmaf(a4[i], bv[c].w, acc[rm][c * 4 + 3]);
-                    }
+                    acc[rm][0] = fmaf(a4[i], bv.x, acc[rm][0]);
+                    acc[rm][1] = fmaf(a4[i], bv.y, acc[rm][1]);
+                    acc[rm][2] = fmaf(a4[i], bv.z, acc[rm][2]);
+                    acc[rm][3] = fmaf(a4[i], bv.w, acc[rm][3]);
                 }
             }
         }
@@ -1489,8 +1467,8 @@ __device__ __forceinline__ void gemm_tn_core(uint64_t M, uint64_t N, uint64_t to
         const uint64_t gm = m0 + ((rm < 4) ? (tm * 4 + rm) : ((tm + 8) * 4 + (rm - 4)));
         if (gm >= M) continue;
         #pragma unroll
-        for (int rn = 0; rn < RN_COLS; ++rn) {
-            const uint64_t gn = n0 + ((rn < 4) ? (tn * 4 + rn) : ((tn + 16) * 4 + (rn - 4)));
+        for (int rn = 0; rn < 4; ++rn) {
+            const uint64_t gn = n0 + tn * 4 + rn;
             if (gn < N) store_out(gm, gn, acc[rm][rn]);
         }
     }
@@ -1830,8 +1808,7 @@ __global__ void contract_tiles_onthefly_kernel(
         smem_warp[s / (qp.n_targets * 4)][s % (qp.n_targets * 4)] = 0.0;
     __syncthreads();
 
-    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.y;
-    for (uint64_t i0 = static_cast<uint64_t>(blockIdx.y) * blockDim.x; i0 < qp.n; i0 += stride) {
+    for (uint64_t i0 = 0; i0 < qp.n; i0 += blockDim.x) {
         const uint64_t i = i0 + threadIdx.x;
         float v[4] = {};
         if (i < qp.n) {
@@ -1872,9 +1849,7 @@ __global__ void contract_tiles_onthefly_kernel(
                 if (!(tile.t_mask[u] & (1u << t))) continue;
                 double sum = 0.0;
                 for (uint32_t w = 0; w < n_warps; ++w) sum += smem_warp[w][t * 4 + u];
-                double* dst = &tile_dots_d[(tid * 4 + u) * qp.n_targets + t];
-                if (gridDim.y > 1) atomicAdd(dst, sum);
-                else *dst = sum;
+                tile_dots_d[(tid * 4 + u) * qp.n_targets + t] = sum;
             }
         }
     }

@@ -81,7 +81,6 @@ struct Restricted {
     double alpha, intercept = 0, value = 0, intercept_error = 0, active_error = 0;
     Array previous_gram;
     size_t previous_order = 0;
-    bool packed_gram = false;
     std::vector<size_t> polish_ids;
     std::vector<std::pair<double, size_t>> polish_crossings;
     Array polish_mat, polish_dir, polish_chg;
@@ -312,29 +311,9 @@ struct Restricted {
     void remember_gram(const Array& gram, size_t k) {
         if (!b.options.accelerate_solver) return;
         const size_t offset = has_intercept();
-        const size_t live = offset + std::count_if(terms.begin(), terms.end(), [](const Term& t) { return t.beta != 0.; });
-        const size_t entries = multiply(live, live + 1) / 2;
-        packed_gram = k >= 16 && entries <= b.budget->available() / sizeof(double);
-        if (!packed_gram) {
-            previous_gram = gram;
-            previous_order = k;
-            for (size_t j = offset; j < k; ++j) terms[j - offset].gram_index = j;
-            return;
-        }
-        previous_order = live;
-        previous_gram = b.alloc(entries);
-        if (offset) previous_gram.data[0] = gram.data[0];
-        size_t row = offset;
-        for (size_t j = offset; j < k; ++j) {
-            auto& term = terms[j - offset];
-            term.gram_index = term.beta ? row : SIZE_MAX;
-            if (!term.beta) continue;
-            double* out = previous_gram.data + row * (row + 1) / 2;
-            if (offset) *out++ = gram.data[j * k];
-            for (size_t l = offset; l <= j; ++l)
-                if (terms[l - offset].beta) *out++ = gram.data[j * k + l];
-            ++row;
-        }
+        previous_gram = gram;
+        previous_order = k;
+        for (size_t j = offset; j < k; ++j) terms[j - offset].gram_index = j;
     }
     size_t quadratic_sweeps(const Array& gram, const Array& corr, size_t k,
                             size_t limit, double feature_tol, double intercept_tol) {
@@ -383,8 +362,7 @@ struct Restricted {
                 const size_t col = l < offset ? 0 : terms[l - offset].gram_index;
                 double entry;
                 if (previous_gram.owner && row < previous_order && col < previous_order) {
-                    const size_t index = packed_gram ? row * (row + 1) / 2 + col : row * previous_order + col;
-                    entry = previous_gram.data[index];
+                    entry = previous_gram.data[row * previous_order + col];
                 } else if (l < offset)
                     entry = j < offset ? 1. : inv * std::accumulate(terms[j - offset].column.values.data,
                                                                     terms[j - offset].column.values.data + y.size, 0.);
@@ -548,18 +526,6 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
     Result result;
     result.targets = o.targets;
     std::map<Word, Column, decltype(&word_less)> support(&word_less);
-    struct SharedColumn {
-        std::weak_ptr<void> data, metadata;
-        double* values;
-        double mean, norm2;
-        std::shared_ptr<void> storage;
-        Column acquire(const Word& word, size_t n) const {
-            auto owner = data.lock();
-            if (!owner) return {};
-            return {word, {values, n, std::move(owner)}, mean, norm2, metadata.lock(), 0};
-        }
-    };
-    std::map<Word, SharedColumn, decltype(&word_less)> live(&word_less);
     const bool share = search->response_batch() > 1;
     const bool share_initial = share && !o.memory_limit && !previous && !initial.empty();
     const bool permuted = b.has_channel_permutation();
@@ -654,18 +620,6 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 }
                 std::sort(found.candidates.begin(), found.candidates.end(), better);
             }
-            if (share && found.candidates.empty() && !last && pool_capacity) {
-                for (auto it = live.begin(); it != live.end();) {
-                    const auto& [word, entry] = *it;
-                    if (entry.data.expired()) { it = live.erase(it); continue; }
-                    ++it;
-                    if (active.count(word) || support.count(word)) continue;
-                    const double score = std::abs(b.dot(entry.values, s.residual.data, o.samples)) / o.samples;
-                    if (score > s.alpha + tau * .9)
-                        shortlist(found.candidates, admission_limit, word, score, [] { return Array{}; });
-                }
-                std::sort(found.candidates.begin(), found.candidates.end(), better);
-            }
             if (found.candidates.empty()) {
                 pool.clear();
                 AwaitSeparation request{{s.residual, s.alpha, s.alpha + tau * .9, active, pool_capacity ? pool_capacity : admission_limit, {}}};
@@ -730,21 +684,7 @@ Result fit(Backend& b, const std::vector<double>& alphas, const std::vector<Word
                 auto& c = found.candidates[j];
                 const auto known = support.find(c.word);
                 if (known != support.end()) s.add_column(known->second);
-                else {
-                    const auto it = live.find(c.word);
-                    Column shared = it == live.end() ? Column{} : it->second.acquire(c.word, o.samples);
-                    if (shared.values.owner) s.add_column(shared);
-                    else {
-                        const size_t before_add = s.terms.size();
-                        s.add(c.word, c.values.owner ? c.values : search->selected(c.word, false)->values);
-                        if (share && before_add < s.terms.size()) {
-                            const auto& col = s.terms.back().column;
-                            auto& entry = live[c.word];
-                            if (!entry.storage) entry.storage = b.account(sizeof(SharedColumn) + 96 + c.word.size() * sizeof(uint64_t));
-                            entry = {col.values.owner, col.metadata, col.values.data, col.mean, col.norm2, std::move(entry.storage)};
-                        }
-                    }
-                }
+                else s.add(c.word, c.values.owner ? c.values : search->selected(c.word, false)->values);
                 ++b.stats.activations;
             }
             ++updates;

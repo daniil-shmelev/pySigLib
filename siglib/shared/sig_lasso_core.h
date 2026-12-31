@@ -181,7 +181,6 @@ struct Node {
     Array coefficients, integrals, values, linear_integrals, tt_state, term_stats;
     FloatArray moments, moment_l2;
     std::shared_ptr<void> metadata;
-    bool implicit_linear = false;
     bool tiled_integrals = false;
 };
 
