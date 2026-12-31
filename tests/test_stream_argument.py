@@ -236,4 +236,5 @@ def test_jax(kind, transform):
         np.testing.assert_allclose(actual, expected.detach(), rtol=1e-10, atol=1e-10)
         grad, = vjp(jax.numpy.asarray(seeds.numpy()))
         np.testing.assert_allclose(grad, expected_grad, rtol=1e-9, atol=1e-9)
-    assert fn(x[:, :1]).shape == (3, 0, expected.shape[-1])
+    if transform != "time_aug" or KINDS[kind][1].get("method") != 3:  # these need two points to add time
+        assert fn(x[:, :1]).shape == (3, 0, expected.shape[-1])
