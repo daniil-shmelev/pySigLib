@@ -374,7 +374,7 @@ def test_cuda_matches_cpu_in_many_chunks(block, degree, stream):
 @pytest.mark.parametrize("clock", CLOCKS)
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("dimension,block,degree", [
-    (4, 2, 7), (6, 3, 5), (4, 4, 4), (16, 8, 3), (10, 5, 3), (9, 9, 1), (24, 12, 2), (36, 36, 2)])
+    (4, 2, 7), (6, 3, 5), (4, 4, 4), (16, 8, 3), (10, 5, 3), (9, 9, 1), (48, 24, 1), (24, 12, 2), (36, 36, 2)])
 def test_cuda_states_larger_than_a_thread(dimension, block, degree, stream, clock, dtype):
     # From one window for the whole path to one per segment, and a decay with rates of both signs
     tol = 1e-9 if dtype == torch.float64 else 1e-3
@@ -389,13 +389,46 @@ def test_cuda_states_larger_than_a_thread(dimension, block, degree, stream, cloc
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("dimension,block,degree,length", [
     (6, 2, 2, 130), (6, 2, 3, 300), (5, 1, 2, 1100), (5, 1, 3, 1100), (4, 2, 5, 260),
-    (5, 5, 3, 500), (9, 9, 2, 700), (4, 4, 4, 260), (2, 2, 2, 8194)])
+    (5, 5, 3, 500), (9, 9, 2, 700), (4, 4, 4, 260), (1, 1, 10, 300), (1, 1, 16, 300), (4, 2, 6, 260), (2, 2, 2, 8194)])
 def test_cuda_long_paths(dimension, block, degree, length, stream, clock, dtype):
     """These are split into spans of time, the last of which are shorter or, for the longest path, empty."""
     tol = 1e-9 if dtype == torch.float64 else 2e-3
     for i, strength in enumerate([1., 20.]):
         path, decay, times = _inputs((3,), length, dimension, block, clock, strength=strength)
         _check_cuda(.2 * path, decay, times, degree, dtype, tol, stream=stream, scalar_term=i == 0)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scalar_term", [False, True])
+@pytest.mark.parametrize("block,degree,dimensions", [(1, 2, (1, 3, 8, 13, 40)), (1, 3, (2, 5, 9)), (1, 4, (2, 3, 6)), (2, 2, (2, 6, 14, 24))])
+def test_cuda_small_blocks(block, degree, dimensions, scalar_term, stream, dtype):
+    """Rows at any alignment, and threads, warps and shared memory that the words and segments do not fill."""
+    tol = 1e-9 if dtype == torch.float64 else 1e-3
+    for dimension, length in itertools.product(dimensions, (2, 33, 34, 200)):
+        path, decay, _ = _inputs((3,), length, dimension, block)
+        _check_cuda(.2 * path, decay, None, degree, dtype, tol, stream=stream, scalar_term=scalar_term)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("dtype,dimension,block", [(torch.float32, 72, 24), (torch.float64, 50, 25), (torch.float32, 74, 37)])
+def test_cuda_long_paths_that_fill_shared_memory(dtype, dimension, block):
+    """The signatures and the decay need almost all shared memory, or a little more than there is."""
+    path, decay, _ = _inputs((2,), 300, dimension, block)
+    for stream in (False, True):
+        _check_cuda(.1 * path, decay, None, 2, dtype, 1e-9 if dtype == torch.float64 else 2e-3, stream=stream)
+
+
+@skip_no_cuda
+def test_cuda_nan_stays_in_its_path():
+    """All paths share the windows of time, which have to suit the fastest clock next to a NaN."""
+    path, decay, _ = _inputs((3,), 40, 16, 16)
+    clock = torch.tensor([40., float("nan"), .01], dtype=path.dtype)[:, None] * torch.linspace(0, 1, 40, dtype=path.dtype)
+    path, decay, clock = path.cuda(), decay.cuda(), clock.cuda()
+    actual = torch_api.ew_sig(path, decay, 2, clock=clock, stream=True)
+    for i in (0, 2):
+        torch.testing.assert_close(actual[i], torch_api.ew_sig(path[i], decay, 2, clock=clock[i], stream=True), atol=1e-9, rtol=1e-9)
 
 
 @skip_no_cuda

@@ -19,13 +19,6 @@
 
 namespace cuda_ew {
 
-namespace fast_fwd {
-template<typename T>
-void compute_fast_states(
-	const EwInputs<T>& in, const T* tables, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream
-);
-}  // namespace fast_fwd
-
 DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>>& ew_workspaces() {
 	static DeviceWorkspacePool<std::unique_ptr<CudaBatchWorkspace<std::byte>>> workspaces;
 	return workspaces;
@@ -76,70 +69,65 @@ void compute_increments(const EwInputs<T>& in, const T* tables, T* increments, u
 	});
 }
 
-// Computes the states of the spans from the `starts` before them, or from empty ones if that is null. Writes the states
-// of all segments to `out`, or if that is null only those after the spans to `ends`.
+// A thread takes a block word of a span.
 template<typename T, int N, int B>
 __global__ void ew_forward_ker(
 	EwLayout layout, SignatureRows rows, Spans spans, const T* __restrict__ tables, const T* __restrict__ increments,
-	SigRows<const T> starts, SigRows<T> ends, T* __restrict__ out, int degree, uint64_t words, uint64_t first, uint64_t count
+	SigRows<const T> starts, SigRows<T> ends, T* __restrict__ out, uint64_t words, uint64_t first, uint64_t count
 ) {
 	const uint64_t index = thread_index(first);
 	if (index >= count) return;
-	const BlockWord<N, B> w(index % words, layout, degree);
+	const BlockWord<N, B> w(index % words, layout);
 	const WordOps<T, N, B> ops{ w };
 	const uint64_t task = index / words, batch = spans.path(task), begin = spans.begin(task), end = min(begin + spans.steps, layout.steps);
-	constexpr int CAPACITY = w.CAPACITY;
-	T s[level_offset(B, CAPACITY + 1)], z[CAPACITY * B], decay[CAPACITY * B * B];
-	const bool writes = out != nullptr;
+	T s[level_offset(B, N + 1)] = {}, z[N * B], decay[N * B * B];
+	// Positions in a signature count the scalar term
+	if (starts.data != nullptr) w.each_value([&](uint32_t i, uint64_t position) { s[i] = starts.at(task, 0)[position - 1]; });
 	increments += (batch * layout.steps + begin) * layout.substeps * layout.dimension;
-	const T* const start = starts.data == nullptr ? nullptr : starts.at(task, 0) - 1;  // positions count the scalar term
-	repeat(w.degree(), [&](auto k) { w.each_value(k, [&](uint32_t i, uint64_t position) { s[i] = start == nullptr ? T(0) : start[position]; }); });
-	auto store = [&](T* row) { w.each_owned([&](uint32_t i, uint64_t position) { row[position] = s[i]; }); };
 	for (uint64_t step = begin; step < end; ++step) {
 		if (step == begin || layout.step_tables) load_decay(decay, w, tables, layout, layout.table(batch, step));
 		if (step > 0) ops.template apply_decay<false>(s, decay);
 		for (uint64_t m = 0; m < layout.substeps; ++m, increments += layout.dimension) {
 			ops.gather(z, increments);
-			ops.template multiply_exp<1>(s, z, w.degree());
+			ops.template multiply_exp<1, N>(s, z);
 		}
-		if (!writes) continue;
+		if (out == nullptr) continue;
 		T* const row = out + batch * rows.stride() + rows.offset(step) - rows.skip;
-		store(row);
-		if (rows.skip == 0 && w.first_owned == 0 && w.letters[0] == 0) row[0] = T(1);
+		w.each_owned([&](uint32_t i, uint64_t position) { row[position] = s[i]; });
+		if (rows.skip == 0 && index % words == 0) row[0] = T(1);
 	}
-	if (!writes) store(ends.at(task, 0) - 1);
+	if (out == nullptr) w.each_owned([&](uint32_t i, uint64_t position) { ends.at(task, 0)[position - 1] = s[i]; });
 }
 
 template<typename T>
-void run_spans(
-	const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, const T* starts, T* ends, T* out, cudaStream_t stream
-) {
+void run_words(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, const T* starts, T* ends, T* out, cudaStream_t stream) {
 	const EwLayout& layout = in.layout;
 	const uint64_t words = host_power(layout.blocks(), in.degree), total = checked_cuda_size_mul(spans.tasks(), words, "CUDA ew_sig"), width = in.rows.size - 1;
 	dispatch_word(layout.block, in.degree, [&]<int N, int B>() {
 		launch_threads(total, [&](uint64_t first, unsigned int grid, unsigned int threads) {
 			ew_forward_ker<T, N, B><<<grid, threads, 0, stream>>>(layout, in.rows, spans, tables, increments,
-				one_row(starts, width, spans.tasks()), one_row(ends, width, spans.tasks()), out, in.degree, words, first, total);
+				one_row(starts, width, spans.tasks()), one_row(ends, width, spans.tasks()), out, words, first, total);
 		});
 	});
 }
 
 template<typename T>
-void compute_span_signatures(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, T* out, cudaStream_t stream) {
-	run_spans<T>(in, spans, tables, increments, nullptr, out, nullptr, stream);
-}
-
-template<typename T>
-void compute_states(const EwInputs<T>& in, const T* tables, const T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream) {
+void compute_states(const EwInputs<T>& in, const T* tables, T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream) {
 	const Spans spans = in.spans(count);
 	Arena<T> arena{ scratch };
 	const SpanScan<T> scan(in, offset, spans, false, arena, stream);
+	auto run = [&](T* ends, T* to) {
+		const T* const starts = to == nullptr ? nullptr : scan.edges;
+		if (increments == nullptr) run_fast(in, spans, tables, starts, ends, to, offset, stream);
+		else run_words(in, spans, tables, increments, starts, ends, to, stream);
+	};
 	if (spans.bits != 0) {
-		compute_span_signatures(in, spans, tables, increments, scan.span_signatures(), stream);
+		run(scan.span_signatures(), nullptr);
 		scan.join();
+		if (!in.rows.stream) return scan.finish(out);
 		scan.starts();
 	}
-	run_spans<T>(in, spans, tables, increments, scan.edges, nullptr, out, stream);
+	run(nullptr, out);
 }
 
 template<typename T>
@@ -149,13 +137,12 @@ struct ForwardArrays {
 
 	ForwardArrays(const EwInputs<T>& in, uint64_t count, Arena<T>& arena) {
 		const EwLayout& layout = in.layout;
-		const bool fast = uses_fast_forward(in);
-		const bool fused_final_weight = !fast && !in.rows.stream && layout.block <= 8;
+		const bool fast = uses_fast(in, false);
 		const uint64_t table_count = layout.tables(count);
 		tables = arena.take(table_count, layout.table_size());
-		increments = (fast || fused_final_weight) ? nullptr : arena.take(count * layout.steps * layout.substeps, layout.dimension);
+		increments = fast || fuses_weighting(in) ? nullptr : arena.take(count * layout.steps * layout.substeps, layout.dimension);
 		scratch = arena.take(std::max(table_scratch<T>(layout, table_count, false),
-			(!fast && uses_weighted_path(in)) ? weighted_scratch(in, count, false) : SpanScan<T>::values(in, count, false)));
+			uses_weighted_path(in, false) ? weighted_scratch(in, count, false) : SpanScan<T>::values(in, count, false)));
 	}
 };
 
@@ -168,7 +155,6 @@ void ew_sig_cuda_(
 	auto in = make_inputs(path, decay, clock, dimension, length, degree, block_size, batch_decay, batch_clock,
 		dyadic_order, time_aug, end_time, scalar_term, stream);
 	const cudaStream_t cuda_stream = cusig_active_stream();
-	if (degree == 1) in.layout.substeps = 1;  // Level 1 is exact for any dyadic_order: sum W_m = phi_1(-hA)
 	const EwLayout& layout = in.layout;
 	const uint64_t values = checked_cuda_size_mul(batch_size, in.rows.stride(), "CUDA ew_sig");
 	if (values == 0) return;
@@ -180,18 +166,13 @@ void ew_sig_cuda_(
 	}
 
 	const bool own_tables = layout.batch_tables != 0;
-	const bool fast = uses_fast_forward(in);
 	for_each_chunk<ForwardArrays<T>>(in, batch_size, cuda_stream, [&](const ForwardArrays<T>& arrays) {
 		if (!own_tables) compute_tables(in, arrays.tables, 0, 1, arrays.scratch, cuda_stream);
 	}, [&](const ForwardArrays<T>& arrays, uint64_t offset, uint64_t count) {
-		T* const rows = out + offset * in.rows.stride();
 		if (own_tables) compute_tables(in, arrays.tables, offset, count, arrays.scratch, cuda_stream);
-		if (fast) fast_fwd::compute_fast_states(in, arrays.tables, rows, offset, count, arrays.scratch, cuda_stream);
-		else {
-			if (arrays.increments != nullptr) compute_increments(in, arrays.tables, arrays.increments, offset, count, cuda_stream);
-			if (uses_weighted_path(in)) compute_weighted_states(in, arrays.tables, arrays.increments, rows, offset, count, arrays.scratch, cuda_stream);
-			else compute_states(in, arrays.tables, arrays.increments, rows, offset, count, arrays.scratch, cuda_stream);
-		}
+		if (arrays.increments != nullptr) compute_increments(in, arrays.tables, arrays.increments, offset, count, cuda_stream);
+		const auto compute = uses_weighted_path(in, false) ? compute_weighted_states<T> : compute_states<T>;
+		compute(in, arrays.tables, arrays.increments, out + offset * in.rows.stride(), offset, count, arrays.scratch, cuda_stream);
 	});
 	check_cuda_kernel_launch();
 }
@@ -199,7 +180,7 @@ void ew_sig_cuda_(
 #define INSTANTIATE_EW(T) \
 	template void compute_tables(const EwInputs<T>&, T*, uint64_t, uint64_t, T*, cudaStream_t); \
 	template void compute_increments(const EwInputs<T>&, const T*, T*, uint64_t, uint64_t, cudaStream_t); \
-	template void compute_span_signatures(const EwInputs<T>&, const Spans&, const T*, const T*, T*, cudaStream_t);
+	template void run_words(const EwInputs<T>&, const Spans&, const T*, const T*, const T*, T*, T*, cudaStream_t);
 INSTANTIATE_EW(float)
 INSTANTIATE_EW(double)
 #undef INSTANTIATE_EW

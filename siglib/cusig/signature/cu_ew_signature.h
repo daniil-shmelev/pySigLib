@@ -79,13 +79,24 @@ void compute_tables(const EwInputs<T>& in, T* tables, uint64_t offset, uint64_t 
 template<typename T>
 void compute_increments(const EwInputs<T>& in, const T* tables, T* increments, uint64_t offset, uint64_t count, cudaStream_t stream);
 
-// Writes the signatures of all spans of the paths, each on its own, for small decay blocks.
+// Computes the states of the spans from the `starts` before them, or from empty ones if that is null. Writes the rows of
+// the signatures to `out`, or if that is null the states after the spans to `ends`. For small decay blocks.
 template<typename T>
-void compute_span_signatures(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, T* out, cudaStream_t stream);
+void run_words(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* increments, const T* starts, T* ends, T* out, cudaStream_t stream);
 
-// Writes the signatures, [count, rows.stride()], for decay blocks of any size, or the gradients of the
-// increments given the signatures `sig`. These do not use F, so the gradients of the decay and the clock
-// through it are added to their outputs. `clock_out` can be null.
+// The same without the increments for the smallest blocks, and the gradients. See cu_ew_signature_fast.cu.
+template<typename T>
+void run_fast(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* starts, T* ends, T* out, uint64_t offset, cudaStream_t stream);
+
+template<typename T, bool Final>
+void pull_fast(
+	const EwInputs<T>& in, const Spans& spans, const T* tables, const T* sig, const T* derivs, const T* end_grads, T* start_grads,
+	T* path_out, T* table_grads, uint64_t offset, cudaStream_t stream);
+
+// Writes the signatures, [count, rows.stride()], for decay blocks of any size, or the gradients given the signatures `sig`.
+// `increments` is null if fuses_weighting(). Then the gradients of the path and the tables are added to `path_out` and
+// `table_grads`, and otherwise those of the increments are written to `increment_grads`. These do not use F, so the
+// gradients of the decay and the clock through it are added to their outputs. `clock_out` can be null.
 template<typename T>
 void compute_weighted_states(const EwInputs<T>& in, const T* tables, T* increments, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream);
 

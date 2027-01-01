@@ -66,7 +66,9 @@ struct EwLayout {
 		if (dyadic_order > 16) throw std::invalid_argument("ew_sig requires dyadic_order <= 16");
 		if (batch_clock && !has_clock) throw std::invalid_argument("ew_sig received batch_clock without a clock");
 		const uint64_t steps = length > 1 ? length - 1 : 0;
-		return { channels, block, uint64_t(1) << dyadic_order, steps, batch_decay || batch_clock ? (has_clock ? steps : 1) : 0,
+		// The pieces only matter from degree 2 on: sum_m W_m = phi(-h A)
+		const uint64_t substeps = degree == 1 ? 1 : uint64_t(1) << dyadic_order;
+		return { channels, block, substeps, steps, batch_decay || batch_clock ? (has_clock ? steps : 1) : 0,
 			has_clock ? 1u : 0u, batch_decay ? channels * block : 0, batch_clock ? length : 0 };
 	}
 };

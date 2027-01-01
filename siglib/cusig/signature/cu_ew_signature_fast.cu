@@ -15,883 +15,512 @@
 
 #include "cusig.h"
 #include "signature/cu_ew_signature_spans.cuh"
-#include "common/cu_macros.h"
 
-// Exact substep-collapsed CUDA forward & backward kernels for uniform-clock diagonal (B=1, N=2..4)
-// and 2x2 block (B=2, N=2) exponentially weighted signatures. All M dyadic substeps collapse into
-// precomputed per-step coefficients once per span, removing the inner M-substep loop and global
-// increments/increment_grads workspace buffers.
+#include <bit>
+
+// Kernels for a uniform clock and the smallest decay blocks: size 1 with degrees 2 to 4, and size 2 with degree 2.
+//
+// The path moves by W_1 dX, ..., W_M dX within a segment, so its signature is a polynomial in dX whose coefficients
+// only depend on the table. A thread computes those for its words once. Then it takes a segment in one step
+// however many substeps there are, and reads dX from the path.
+//
+// A cell holds the words of a thread and these coefficients. It provides
+//     VALUES, each_value()     the state, by position in a signature
+//     LETTERS, each_letter()   the part of dX that it needs, by channel
+//     ENTRIES, each_entry()    the part of an entry F, W_1, ..., W_M of the table that it needs, by position in the table
+//     step(s, x)               the state s after a segment with the increment x
+//     pull(s, x, ...)          the gradients of step()
+//     pull_table(...)          the gradients of the table from those of the coefficients
+// The letters and entries belong to one of KEYS keys, which tell which other threads have the same ones.
 namespace cuda_ew {
 
 namespace {
 
-// Maps a CTA's threads onto `tpb` packed span tasks of `lane_stride` threads each (or 1 task when tpb == 1).
-struct TaskSlot {
-	uint32_t lt, lane, sub_tid, sub_stride;
-	uint64_t task;
-	bool task_valid, active;
-
-	__device__ __forceinline__ TaskSlot(uint64_t group_offset, uint64_t total_tasks, uint64_t lanes, uint32_t lane_stride, uint32_t tpb) {
-		const uint64_t group = group_offset + cuda_batch_index();
-		lt = (tpb > 1u) ? (threadIdx.x / lane_stride) : 0u;
-		lane = (tpb > 1u) ? (threadIdx.x - lt * lane_stride) : (blockIdx.x * blockDim.x + threadIdx.x);
-		task = group * tpb + lt;
-		task_valid = (lt < tpb) && (task < total_tasks);
-		active = task_valid && (lane < lanes);
-		sub_tid = (tpb > 1u) ? lane : threadIdx.x;
-		sub_stride = (tpb > 1u) ? lane_stride : blockDim.x;
-	}
-};
-
-template<typename T>
-__device__ __forceinline__ void load_dx_chunk_(
-	T* sm_dx, const EwInputs<T>& in, uint64_t path_idx, uint64_t t0, uint32_t cnt, uint32_t dim, uint32_t tid, uint32_t stride
-) {
-	const uint32_t total = cnt * dim;
-	for (uint32_t idx = tid; idx < total; idx += stride) {
-		const uint32_t s = idx / dim, c = idx - s * dim;
-		const uint64_t step = t0 + s;
-		sm_dx[idx] = (step < in.layout.steps) ? in.increment(path_idx, step, c) : T(0);
-	}
-}
-
-template<typename T>
-__device__ __forceinline__ void flush_path_grads_(
-	const T* sm_dxg, T* pout_base, uint64_t t0, uint64_t steps, uint32_t cnt, uint32_t dim, uint64_t in_dim,
-	uint32_t chunk, uint32_t num_warps, bool warp_buf, uint32_t tid, uint32_t stride
-) {
-	const uint32_t total = cnt * dim;
-	for (uint32_t idx = tid; idx < total; idx += stride) {
-		const uint32_t si = idx / dim, c = idx - si * dim;
-		const uint64_t step = t0 + si;
-		if (step < steps && c < in_dim) {
-			T v = sm_dxg[idx];
-			if (warp_buf) for (uint32_t w = 1u; w < num_warps; ++w) v += sm_dxg[static_cast<size_t>(w) * chunk * dim + idx];
-			myAtomicAdd(pout_base + (step + 1) * in_dim + c, v);
-			myAtomicAdd(pout_base + step * in_dim + c, -v);
-		}
-	}
-}
-
+// A tile of words of degree N for blocks of size 1. The values K = 0, ..., N - 1 of a word and its prefixes become
+//     f_K s_K + x_K sum_A c_{A,K} d_{A-1} x_A ... x_{K-1}    with A = 0, ..., K and d_K = f_K s_K, d_{-1} = 1,
+// where f_K is the product of F over the letters 0 to K, and c_{A,K} the value of exp(W_1) ... exp(W_M) for the
+// letters A to K.
 template<typename T, int N, int TC>
-__device__ __forceinline__ void precompute_b1_coeffs_(
-	const T* tbase, uint64_t tstride, uint32_t M, const TiledPrefix<N, TC>& tp,
-	T pf[N - 1], T pf_top[TC], T c_pre[N - 1][N - 1], T c_top[TC][N]
-) {
-	T prod = T(1);
-	cuda_horner::static_for<N - 1>([&]<int K>() { prod *= tbase[tp.l[K] * tstride]; pf[K] = prod; });
-	cuda_horner::static_for<TC>([&]<int I>() { pf_top[I] = (I < tp.valid) ? (prod * tbase[(tp.c0 + I) * tstride]) : T(0); });
-	cuda_horner::static_for<N - 1>([&]<int A>() { cuda_horner::static_for<N - 1>([&]<int B>() { c_pre[A][B] = T(0); }); });
-	cuda_horner::static_for<TC>([&]<int I>() { cuda_horner::static_for<N>([&]<int A>() { c_top[I][A] = T(0); }); });
-	for (uint32_t m = 0; m < M; ++m) {
-		T wp[N - 1], wc[TC];
-		cuda_horner::static_for<N - 1>([&]<int K>() { wp[K] = tbase[tp.l[K] * tstride + 1 + m]; });
-		cuda_horner::static_for<TC>([&]<int I>() { wc[I] = (I < tp.valid) ? tbase[(tp.c0 + I) * tstride + 1 + m] : T(0); });
-		cuda_horner::static_for<N - 1>([&]<int A>() {
-			constexpr int L = N - A;
-			const T v = cuda_horner::horner_chain_eval_<T, L - 1, L, false>(c_pre[A], wp + A);
-			cuda_horner::static_for<TC>([&]<int I>() { c_top[I][A] = fma(v, wc[I], c_top[I][A]); });
-		});
-		cuda_horner::static_for<TC>([&]<int I>() { c_top[I][N - 1] += wc[I]; });
-		cuda_horner::static_for<N - 1>([&]<int A>() { cuda_horner::horner_prefix_step_<T, N - 1 - A, false>(c_pre[A], wp + A); });
-	}
-}
+struct TileCell {
+	static constexpr int VALUES = N - 1 + TC, LETTERS = VALUES, ENTRIES = VALUES, KEYS = N;
+	// How many values have level K + 1
+	template<int K>
+	__device__ __forceinline__ static constexpr int width() { return K == N - 1 ? TC : 1; }
 
-template<typename T>
-__device__ __forceinline__ void precompute_b2_coeffs_(
-	const T* tb0, const T* tb1, uint32_t M, bool need_c, T F0[4], T F1[4], T Wb0[4], T Wb1[4], T C[16]
-) {
-	cuda_horner::static_for<4>([&]<int I>() { F0[I] = tb0[I]; F1[I] = tb1[I]; Wb0[I] = T(0); Wb1[I] = T(0); });
-	if (need_c) {
-		cuda_horner::static_for<16>([&]<int I>() { C[I] = T(0); });
-		T P[4] = { T(0), T(0), T(0), T(0) };
-		for (uint32_t m = 0; m < M; ++m) {
-			const T* w0 = tb0 + (1 + m) * 4, * w1 = tb1 + (1 + m) * 4;
-			T h[4];
-			cuda_horner::static_for<4>([&]<int I>() { h[I] = fma(T(0.5), w0[I], P[I]); });
-			cuda_horner::static_for<4>([&]<int IJ>() {
-				cuda_horner::static_for<4>([&]<int PQ>() {
-					C[IJ * 4 + PQ] = fma(h[(IJ >> 1) * 2 + (PQ >> 1)], w1[(IJ & 1) * 2 + (PQ & 1)], C[IJ * 4 + PQ]);
-				});
-			});
-			cuda_horner::static_for<4>([&]<int I>() { P[I] += w0[I]; Wb0[I] += w0[I]; Wb1[I] += w1[I]; });
+	struct Coefficients {
+		T decay[VALUES];           // f
+		T prefixes[N - 1][N - 1];  // c_{A,K} at [A, K - A]
+		T words[TC][N];            // c_{A,N-1}
+
+		template<int K, int A>
+		__device__ __forceinline__ T& at(int i) {
+			if constexpr (K == N - 1) return words[i][A];
+			else return prefixes[A][K - A];
 		}
-	}
-	else {
-		for (uint32_t m = 0; m < M; ++m) {
-			const T* w1 = tb1 + (1 + m) * 4;
-			cuda_horner::static_for<4>([&]<int I>() { Wb1[I] += w1[I]; });
-		}
-	}
-}
-
-template<typename T> __device__ __forceinline__ void mat2_mv_(const T M[4], T x0, T x1, T& y0, T& y1) {
-	y0 = fma(M[0], x0, M[1] * x1); y1 = fma(M[2], x0, M[3] * x1);
-}
-template<typename T> __device__ __forceinline__ void mat2_mtv_(const T M[4], T x0, T x1, T& y0, T& y1) {
-	y0 = fma(M[0], x0, M[2] * x1); y1 = fma(M[1], x0, M[3] * x1);
-}
-template<typename T> __device__ __forceinline__ void mat2_outer_add_(T out[4], T a0, T a1, T b0, T b1) {
-	out[0] = fma(a0, b0, out[0]); out[1] = fma(a0, b1, out[1]);
-	out[2] = fma(a1, b0, out[2]); out[3] = fma(a1, b1, out[3]);
-}
-// out = F0 * S * F1^T (Transpose=false) or out = F0^T * S * F1 (Transpose=true)
-template<bool Transpose, typename T>
-__device__ __forceinline__ void mat2_sand_(const T F0[4], const T F1[4], const T S[4], T out[4]) {
-	T t[4];
-	if constexpr (!Transpose) {
-		mat2_mv_(F0, S[0], S[2], t[0], t[2]); mat2_mv_(F0, S[1], S[3], t[1], t[3]);
-		mat2_mv_(F1, t[0], t[1], out[0], out[1]); mat2_mv_(F1, t[2], t[3], out[2], out[3]);
-	}
-	else {
-		mat2_mtv_(F1, S[0], S[1], t[0], t[1]); mat2_mtv_(F1, S[2], S[3], t[2], t[3]);
-		mat2_mtv_(F0, t[0], t[2], out[0], out[2]); mat2_mtv_(F0, t[1], t[3], out[1], out[3]);
-	}
-}
-
-// =========================================================================
-// 1. Collapsed B = 1, uniform clock, degrees 2..4 (Forward & Backward)
-// =========================================================================
-
-template<typename T, int N, int TC>
-__global__ __launch_bounds__(128)
-void ew_b1_collapsed_fwd_ker(
-	EwInputs<T> in, Spans spans, const T* __restrict__ tables,
-	SigRows<const T> starts, SigRows<T> ends, T* __restrict__ out,
-	uint64_t offset, uint32_t chunk, uint32_t total_lanes, uint32_t lane_stride, uint32_t tpb,
-	uint64_t group_offset, uint64_t total_tasks
-) {
-	const TaskSlot slot(group_offset, total_tasks, total_lanes, lane_stride, tpb);
-	const EwLayout& layout = in.layout;
-	const SignatureRows& rows = in.rows;
-	const uint32_t dim = static_cast<uint32_t>(layout.dimension), M = static_cast<uint32_t>(layout.substeps), sc = rows.skip == 0 ? 1u : 0u;
-	const uint64_t batch = slot.task_valid ? spans.path(slot.task) : 0, begin = slot.task_valid ? spans.begin(slot.task) : 0;
-	const TiledPrefix<N, TC> tp(slot.lane, slot.active, dim);
-
-	T pf[N - 1], pf_top[TC], c_pre[N - 1][N - 1], c_top[TC][N], sp[N - 1], st[TC];
-	if (slot.active) {
-		const uint64_t tstride = 1 + M;
-		precompute_b1_coeffs_<T, N, TC>(tables + layout.table(batch, 0) * dim * tstride, tstride, M, tp, pf, pf_top, c_pre, c_top);
-	}
-	cuda_horner::static_for<N - 1>([&]<int K>() { sp[K] = T(0); });
-	cuda_horner::static_for<TC>([&]<int I>() { st[I] = T(0); });
-	if (slot.active && starts.data != nullptr) {
-		const T* srow = starts.at(slot.task, 0);
-		cuda_horner::static_for<N - 1>([&]<int K>() { sp[K] = srow[tp.pre_pos[K]]; });
-		load_vec_<TC>(srow + tp.top_pos, st, tp.valid);
-	}
-
-	extern __shared__ double raw_smem[];
-	T* const sm_dx = reinterpret_cast<T*>(raw_smem) + slot.lt * chunk * dim;
-	const bool writes_stream = (out != nullptr) && rows.stream;
-	const uint64_t row_w = rows.width();
-	T* out_row = (writes_stream && slot.task_valid) ? (out + batch * rows.stride() + begin * row_w) : nullptr;
-
-	for (uint64_t rel_t0 = 0; rel_t0 < spans.steps; rel_t0 += chunk) {
-		const uint32_t cnt = static_cast<uint32_t>(min(static_cast<uint64_t>(chunk), spans.steps - rel_t0));
-		if (slot.task_valid) load_dx_chunk_(sm_dx, in, offset + batch, begin + rel_t0, cnt, dim, slot.sub_tid, slot.sub_stride);
-		__syncthreads();
-
-		for (uint32_t s = 0; s < cnt; ++s) {
-			const uint64_t step = begin + rel_t0 + s;
-			if (slot.active && step < layout.steps) {
-				const T* dx = sm_dx + s * dim;
-				T d[N - 1], dxp[N - 1], q[N];
-				cuda_horner::static_for<N - 1>([&]<int K>() { d[K] = pf[K] * sp[K]; dxp[K] = dx[tp.l[K]]; });
-				q[N - 1] = d[N - 2];
-				T suf = T(1);
-				cuda_horner::static_for<N - 1>([&]<int R>() {
-					constexpr int A = (N - 2) - R;
-					suf *= dxp[A];
-					q[A] = (A == 0) ? suf : (d[A - 1] * suf);
-				});
-				cuda_horner::static_for<TC>([&]<int I>() {
-					if (I < tp.valid) {
-						T acc = c_top[I][0] * q[0];
-						cuda_horner::static_for<N - 1>([&]<int Am1>() { acc = fma(c_top[I][Am1 + 1], q[Am1 + 1], acc); });
-						st[I] = fma(acc, dx[tp.c0 + I], pf_top[I] * st[I]);
-					}
-				});
-				cuda_horner::static_for<N - 1>([&]<int K>() {
-					T sk = T(1), acc = T(0);
-					cuda_horner::static_for<K + 1>([&]<int R>() {
-						constexpr int A = K - R;
-						sk *= dxp[A];
-						acc = fma(c_pre[A][K - A], (A == 0) ? sk : (d[A - 1] * sk), acc);
-					});
-					sp[K] = d[K] + acc;
-				});
-				if (writes_stream) {
-					cuda_horner::static_for<N - 1>([&]<int K>() { if (K >= tp.first_owned) out_row[sc + tp.pre_pos[K]] = sp[K]; });
-					store_vec_<TC>(out_row + sc + tp.top_pos, st, tp.valid);
-					if (sc && slot.lane == 0u) out_row[0] = T(1);
-				}
-			}
-			if (writes_stream) out_row += row_w;
-		}
-		__syncthreads();
-	}
-
-	if (slot.active && !writes_stream) {
-		T* dst = (out != nullptr) ? (out + batch * row_w + sc) : (ends.data != nullptr ? ends.at(slot.task, 0) : nullptr);
-		if (dst != nullptr) {
-			if (out != nullptr && sc && slot.lane == 0u) *(dst - 1) = T(1);
-			cuda_horner::static_for<N - 1>([&]<int K>() { if (K >= tp.first_owned) dst[tp.pre_pos[K]] = sp[K]; });
-			store_vec_<TC>(dst + tp.top_pos, st, tp.valid);
-		}
-	}
-}
-
-template<typename T, int N, int TC, bool SPAN_GRADS_ONLY>
-__global__ __launch_bounds__(128, std::is_same_v<T, float> ? 4 : 2)
-void ew_b1_collapsed_bwd_ker(
-	EwInputs<T> in, Spans spans, const T* __restrict__ tables,
-	const T* __restrict__ states, const T* __restrict__ derivs,
-	SigRows<const T> end_grads, SigRows<T> span_grads,
-	T* __restrict__ path_out, T* __restrict__ table_grads,
-	uint64_t offset, uint32_t chunk, uint32_t total_lanes, bool use_warp_buf,
-	uint64_t task_offset, uint64_t task_count
-) {
-	const uint64_t local_t = cuda_batch_index();
-	if (local_t >= task_count) return;
-	const uint64_t task = task_offset + local_t;
-	const EwLayout& layout = in.layout;
-	const SignatureRows& rows = in.rows;
-	const uint64_t batch = spans.path(task), begin = spans.begin(task), end = min(begin + spans.steps, layout.steps);
-	const uint32_t dim = static_cast<uint32_t>(layout.dimension), M = static_cast<uint32_t>(layout.substeps), sc = rows.skip == 0 ? 1u : 0u;
-	const uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x, lane_w = threadIdx.x & 31u;
-	const uint32_t warp_id = threadIdx.x >> 5, num_warps = blockDim.x >> 5;
-	const bool active = lane < total_lanes;
-	const uint64_t in_dim = in.input.dimension, row_w = rows.width();
-	const TiledPrefix<N, TC> tp(lane, active, dim);
-	const bool warp_buf = (!SPAN_GRADS_ONLY) && use_warp_buf && tp.pow2_dim && tp.pow2_ct && (tp.c_tiles <= 16u);
-
-	extern __shared__ double raw_smem[];
-	T* const sm_dx = reinterpret_cast<T*>(raw_smem);
-	T* const sm_dxg = SPAN_GRADS_ONLY ? nullptr : (sm_dx + chunk * dim);
-	T* const warp_dxg = warp_buf ? (sm_dxg + static_cast<size_t>(warp_id) * chunk * dim) : nullptr;
-
-	const uint64_t tbl = layout.table(batch, 0), tstride = 1 + M;
-	const T* const tbase = tables + tbl * dim * tstride;
-	T pf[N - 1], pf_top[TC], c_pre[N - 1][N - 1], c_top[TC][N];
-	if (active) precompute_b1_coeffs_<T, N, TC>(tbase, tstride, M, tp, pf, pf_top, c_pre, c_top);
-
-	T adj_pre[N - 1], adj_top[TC], pf_grad[N - 1], pf_top_grad[TC], c_pre_grad[N - 1][N - 1], c_top_grad[TC][N];
-	cuda_horner::static_for<N - 1>([&]<int K>() { adj_pre[K] = T(0); pf_grad[K] = T(0); });
-	cuda_horner::static_for<TC>([&]<int I>() { adj_top[I] = T(0); pf_top_grad[I] = T(0); });
-	if constexpr (!SPAN_GRADS_ONLY) {
-		cuda_horner::static_for<N - 1>([&]<int A>() { cuda_horner::static_for<N - 1>([&]<int B>() { c_pre_grad[A][B] = T(0); }); });
-		cuda_horner::static_for<TC>([&]<int I>() { cuda_horner::static_for<N>([&]<int A>() { c_top_grad[I][A] = T(0); }); });
-		if (active && end_grads.data != nullptr) {
-			const T* eg = end_grads.at(task, 0);
-			cuda_horner::static_for<N - 1>([&]<int K>() { if (K >= tp.first_owned) adj_pre[K] = eg[tp.pre_pos[K]]; });
-			load_vec_<TC>(eg + tp.top_pos, adj_top, tp.valid);
-		}
-	}
-
-	const T* const deriv_base = derivs + batch * rows.stride();
-	const T* const state_base = SPAN_GRADS_ONLY ? nullptr : (states + batch * rows.stride());
-	T* const pout_base = SPAN_GRADS_ONLY ? nullptr : (path_out + (offset + batch) * in.input.stride);
-
-	for (uint64_t t_end = end; t_end > begin;) {
-		const uint64_t t0 = (t_end - begin > chunk) ? (t_end - chunk) : begin;
-		const uint32_t cnt = static_cast<uint32_t>(t_end - t0);
-		load_dx_chunk_(sm_dx, in, offset + batch, t0, cnt, dim, threadIdx.x, blockDim.x);
-		if constexpr (!SPAN_GRADS_ONLY) {
-			const uint32_t zg = (warp_buf ? num_warps * chunk : cnt) * dim;
-			for (uint32_t idx = threadIdx.x; idx < zg; idx += blockDim.x) sm_dxg[idx] = T(0);
-		}
-		__syncthreads();
-
-		for (int s = static_cast<int>(cnt) - 1; s >= 0; --s) {
-			const uint64_t step = t0 + static_cast<uint32_t>(s);
-			T dxp_bar[N - 1], dxc_bar[TC];
-			if constexpr (!SPAN_GRADS_ONLY) {
-				cuda_horner::static_for<N - 1>([&]<int K>() { dxp_bar[K] = T(0); });
-				cuda_horner::static_for<TC>([&]<int I>() { dxc_bar[I] = T(0); });
-			}
-			if (active) {
-				const T* drv = deriv_base + step * row_w + sc;
-				cuda_horner::static_for<N - 1>([&]<int K>() { if (K >= tp.first_owned) adj_pre[K] += drv[tp.pre_pos[K]]; });
-				load_add_vec_<TC>(drv + tp.top_pos, adj_top, tp.valid);
-
-				const T* dx = sm_dx + static_cast<uint32_t>(s) * dim;
-				T dxp[N - 1], sp[N - 1], d[N - 1], st_top[TC], d_bar[N - 1];
-				cuda_horner::static_for<N - 1>([&]<int K>() { dxp[K] = dx[tp.l[K]]; d_bar[K] = adj_pre[K]; });
-				if constexpr (!SPAN_GRADS_ONLY) {
-					const T* st_prev = step > 0 ? (state_base + (step - 1) * row_w + sc) : nullptr;
-					if (st_prev != nullptr) {
-						cuda_horner::static_for<N - 1>([&]<int K>() { sp[K] = st_prev[tp.pre_pos[K]]; d[K] = pf[K] * sp[K]; });
-						load_vec_<TC>(st_prev + tp.top_pos, st_top, tp.valid);
-					}
-					else {
-						cuda_horner::static_for<N - 1>([&]<int K>() { sp[K] = T(0); d[K] = T(0); });
-						cuda_horner::static_for<TC>([&]<int I>() { st_top[I] = T(0); });
-					}
-				}
-
-				// Pullback through prefix levels K = 0..N-2
-				cuda_horner::static_for<N - 1>([&]<int K>() {
-					const T g = adj_pre[K];
-					T w[K + 1];
-					cuda_horner::static_for<K + 1>([&]<int A>() { w[A] = g * c_pre[A][K - A]; });
-					T suf = T(1);
-					cuda_horner::static_for<K + 1>([&]<int R>() {
-						constexpr int A = K - R;
-						suf *= dxp[A];
-						if constexpr (A > 0) d_bar[A - 1] = fma(w[A], suf, d_bar[A - 1]);
-						if constexpr (!SPAN_GRADS_ONLY) c_pre_grad[A][K - A] = fma(g, (A == 0) ? suf : (d[A - 1] * suf), c_pre_grad[A][K - A]);
-					});
-					if constexpr (!SPAN_GRADS_ONLY) {
-						T ls[K + 1];
-						ls[0] = w[0];
-						cuda_horner::static_for<K>([&]<int J>() { ls[J + 1] = fma(ls[J], dxp[J], w[J + 1] * d[J]); });
-						T suf_r = T(1);
-						cuda_horner::static_for<K + 1>([&]<int R>() {
-							constexpr int J = K - R;
-							dxp_bar[J] = fma(ls[J], suf_r, dxp_bar[J]);
-							suf_r *= dxp[J];
-						});
-					}
-				});
-
-				// Pullback through top level N
-				T q[N], tc[N];
-				cuda_horner::static_for<N>([&]<int A>() { tc[A] = T(0); });
-				if constexpr (!SPAN_GRADS_ONLY) {
-					q[N - 1] = d[N - 2];
-					T suf = T(1);
-					cuda_horner::static_for<N - 1>([&]<int R>() {
-						constexpr int A = (N - 2) - R;
-						suf *= dxp[A];
-						q[A] = (A == 0) ? suf : (d[A - 1] * suf);
-					});
-				}
-				cuda_horner::static_for<TC>([&]<int I>() {
-					if (I < tp.valid) {
-						const T gN = adj_top[I], gN_dxc = gN * dx[tp.c0 + I];
-						adj_top[I] = pf_top[I] * gN;
-						cuda_horner::static_for<N - 1>([&]<int Am1>() { tc[Am1 + 1] = fma(gN_dxc, c_top[I][Am1 + 1], tc[Am1 + 1]); });
-						if constexpr (!SPAN_GRADS_ONLY) {
-							pf_top_grad[I] = fma(gN, st_top[I], pf_top_grad[I]);
-							tc[0] = fma(gN_dxc, c_top[I][0], tc[0]);
-							T dot = c_top[I][0] * q[0];
-							cuda_horner::static_for<N>([&]<int A>() {
-								c_top_grad[I][A] = fma(gN_dxc, q[A], c_top_grad[I][A]);
-								if constexpr (A > 0) dot = fma(c_top[I][A], q[A], dot);
-							});
-							dxc_bar[I] = gN * dot;
-						}
-					}
-				});
-				T ls[N - 1];
-				if constexpr (!SPAN_GRADS_ONLY) {
-					ls[0] = tc[0];
-					cuda_horner::static_for<N - 2>([&]<int J>() { ls[J + 1] = fma(ls[J], dxp[J], tc[J + 1] * d[J]); });
-				}
-				T suf = T(1);
-				d_bar[N - 2] += tc[N - 1];
-				cuda_horner::static_for<N - 1>([&]<int R>() {
-					constexpr int J = (N - 2) - R;
-					if constexpr (!SPAN_GRADS_ONLY) dxp_bar[J] = fma(ls[J], suf, dxp_bar[J]);
-					suf *= dxp[J];
-					if constexpr (J > 0) d_bar[J - 1] = fma(tc[J], suf, d_bar[J - 1]);
-				});
-				cuda_horner::static_for<N - 1>([&]<int K>() {
-					if constexpr (!SPAN_GRADS_ONLY) pf_grad[K] = fma(d_bar[K], sp[K], pf_grad[K]);
-					adj_pre[K] = pf[K] * d_bar[K];
-				});
-			}
-			if constexpr (!SPAN_GRADS_ONLY) {
-				T* const dst_row = (warp_buf ? warp_dxg : sm_dxg) + static_cast<uint32_t>(s) * dim;
-				reduce_tiled_grads_<T, N, TC>(tp, active, warp_buf, lane_w, dst_row, dxp_bar, dxc_bar);
-			}
-		}
-
-		if constexpr (!SPAN_GRADS_ONLY) {
-			__syncthreads();
-			flush_path_grads_(sm_dxg, pout_base, t0, layout.steps, cnt, dim, in_dim, chunk, num_warps, warp_buf, threadIdx.x, blockDim.x);
-		}
-		__syncthreads();
-		t_end = t0;
-	}
-
-	if constexpr (SPAN_GRADS_ONLY) {
-		if (active) {
-			T* dst = span_grads.at(task, 0);
-			cuda_horner::static_for<N - 1>([&]<int K>() { myAtomicAdd(dst + tp.pre_pos[K], adj_pre[K]); });
-			store_vec_<TC>(dst + tp.top_pos, adj_top, tp.valid);
-		}
-	}
-	else if (active && begin < end) {
-		T* const tg_base = table_grads + tbl * dim * tstride;
-		cuda_horner::static_for<TC>([&]<int I>() {
-			if (I < tp.valid) {
-				myAtomicAdd(tg_base + (tp.c0 + I) * tstride, pf_top_grad[I] * pf[N - 2]);
-				pf_grad[N - 2] = fma(pf_top_grad[I], tbase[(tp.c0 + I) * tstride], pf_grad[N - 2]);
-			}
-		});
-		T f_acc = T(0);
-		cuda_horner::static_for<N - 1>([&]<int R>() {
-			constexpr int K = (N - 2) - R;
-			f_acc += pf_grad[K];
-			myAtomicAdd(tg_base + tp.l[K] * tstride, (K == 0) ? f_acc : (f_acc * pf[K - 1]));
-			f_acc *= tbase[tp.l[K] * tstride];
-		});
-		for (uint32_t m = M; m-- > 0;) {
-			T wp[N - 1], wc[TC], dw_p[N - 1], dw_c[TC];
-			cuda_horner::static_for<N - 1>([&]<int K>() { wp[K] = tbase[tp.l[K] * tstride + 1 + m]; dw_p[K] = T(0); });
-			cuda_horner::static_for<TC>([&]<int I>() {
-				wc[I] = (I < tp.valid) ? tbase[(tp.c0 + I) * tstride + 1 + m] : T(0);
-				dw_c[I] = (I < tp.valid) ? c_top_grad[I][N - 1] : T(0);
-			});
-			cuda_horner::static_for<N - 1>([&]<int A>() {
-				constexpr int Len = N - 1 - A, L = N - A;
-				cuda_horner::horner_prefix_step_<T, Len, true>(c_pre[A], wp + A);
-				T pg[Len];
-				cuda_horner::horner_prefix_pullback_<T, Len>(c_pre[A], wp + A, c_pre_grad[A], pg);
-				cuda_horner::static_for<Len>([&]<int K>() { dw_p[A + K] += pg[K]; });
-				const T v = cuda_horner::horner_chain_eval_<T, Len, L, false>(c_pre[A], wp + A);
-				T g_v = T(0);
-				cuda_horner::static_for<TC>([&]<int I>() {
-					if (I < tp.valid) { dw_c[I] = fma(c_top_grad[I][A], v, dw_c[I]); g_v = fma(c_top_grad[I][A], wc[I], g_v); }
-				});
-				horner_chain_pullback_<T, Len, L>(c_pre[A], wp + A, g_v, c_pre_grad[A], dw_p + A);
-			});
-			cuda_horner::static_for<N - 1>([&]<int K>() { myAtomicAdd(tg_base + tp.l[K] * tstride + 1 + m, dw_p[K]); });
-			cuda_horner::static_for<TC>([&]<int I>() { if (I < tp.valid) myAtomicAdd(tg_base + (tp.c0 + I) * tstride + 1 + m, dw_c[I]); });
-		}
-	}
-}
-
-// =========================================================================
-// 2. Collapsed B = 2, N = 2, uniform clock (Forward & Backward)
-// =========================================================================
-
-template<typename T>
-__global__ __launch_bounds__(128)
-void ew_b2_deg2_collapsed_fwd_ker(
-	EwInputs<T> in, Spans spans, const T* __restrict__ tables,
-	SigRows<const T> starts, SigRows<T> ends, T* __restrict__ out,
-	uint64_t offset, uint32_t chunk, uint64_t words, uint32_t lane_stride, uint32_t tpb,
-	uint64_t group_offset, uint64_t total_tasks
-) {
-	const TaskSlot slot(group_offset, total_tasks, words, lane_stride, tpb);
-	const EwLayout& layout = in.layout;
-	const SignatureRows& rows = in.rows;
-	const uint32_t dim = static_cast<uint32_t>(layout.dimension), M = static_cast<uint32_t>(layout.substeps);
-	const uint32_t nb = static_cast<uint32_t>(layout.blocks()), sc = rows.skip == 0 ? 1u : 0u;
-	const uint64_t batch = slot.task_valid ? spans.path(slot.task) : 0, begin = slot.task_valid ? spans.begin(slot.task) : 0;
-	const uint32_t b0 = slot.active ? (slot.lane / nb) : 0u, b1 = slot.active ? (slot.lane - b0 * nb) : 0u;
-	const uint32_t ch0 = b0 * 2u, ch1 = b1 * 2u;
-	const uint64_t pos2_r0 = dim + static_cast<uint64_t>(ch0) * dim + ch1, pos2_r1 = pos2_r0 + dim;
-
-	T F0[4], F1[4], Wb0[4], Wb1[4], C[16], s1[2] = { T(0), T(0) }, s2[4] = { T(0), T(0), T(0), T(0) };
-	if (slot.active) {
-		const uint64_t tbl = layout.table(batch, 0);
-		precompute_b2_coeffs_(table_block(tables, layout, tbl, b0), table_block(tables, layout, tbl, b1), M, true, F0, F1, Wb0, Wb1, C);
-		if (starts.data != nullptr) {
-			const T* st = starts.at(slot.task, 0);
-			load_vec_<2>(st + ch0, s1); load_vec_<2>(st + pos2_r0, s2); load_vec_<2>(st + pos2_r1, s2 + 2);
-		}
-	}
-
-	extern __shared__ double raw_smem[];
-	T* const sm_dx = reinterpret_cast<T*>(raw_smem) + slot.lt * chunk * dim;
-	const bool writes = out != nullptr;
-	const uint64_t row_w = rows.width();
-	T* out_row = (writes && slot.task_valid) ? (out + batch * rows.stride() + begin * row_w) : nullptr;
-
-	for (uint64_t rel_t0 = 0; rel_t0 < spans.steps; rel_t0 += chunk) {
-		const uint32_t cnt = static_cast<uint32_t>(min(static_cast<uint64_t>(chunk), spans.steps - rel_t0));
-		if (slot.task_valid) load_dx_chunk_(sm_dx, in, offset + batch, begin + rel_t0, cnt, dim, slot.sub_tid, slot.sub_stride);
-		__syncthreads();
-
-		for (uint32_t si = 0; si < cnt; ++si) {
-			const uint64_t step = begin + rel_t0 + si;
-			if (slot.active && step < layout.steps) {
-				T d1[2], r[4], u0[2], u1[2];
-				mat2_mv_(F0, s1[0], s1[1], d1[0], d1[1]);
-				mat2_sand_<false>(F0, F1, s2, r);
-				const T* dx = sm_dx + si * dim;
-				const T dx0_0 = dx[ch0], dx0_1 = dx[ch0 + 1], dx1_0 = dx[ch1], dx1_1 = dx[ch1 + 1];
-				mat2_mv_(Wb0, dx0_0, dx0_1, u0[0], u0[1]);
-				mat2_mv_(Wb1, dx1_0, dx1_1, u1[0], u1[1]);
-				s1[0] = d1[0] + u0[0]; s1[1] = d1[1] + u0[1];
-				const T p[4] = { dx0_0 * dx1_0, dx0_0 * dx1_1, dx0_1 * dx1_0, dx0_1 * dx1_1 };
-				cuda_horner::static_for<4>([&]<int IJ>() {
-					T acc = fma(d1[IJ >> 1], u1[IJ & 1], r[IJ]);
-					cuda_horner::static_for<4>([&]<int PQ>() { acc = fma(C[IJ * 4 + PQ], p[PQ], acc); });
-					s2[IJ] = acc;
-				});
-				if (writes) {
-					if (b1 == 0u) store_vec_<2>(out_row + sc + ch0, s1);
-					store_vec_<2>(out_row + sc + pos2_r0, s2); store_vec_<2>(out_row + sc + pos2_r1, s2 + 2);
-					if (sc && slot.lane == 0u) out_row[0] = T(1);
-				}
-			}
-			if (writes) out_row += row_w;
-		}
-		__syncthreads();
-	}
-	if (!writes && slot.active && ends.data != nullptr) {
-		T* dst = ends.at(slot.task, 0);
-		if (b1 == 0u) store_vec_<2>(dst + ch0, s1);
-		store_vec_<2>(dst + pos2_r0, s2); store_vec_<2>(dst + pos2_r1, s2 + 2);
-	}
-}
-
-template<typename T, bool SPAN_GRADS_ONLY>
-__global__ __launch_bounds__(128)
-void ew_b2_deg2_collapsed_bwd_ker(
-	EwInputs<T> in, Spans spans, const T* __restrict__ tables,
-	const T* __restrict__ states, const T* __restrict__ derivs,
-	SigRows<const T> end_grads, SigRows<T> span_grads,
-	T* __restrict__ path_out, T* __restrict__ table_grads,
-	uint64_t offset, uint32_t chunk, uint64_t words, uint32_t lane_stride, uint32_t tpb,
-	uint64_t group_offset, uint64_t total_tasks
-) {
-	const TaskSlot slot(group_offset, total_tasks, words, lane_stride, tpb);
-	const EwLayout& layout = in.layout;
-	const SignatureRows& rows = in.rows;
-	const uint32_t dim = static_cast<uint32_t>(layout.dimension), M = static_cast<uint32_t>(layout.substeps);
-	const uint32_t nb = static_cast<uint32_t>(layout.blocks()), sc = rows.skip == 0 ? 1u : 0u;
-	const bool pow2_nb = (nb >= 2u) && ((nb & (nb - 1u)) == 0u);
-	const uint32_t warp_lim = (tpb > 1u) ? static_cast<uint32_t>(words) : 32u;
-	const uint32_t lw = (tpb > 1u) ? slot.lane : (threadIdx.x & 31u), r0 = min(nb, warp_lim);
-	const uint64_t in_dim = in.input.dimension, row_w = rows.width();
-	const uint64_t batch = slot.task_valid ? spans.path(slot.task) : 0, begin = slot.task_valid ? spans.begin(slot.task) : 0;
-	const uint32_t b0 = slot.active ? (slot.lane / nb) : 0u, b1 = slot.active ? (slot.lane - b0 * nb) : 0u;
-	const uint32_t ch0 = b0 * 2u, ch1 = b1 * 2u;
-	const uint64_t pos2_r0 = dim + static_cast<uint64_t>(ch0) * dim + ch1, pos2_r1 = pos2_r0 + dim;
-
-	extern __shared__ double raw_smem[];
-	T* const sm_dx_t = reinterpret_cast<T*>(raw_smem) + slot.lt * chunk * dim;
-	T* const sm_dxg_t = SPAN_GRADS_ONLY ? nullptr : (reinterpret_cast<T*>(raw_smem) + (tpb + slot.lt) * chunk * dim);
-
-	const uint64_t tbl = slot.task_valid ? layout.table(batch, 0) : 0;
-	T F0[4], F1[4], Wb0[4], Wb1[4], C[16], adj1[2] = { T(0), T(0) }, adj2[4] = { T(0), T(0), T(0), T(0) };
-	T F0g[4], F1g[4], Wb0g[4], Wb1g[4], Cg[16];
-	if (slot.active) precompute_b2_coeffs_(table_block(tables, layout, tbl, b0), table_block(tables, layout, tbl, b1), M, !SPAN_GRADS_ONLY, F0, F1, Wb0, Wb1, C);
-	if constexpr (!SPAN_GRADS_ONLY) {
-		cuda_horner::static_for<4>([&]<int I>() { F0g[I] = T(0); F1g[I] = T(0); Wb0g[I] = T(0); Wb1g[I] = T(0); });
-		cuda_horner::static_for<16>([&]<int I>() { Cg[I] = T(0); });
-		if (slot.active && end_grads.data != nullptr) {
-			const T* eg = end_grads.at(slot.task, 0);
-			if (b1 == 0u) load_vec_<2>(eg + ch0, adj1);
-			load_vec_<2>(eg + pos2_r0, adj2); load_vec_<2>(eg + pos2_r1, adj2 + 2);
-		}
-	}
-
-	const T* const deriv_base = slot.task_valid ? (derivs + batch * rows.stride()) : nullptr;
-	const T* const state_base = (!SPAN_GRADS_ONLY && slot.task_valid) ? (states + batch * rows.stride()) : nullptr;
-	T* const pout_base = (!SPAN_GRADS_ONLY && slot.task_valid) ? (path_out + (offset + batch) * in.input.stride) : nullptr;
-
-	for (uint64_t rel_end = spans.steps; rel_end > 0;) {
-		const uint64_t rel_t0 = (rel_end > chunk) ? (rel_end - chunk) : 0;
-		const uint32_t cnt = static_cast<uint32_t>(rel_end - rel_t0);
-		if (slot.task_valid) {
-			load_dx_chunk_(sm_dx_t, in, offset + batch, begin + rel_t0, cnt, dim, slot.sub_tid, slot.sub_stride);
-			if constexpr (!SPAN_GRADS_ONLY) for (uint32_t idx = slot.sub_tid; idx < cnt * dim; idx += slot.sub_stride) sm_dxg_t[idx] = T(0);
-		}
-		__syncthreads();
-
-		for (int si = static_cast<int>(cnt) - 1; si >= 0; --si) {
-			const uint64_t step = begin + rel_t0 + static_cast<uint32_t>(si);
-			const bool step_valid = slot.active && (step < layout.steps);
-			T dx0_b[2] = { T(0), T(0) }, dx1_b[2] = { T(0), T(0) };
-
-			if (step_valid) {
-				const T* drv = deriv_base + step * row_w + sc;
-				if (b1 == 0u) load_add_vec_<2>(drv + ch0, adj1);
-				load_add_vec_<2>(drv + pos2_r0, adj2); load_add_vec_<2>(drv + pos2_r1, adj2 + 2);
-
-				const T* dx = sm_dx_t + static_cast<uint32_t>(si) * dim;
-				const T dx0_0 = dx[ch0], dx0_1 = dx[ch0 + 1], dx1_0 = dx[ch1], dx1_1 = dx[ch1 + 1];
-				T u1[2];
-				mat2_mv_(Wb1, dx1_0, dx1_1, u1[0], u1[1]);
-				const T d1_bar0 = fma(adj2[0], u1[0], fma(adj2[1], u1[1], adj1[0]));
-				const T d1_bar1 = fma(adj2[2], u1[0], fma(adj2[3], u1[1], adj1[1]));
-
-				T sp1[2] = { T(0), T(0) }, sp2[4] = { T(0), T(0), T(0), T(0) };
-				if constexpr (!SPAN_GRADS_ONLY) {
-					if (step > 0) {
-						const T* st_prev = state_base + (step - 1) * row_w + sc;
-						load_vec_<2>(st_prev + ch0, sp1);
-						load_vec_<2>(st_prev + pos2_r0, sp2); load_vec_<2>(st_prev + pos2_r1, sp2 + 2);
-					}
-					T d1[2];
-					mat2_mv_(F0, sp1[0], sp1[1], d1[0], d1[1]);
-					mat2_outer_add_(Wb0g, adj1[0], adj1[1], dx0_0, dx0_1);
-					mat2_mtv_(Wb0, adj1[0], adj1[1], dx0_b[0], dx0_b[1]);
-
-					const T u1_bar0 = fma(adj2[0], d1[0], adj2[2] * d1[1]), u1_bar1 = fma(adj2[1], d1[0], adj2[3] * d1[1]);
-					mat2_outer_add_(Wb1g, u1_bar0, u1_bar1, dx1_0, dx1_1);
-					mat2_mtv_(Wb1, u1_bar0, u1_bar1, dx1_b[0], dx1_b[1]);
-
-					const T p[4] = { dx0_0 * dx1_0, dx0_0 * dx1_1, dx0_1 * dx1_0, dx0_1 * dx1_1 };
-					cuda_horner::static_for<4>([&]<int IJ>() {
-						cuda_horner::static_for<4>([&]<int PQ>() { Cg[IJ * 4 + PQ] = fma(adj2[IJ], p[PQ], Cg[IJ * 4 + PQ]); });
-					});
-					T apq[4];
-					cuda_horner::static_for<4>([&]<int PQ>() {
-						apq[PQ] = fma(adj2[0], C[PQ], fma(adj2[1], C[4 + PQ], fma(adj2[2], C[8 + PQ], adj2[3] * C[12 + PQ])));
-					});
-					dx0_b[0] = fma(apq[0], dx1_0, fma(apq[1], dx1_1, dx0_b[0]));
-					dx0_b[1] = fma(apq[2], dx1_0, fma(apq[3], dx1_1, dx0_b[1]));
-					dx1_b[0] = fma(apq[0], dx0_0, fma(apq[2], dx0_1, dx1_b[0]));
-					dx1_b[1] = fma(apq[1], dx0_0, fma(apq[3], dx0_1, dx1_b[1]));
-				}
-				if (SPAN_GRADS_ONLY || step > 0) {
-					T g[4];
-					mat2_mtv_(F1, adj2[0], adj2[1], g[0], g[1]); mat2_mtv_(F1, adj2[2], adj2[3], g[2], g[3]);
-					if constexpr (!SPAN_GRADS_ONLY) {
-						mat2_outer_add_(F0g, d1_bar0, d1_bar1, sp1[0], sp1[1]);
-						T m[4];
-						mat2_mv_(F0, sp2[0], sp2[2], m[0], m[2]); mat2_mv_(F0, sp2[1], sp2[3], m[1], m[3]);
-						mat2_outer_add_(F1g, adj2[0], adj2[1], m[0], m[1]); mat2_outer_add_(F1g, adj2[2], adj2[3], m[2], m[3]);
-						mat2_outer_add_(F0g, g[0], g[2], sp2[0], sp2[2]); mat2_outer_add_(F0g, g[1], g[3], sp2[1], sp2[3]);
-					}
-					mat2_mtv_(F0, g[0], g[2], adj2[0], adj2[2]); mat2_mtv_(F0, g[1], g[3], adj2[1], adj2[3]);
-					mat2_mtv_(F0, d1_bar0, d1_bar1, adj1[0], adj1[1]);
-				}
-			}
-
-			if constexpr (!SPAN_GRADS_ONLY) {
-				T* const dxg_row = sm_dxg_t + static_cast<uint32_t>(si) * dim;
-				if (pow2_nb) {
-					for (uint32_t st = 1u; st < r0; st <<= 1) { dx0_b[0] += __shfl_down_sync(0xffffffff, dx0_b[0], st); dx0_b[1] += __shfl_down_sync(0xffffffff, dx0_b[1], st); }
-					if (step_valid && (lw & (r0 - 1u)) == 0u) { myAtomicAdd(dxg_row + ch0, dx0_b[0]); myAtomicAdd(dxg_row + ch0 + 1, dx0_b[1]); }
-					for (uint32_t st = nb; st < warp_lim; st <<= 1) { dx1_b[0] += __shfl_down_sync(0xffffffff, dx1_b[0], st); dx1_b[1] += __shfl_down_sync(0xffffffff, dx1_b[1], st); }
-					if (step_valid && lw < nb) { myAtomicAdd(dxg_row + ch1, dx1_b[0]); myAtomicAdd(dxg_row + ch1 + 1, dx1_b[1]); }
-				}
-				else if (step_valid) {
-					myAtomicAdd(dxg_row + ch0, dx0_b[0]); myAtomicAdd(dxg_row + ch0 + 1, dx0_b[1]);
-					myAtomicAdd(dxg_row + ch1, dx1_b[0]); myAtomicAdd(dxg_row + ch1 + 1, dx1_b[1]);
-				}
-			}
-		}
-
-		if constexpr (!SPAN_GRADS_ONLY) {
-			__syncthreads();
-			if (slot.task_valid) flush_path_grads_(sm_dxg_t, pout_base, begin + rel_t0, layout.steps, cnt, dim, in_dim, chunk, 1u, false, slot.sub_tid, slot.sub_stride);
-		}
-		__syncthreads();
-		rel_end = rel_t0;
-	}
-
-	if constexpr (SPAN_GRADS_ONLY) {
-		if (slot.active) {
-			T* dst = span_grads.at(slot.task, 0);
-			myAtomicAdd(dst + ch0, adj1[0]); myAtomicAdd(dst + ch0 + 1, adj1[1]);
-			store_vec_<2>(dst + pos2_r0, adj2); store_vec_<2>(dst + pos2_r1, adj2 + 2);
-		}
-	}
-	else if (slot.active && begin < layout.steps) {
-		const T* tb0 = table_block(tables, layout, tbl, b0), * tb1 = table_block(tables, layout, tbl, b1);
-		T* tg0 = table_block(table_grads, layout, tbl, b0), * tg1 = table_block(table_grads, layout, tbl, b1);
-		auto flush_pair = [&](uint32_t off4, const T g0[4], const T g1[4]) {
-			if (b0 == b1) cuda_horner::static_for<4>([&]<int I>() { myAtomicAdd(tg0 + off4 + I, g0[I] + g1[I]); });
-			else cuda_horner::static_for<4>([&]<int I>() { myAtomicAdd(tg0 + off4 + I, g0[I]); myAtomicAdd(tg1 + off4 + I, g1[I]); });
-		};
-		flush_pair(0u, F0g, F1g);
-		T P[4], Pg[4];
-		cuda_horner::static_for<4>([&]<int I>() { P[I] = Wb0[I]; Pg[I] = T(0); });
-		for (uint32_t m = M; m-- > 0;) {
-			const T* w0 = tb0 + (1 + m) * 4, * w1 = tb1 + (1 + m) * 4;
-			T h[4], w0g[4], w1g[4];
-			cuda_horner::static_for<4>([&]<int I>() { P[I] -= w0[I]; h[I] = fma(T(0.5), w0[I], P[I]); });
-			cuda_horner::static_for<4>([&]<int JQ>() {
-				T s = Wb1g[JQ];
-				cuda_horner::static_for<4>([&]<int IP>() {
-					s = fma(Cg[((IP >> 1) * 2 + (JQ >> 1)) * 4 + (IP & 1) * 2 + (JQ & 1)], h[IP], s);
-				});
-				w1g[JQ] = s;
-			});
-			cuda_horner::static_for<4>([&]<int IP>() {
-				T tmp = T(0);
-				cuda_horner::static_for<4>([&]<int JQ>() {
-					tmp = fma(Cg[((IP >> 1) * 2 + (JQ >> 1)) * 4 + (IP & 1) * 2 + (JQ & 1)], w1[JQ], tmp);
-				});
-				w0g[IP] = fma(T(0.5), tmp, Wb0g[IP] + Pg[IP]);
-				Pg[IP] += tmp;
-			});
-			flush_pair((1 + m) * 4, w0g, w1g);
-		}
-	}
-}
-
-// =========================================================================
-// Launchers (Forward & Backward)
-// =========================================================================
-
-struct PackedGrid {
-	uint32_t lane_stride, tpb;
-	unsigned int threads;
-	uint64_t gx, groups;
-};
-
-inline PackedGrid pack_small_tasks_(uint64_t lanes, uint64_t tasks, bool allow_pack, uint32_t pack_limit, unsigned int max_threads = 128u) {
-	if (allow_pack && lanes < 32 && tasks >= 2) {
-		uint32_t ls = 1;
-		while (ls < lanes) ls <<= 1;
-		const uint32_t tpb = static_cast<uint32_t>(std::min<uint64_t>(tasks, pack_limit / ls));
-		const unsigned int threads = static_cast<unsigned int>(std::max<uint32_t>(32u, ((tpb * ls + 31u) / 32u) * 32u));
-		return { ls, tpb, threads, 1, (tasks + tpb - 1) / tpb };
-	}
-	const unsigned int threads = static_cast<unsigned int>(std::clamp<uint64_t>((lanes + 31) / 32 * 32, 32, max_threads));
-	return { static_cast<uint32_t>(lanes), 1u, threads, (lanes + threads - 1) / threads, tasks };
-}
-
-template<typename Fn>
-void dispatch_b1_tile_(uint64_t dim, int degree, const Fn& fn) {
-	const uint64_t P = host_power(dim, degree - 1);
-	auto pick = [&]<int N>() {
-		if (dim >= 4 && P * ((dim + 3) / 4) >= 32) fn.template operator()<N, 4>(P);
-		else if (dim >= 2 && P * ((dim + 1) / 2) >= 32) fn.template operator()<N, 2>(P);
-		else fn.template operator()<N, 1>(P);
 	};
-	if (degree == 2) pick.template operator()<2>();
-	else if (degree == 3) pick.template operator()<3>();
-	else pick.template operator()<4>();
-}
 
+	TileWord<N, TC> w;
+	Coefficients c;
+	uint32_t substeps;
+
+	__device__ __forceinline__ uint32_t key(int k) const { return w.key(k); }
+	__device__ __forceinline__ static constexpr int letter_key(int i) { return TileWord<N, TC>::key_of(i); }
+	__device__ __forceinline__ static constexpr int entry_key(int i) { return TileWord<N, TC>::key_of(i); }
+
+	template<typename F>
+	__device__ __forceinline__ void each_letter(const F& f) const { w.each_letter(f); }
+	template<typename F>
+	__device__ __forceinline__ void each_entry(uint32_t m, const F& f) const { w.each_letter([&](int i, uint32_t letter) { f(i, letter * (1 + substeps) + m); }); }
+
+	__device__ __forceinline__ TileCell(uint64_t word, const T* table, const EwLayout& layout) :
+		w(word, layout.dimension), c{}, substeps(static_cast<uint32_t>(layout.substeps))
+	{
+		T z[ENTRIES] = {}, product = T(1);
+		each_entry(0, [&](int i, uint64_t at) { z[i] = table[at]; });
+		static_for<N - 1>([&]<int K>() { c.decay[K] = product *= z[K]; });
+		static_for<TC>([&]<int I>() { c.decay[N - 1 + I] = product * z[N - 1 + I]; });
+		for (uint32_t m = 1; m <= substeps; ++m) {
+			each_entry(m, [&](int i, uint64_t at) { z[i] = table[at]; });
+			static_for<N - 1>([&]<int A>() {
+				constexpr int LENGTH = N - 1 - A;
+				const T h = cuda_horner::horner_chain_eval_<T, LENGTH, LENGTH + 1>(c.prefixes[A], z + A);
+				static_for<TC>([&]<int I>() { c.words[I][A] = fma(h, z[N - 1 + I], c.words[I][A]); });
+				cuda_horner::horner_prefix_step_<T, LENGTH>(c.prefixes[A], z + A);
+			});
+			static_for<TC>([&]<int I>() { c.words[I][N - 1] += z[N - 1 + I]; });
+		}
+	}
+
+	// q_A = d_{A-1} x_A ... x_{K-1}
+	template<int K>
+	__device__ __forceinline__ static void products(const T* d, const T* x, T* q) {
+		T tail = T(1);
+		static_for<K>([&]<int R>() {
+			constexpr int A = K - R;
+			q[A] = d[A - 1] * tail;
+			tail *= x[A - 1];
+		});
+		q[0] = tail;
+	}
+
+	// Adds the gradients of d and x from those of q.
+	template<int K>
+	__device__ __forceinline__ static void pull_products(const T* q_grad, const T* d, const T* x, T* d_grad, T* x_grad) {
+		T head[K + 1];  // the gradient of x_J ... x_{K-1}
+		head[0] = q_grad[0];
+		static_for<K>([&]<int J>() { head[J + 1] = fma(head[J], x[J], q_grad[J + 1] * d[J]); });
+		T tail = T(1);
+		static_for<K>([&]<int R>() {
+			constexpr int J = K - 1 - R;
+			d_grad[J] = fma(q_grad[J + 1], tail, d_grad[J]);
+			x_grad[J] = fma(head[J], tail, x_grad[J]);
+			tail *= x[J];
+		});
+	}
+
+	__device__ __forceinline__ void step(T* s, const T* x) {
+		static_for<VALUES>([&]<int I>() { s[I] *= c.decay[I]; });
+		static_for<N>([&]<int R>() {  // the longest words first, which need the old values of their prefixes
+			constexpr int K = N - 1 - R;
+			T q[K + 1];
+			products<K>(s, x, q);
+			static_for<width<K>()>([&]<int I>() {
+				T sum = T(0);
+				static_for<K + 1>([&]<int A>() { sum = fma(c.template at<K, A>(I), q[A], sum); });
+				s[K + I] = fma(sum, x[K + I], s[K + I]);
+			});
+		});
+	}
+
+	// Replaces the gradient of the state after a segment by that of the state s before it. Adds the gradients of the
+	// coefficients, and writes those of x.
+	__device__ __forceinline__ void pull(const T* s, const T* x, T* grad, T* x_grad, Coefficients& c_grad) {
+		T d[VALUES], d_grad[VALUES];
+		static_for<VALUES>([&]<int I>() {
+			d[I] = c.decay[I] * s[I];
+			d_grad[I] = grad[I];
+			x_grad[I] = T(0);
+		});
+		static_for<N>([&]<int K>() {
+			T q[K + 1], q_grad[K + 1] = {};
+			products<K>(d, x, q);
+			static_for<width<K>()>([&]<int I>() {
+				const T scaled = grad[K + I] * x[K + I];
+				T sum = T(0);
+				static_for<K + 1>([&]<int A>() {
+					const T coefficient = c.template at<K, A>(I);
+					T& coefficient_grad = c_grad.template at<K, A>(I);
+					sum = fma(coefficient, q[A], sum);
+					q_grad[A] = fma(coefficient, scaled, q_grad[A]);
+					coefficient_grad = fma(scaled, q[A], coefficient_grad);
+				});
+				x_grad[K + I] = fma(grad[K + I], sum, x_grad[K + I]);
+			});
+			pull_products<K>(q_grad, d, x, d_grad, x_grad);
+		});
+		static_for<VALUES>([&]<int I>() {
+			c_grad.decay[I] = fma(d_grad[I], s[I], c_grad.decay[I]);
+			grad[I] = c.decay[I] * d_grad[I];
+		});
+	}
+
+	// Calls add(gradients of entry m, m). This uses up the coefficients.
+	template<typename F>
+	__device__ __forceinline__ void pull_table(Coefficients& c_grad, const T* table, const F& add) {
+		T z[ENTRIES] = {}, z_grad[ENTRIES], product_grad = T(0);
+		each_entry(0, [&](int i, uint64_t at) { z[i] = table[at]; });
+		static_for<TC>([&]<int I>() {
+			z_grad[N - 1 + I] = c_grad.decay[N - 1 + I] * c.decay[N - 2];
+			product_grad = fma(c_grad.decay[N - 1 + I], z[N - 1 + I], product_grad);
+		});
+		static_for<N - 1>([&]<int R>() {
+			constexpr int K = N - 2 - R;
+			product_grad += c_grad.decay[K];
+			if constexpr (K > 0) z_grad[K] = product_grad * c.decay[K - 1];
+			else z_grad[K] = product_grad;
+			product_grad *= z[K];
+		});
+		add(z_grad, 0);
+		for (uint32_t m = substeps; m > 0; --m) {
+			each_entry(m, [&](int i, uint64_t at) { z[i] = table[at]; });
+			static_for<N - 1>([&]<int I>() { z_grad[I] = T(0); });
+			static_for<TC>([&]<int I>() { z_grad[N - 1 + I] = c_grad.words[I][N - 1]; });
+			static_for<N - 1>([&]<int A>() {
+				constexpr int LENGTH = N - 1 - A;
+				T* const s = c.prefixes[A], * const s_grad = c_grad.prefixes[A];
+				cuda_horner::horner_prefix_step_<T, LENGTH, true>(s, z + A);
+				T step_grad[LENGTH], h_grad = T(0);
+				cuda_horner::horner_prefix_pullback_<T, LENGTH>(s, z + A, s_grad, step_grad);
+				static_for<LENGTH>([&]<int K>() { z_grad[A + K] += step_grad[K]; });
+				static_for<TC>([&]<int I>() { h_grad = fma(c_grad.words[I][A], z[N - 1 + I], h_grad); });
+				const T h = horner_chain_pullback_<T, LENGTH, LENGTH + 1>(s, z + A, h_grad, s_grad, z_grad + A);
+				static_for<TC>([&]<int I>() { z_grad[N - 1 + I] = fma(c_grad.words[I][A], h, z_grad[N - 1 + I]); });
+			});
+			add(z_grad, m);
+		}
+	}
+};
+
+// A word of two blocks of size 2. Its state becomes
+//     (F_0 s_1 + P_0 x_0,  F_0 s_2 F_1^T + (F_0 s_1) (P_1 x_1)^T + C (x_0 x_1^T))
+// for the increments x_0 and x_1 of the two blocks. Here P = sum_m W_m, and C = sum_m (W_1 + ... + W_{m-1} + W_m / 2) x W_m.
 template<typename T>
-void launch_fast_fwd_spans_(
-	const EwInputs<T>& in, const Spans& spans, const T* tables,
-	const T* starts, T* ends, T* out, uint64_t offset, cudaStream_t stream
-) {
-	const EwLayout& l = in.layout;
-	const uint64_t tasks = spans.tasks(), width = in.rows.size - 1;
-	const auto st_rows = one_row(starts, width, tasks);
-	const auto en_rows = one_row(ends, width, tasks);
+struct PairCell {
+	static constexpr int VALUES = 6, LETTERS = 4, ENTRIES = 8, KEYS = 2;
 
-	if (l.block == 1) {
-		dispatch_b1_tile_(l.dimension, in.degree, [&]<int N, int TC>(uint64_t P) {
-			const uint32_t lanes = static_cast<uint32_t>(P * ((l.dimension + TC - 1) / TC));
-			const unsigned int max_t = (TC >= 2 && lanes >= 128 && tasks <= 64) ? 64u : 128u;
-			const PackedGrid g = pack_small_tasks_(lanes, tasks, true, 128u, max_t);
-			const uint32_t chunk = static_cast<uint32_t>(std::clamp<size_t>((24576 / sizeof(T)) / (g.tpb * l.dimension), 1, 32));
-			const size_t smem = g.tpb * chunk * l.dimension * sizeof(T);
-			for (uint64_t off = 0; off < g.groups;) {
-				const auto batch = make_cuda_batch_grid_chunk(g.gx, g.groups, off);
-				ew_b1_collapsed_fwd_ker<T, N, TC><<<batch.grid, g.threads, smem, stream>>>(
-					in, spans, tables, st_rows, en_rows, out, offset, chunk, lanes, g.lane_stride, g.tpb, batch.offset, tasks);
-				off += batch.size;
-			}
-		});
-		return;
+	struct Coefficients {
+		T decay[8];   // F_0, F_1
+		T linear[8];  // P_0, P_1
+		T mixed[16];  // C
+	};
+
+	using Ops = WordOps<T, 2, 2>;
+	BlockWord<2, 2> w;
+	Coefficients c;
+	uint32_t substeps;
+
+	__device__ __forceinline__ uint32_t key(int k) const { return w.letters[k]; }
+	__device__ __forceinline__ static constexpr int letter_key(int i) { return i / 2; }
+	__device__ __forceinline__ static constexpr int entry_key(int i) { return i / 4; }
+
+	// The index in C of two entries of the matrices W_m for the two blocks
+	__device__ __forceinline__ static constexpr int mixed(int i, int j) { return ((i >> 1) * 2 + (j >> 1)) * 4 + (i & 1) * 2 + (j & 1); }
+
+	template<typename F>
+	__device__ __forceinline__ void each_letter(const F& f) const { static_for<LETTERS>([&]<int I>() { f(I, w.letters[I / 2] * 2 + I % 2); }); }
+
+	template<typename F>
+	__device__ __forceinline__ void each_entry(uint32_t m, const F& f) const {
+		static_for<ENTRIES>([&]<int I>() { f(I, (w.letters[I / 4] * (1 + substeps) + m) * 4 + I % 4); });
 	}
-	const uint64_t words = l.blocks() * l.blocks();
-	const PackedGrid g = pack_small_tasks_(words, tasks, true, 128u);
-	const uint32_t chunk = static_cast<uint32_t>(std::clamp<size_t>((24576 / sizeof(T)) / (g.tpb * l.dimension), 1, 32));
-	const size_t smem = g.tpb * chunk * l.dimension * sizeof(T);
-	for (uint64_t off = 0; off < g.groups;) {
-		const auto batch = make_cuda_batch_grid_chunk(g.gx, g.groups, off);
-		ew_b2_deg2_collapsed_fwd_ker<T><<<batch.grid, g.threads, smem, stream>>>(
-			in, spans, tables, st_rows, en_rows, out, offset, chunk, words, g.lane_stride, g.tpb, batch.offset, tasks);
-		off += batch.size;
+
+	__device__ __forceinline__ PairCell(uint64_t word, const T* table, const EwLayout& layout) :
+		w(word, layout), c{}, substeps(static_cast<uint32_t>(layout.substeps))
+	{
+		each_entry(0, [&](int i, uint64_t at) { c.decay[i] = table[at]; });
+		for (uint32_t m = 1; m <= substeps; ++m) {
+			T z[ENTRIES];
+			each_entry(m, [&](int i, uint64_t at) { z[i] = table[at]; });
+			static_for<16>([&]<int V>() {
+				constexpr int I = V / 4, J = V % 4;
+				c.mixed[mixed(I, J)] = fma(fma(T(0.5), z[I], c.linear[I]), z[4 + J], c.mixed[mixed(I, J)]);
+			});
+			static_for<ENTRIES>([&]<int I>() { c.linear[I] += z[I]; });
+		}
 	}
+
+	__device__ __forceinline__ void step(T* s, const T* x) {
+		T u[4] = {}, xx[4] = {};
+		add_product<2>(u, c.linear, x);
+		add_product<2>(u + 2, c.linear + 4, x + 2);
+		add_outer<2>(xx, x, x + 2);
+		Ops{ w }.template apply_decay<false>(s, c.decay);
+		add_outer<2>(s + 2, s, u + 2);
+		add_product<4>(s + 2, c.mixed, xx);
+		s[0] += u[0];
+		s[1] += u[1];
+	}
+
+	__device__ __forceinline__ void pull(const T* s, const T* x, T* grad, T* x_grad, Coefficients& c_grad) {
+		T d[2] = {}, u[2] = {}, u_grad[2] = {}, xx[4] = {}, xx_grad[4] = {};
+		add_product<2>(d, c.decay, s);
+		add_product<2>(u, c.linear + 4, x + 2);
+		add_outer<2>(xx, x, x + 2);
+		static_for<LETTERS>([&]<int I>() { x_grad[I] = T(0); });
+
+		add_outer<2>(c_grad.linear, grad, x);
+		add_product<2, true>(x_grad, c.linear, grad);
+		add_product<2, true>(u_grad, grad + 2, d);
+		add_outer<2>(c_grad.linear + 4, u_grad, x + 2);
+		add_product<2, true>(x_grad + 2, c.linear + 4, u_grad);
+		add_outer<4>(c_grad.mixed, grad + 2, xx);
+		add_product<4, true>(xx_grad, c.mixed, grad + 2);
+		add_product<2>(x_grad, xx_grad, x + 2);
+		add_product<2, true>(x_grad + 2, xx_grad, x);
+
+		add_product<2>(grad, grad + 2, u);
+		Ops{ w }.pull_decay(s, c.decay, grad, c_grad.decay);
+	}
+
+	template<typename F>
+	__device__ __forceinline__ void pull_table(Coefficients& c_grad, const T* table, const F& add) {
+		add(c_grad.decay, 0);
+		for (uint32_t m = substeps; m > 0; --m) {
+			T z[ENTRIES], z_grad[ENTRIES], half_grad[4] = {};
+			each_entry(m, [&](int i, uint64_t at) { z[i] = table[at]; });
+			static_for<4>([&]<int I>() { c.linear[I] -= z[I]; });
+			static_for<ENTRIES>([&]<int I>() { z_grad[I] = c_grad.linear[I]; });
+			static_for<16>([&]<int V>() {
+				constexpr int I = V / 4, J = V % 4;
+				const T g = c_grad.mixed[mixed(I, J)];
+				z_grad[4 + J] = fma(g, fma(T(0.5), z[I], c.linear[I]), z_grad[4 + J]);
+				half_grad[I] = fma(g, z[4 + J], half_grad[I]);
+			});
+			static_for<4>([&]<int I>() {
+				z_grad[I] = fma(T(0.5), half_grad[I], z_grad[I]);
+				c_grad.linear[I] += half_grad[I];
+			});
+			add(z_grad, m);
+		}
+	}
+};
+
+// The threads of a span have `stride` consecutive indices, and a CUDA block has all those of some spans or a part of one.
+struct Teams {
+	uint64_t cells, stride;  // per span
+	uint32_t chunk;  // the segments of a span that are in shared memory at a time
+};
+
+// A thread and the team of threads in its CUDA block that take the same span. Without a cell it has the first one.
+struct TeamThread {
+	uint64_t task, cell;
+	bool exists, active;  // whether there is a span, and a cell
+	uint32_t size, member, team;
+
+	__device__ __forceinline__ TeamThread(const Teams& teams, const Spans& spans, uint64_t first) {
+		const uint64_t index = thread_index(first * blockDim.x), span = index / teams.stride;
+		exists = span < spans.tasks();
+		active = exists && index % teams.stride < teams.cells;
+		task = exists ? span : 0;
+		cell = active ? index % teams.stride : 0;
+		size = static_cast<uint32_t>(min(teams.stride, static_cast<uint64_t>(blockDim.x)));
+		member = threadIdx.x % size;
+		team = threadIdx.x / size;
+	}
+
+	// Splits the calls f(0), ..., f(count - 1) between the threads of the team.
+	template<typename F>
+	__device__ __forceinline__ void share(uint32_t count, const F& f) const {
+		for (uint32_t i = member; i < count; i += size) f(i);
+	}
+
+	// Loads the increments of `count` segments, with the last one in place of those past the end of the path.
+	template<typename T>
+	__device__ __forceinline__ void load(T* increments, const EwInputs<T>& in, uint64_t path, uint64_t begin, uint32_t count) const {
+		const uint32_t dim = static_cast<uint32_t>(in.layout.dimension);
+		share(count * dim, [&](uint32_t i) { increments[i] = in.increment(path, min(begin + i / dim, in.layout.steps - 1), i % dim); });
+	}
+};
+
+// Computes the states of the spans from the `starts` before them, or from empty ones if that is null. Writes the rows of
+// the output, or if that is null the states after the spans to `ends`.
+template<typename T, class Cell>
+__global__ __launch_bounds__(128) void ew_fast_forward_ker(
+	EwInputs<T> in, Spans spans, const T* __restrict__ tables, SigRows<const T> starts, SigRows<T> ends, T* __restrict__ out,
+	uint64_t offset, Teams teams, uint64_t first
+) {
+	extern __shared__ double shared[];  // the increments of a chunk of segments, for each span
+	const EwLayout& layout = in.layout;
+	const SignatureRows& rows = in.rows;
+	const TeamThread thread(teams, spans, first);
+	const uint64_t task = thread.task, batch = spans.path(task), begin = spans.begin(task);
+	const uint32_t dim = static_cast<uint32_t>(layout.dimension);
+	T* const increments = reinterpret_cast<T*>(shared) + thread.team * teams.chunk * dim;
+	Cell cell(thread.cell, table_block(tables, layout, layout.table(batch, 0), 0), layout);
+	T s[Cell::VALUES] = {}, x[Cell::LETTERS] = {};
+	if (starts.data != nullptr) cell.w.each_value([&](uint32_t i, uint64_t position) { s[i] = starts.at(task, 0)[position - 1]; });
+	for (uint64_t done = 0; done < spans.steps; done += teams.chunk) {
+		const uint32_t count = static_cast<uint32_t>(min(static_cast<uint64_t>(teams.chunk), spans.steps - done));
+		__syncthreads();
+		thread.load(increments, in, offset + batch, begin + done, count);
+		__syncthreads();
+		if (!thread.active) continue;
+		for (uint32_t k = 0; k < count && begin + done + k < layout.steps; ++k) {
+			const uint64_t step = begin + done + k;
+			cell.each_letter([&](int i, uint32_t letter) { x[i] = increments[k * dim + letter]; });
+			cell.step(s, x);
+			if (out == nullptr || !rows.keeps(step)) continue;
+			T* const row = out + batch * rows.stride() + rows.offset(step) - rows.skip;
+			cell.w.each_owned([&](uint32_t i, uint64_t position) { row[position] = s[i]; });
+			if (rows.skip == 0 && thread.cell == 0) row[0] = T(1);
+		}
+	}
+	if (thread.active && out == nullptr) cell.w.each_owned([&](uint32_t i, uint64_t position) { ends.at(task, 0)[position - 1] = s[i]; });
 }
 
-template<typename T, bool SPAN_GRADS_ONLY>
-void launch_fast_bwd_spans_(
-	const EwInputs<T>& in, const Spans& spans, const T* tables,
-	const T* states, const T* derivs, const T* end_grads, T* span_grads,
-	T* path_out, T* table_grads, uint64_t offset, cudaStream_t stream
+// The gradients of the path and the tables if Final, given those of the states after the spans from outside of them, or
+// null for a single span. Otherwise only the gradients of the states before the spans from the rows in them.
+//
+// The sums over a warp need all lanes to take the same steps. So threads without a cell take the first one with a zero
+// gradient, and the last spans go through the last segment again in place of those past the end of the path.
+template<typename T, class Cell, bool Final>
+__global__ __launch_bounds__(128, sizeof(T) == 4 ? 4 : 2) void ew_fast_backward_ker(
+	EwInputs<T> in, Spans spans, const T* __restrict__ tables, const T* __restrict__ sig, const T* __restrict__ derivs,
+	SigRows<const T> end_grads, SigRows<T> start_grads, T* __restrict__ path_out, T* __restrict__ table_grads,
+	uint64_t offset, Teams teams, uint64_t first
 ) {
-	const EwLayout& l = in.layout;
-	const uint64_t tasks = spans.tasks(), width = in.rows.size - 1;
-	const auto eg_rows = one_row(end_grads, width, tasks);
-	const auto sg_rows = one_row(span_grads, width, tasks);
+	extern __shared__ double shared[];  // the increments of a chunk of segments and their gradients, for each span
+	const EwLayout& layout = in.layout;
+	const SignatureRows& rows = in.rows;
+	const TeamThread thread(teams, spans, first);
+	const bool active = thread.active;
+	const uint64_t task = thread.task, batch = spans.path(task), begin = spans.begin(task), path = offset + batch;
+	const uint32_t dim = static_cast<uint32_t>(layout.dimension), chunk = teams.chunk;
+	T* const increments = reinterpret_cast<T*>(shared) + thread.team * (Final ? 2 : 1) * chunk * dim;
+	T* const increment_grads = increments + chunk * dim;
 
-	if (l.block == 1) {
-		const bool pow2_dim = (l.dimension & (l.dimension - 1)) == 0;
-		dispatch_b1_tile_(l.dimension, in.degree, [&]<int N, int TC>(uint64_t P) {
-			const uint32_t c_tiles = static_cast<uint32_t>((l.dimension + TC - 1) / TC);
-			const uint32_t lanes = static_cast<uint32_t>(P * c_tiles);
-			const PackedGrid g = pack_small_tasks_(lanes, tasks, false, 32u);
-			const unsigned int num_warps = g.threads >> 5;
-			const bool use_warp_buf = (!SPAN_GRADS_ONLY) && pow2_dim && ((c_tiles & (c_tiles - 1)) == 0) && c_tiles <= 16 &&
-				((1 + num_warps) * l.dimension * sizeof(T) * 4 <= 24576);
-			const size_t per_step = (SPAN_GRADS_ONLY ? 1 : (use_warp_buf ? (1 + num_warps) : 2)) * l.dimension;
-			const uint32_t chunk = static_cast<uint32_t>(std::clamp<size_t>((24576 / sizeof(T)) / per_step, 1, 32));
-			for (uint64_t off = 0; off < tasks;) {
-				const auto batch = make_cuda_batch_grid_chunk(g.gx, tasks, off);
-				ew_b1_collapsed_bwd_ker<T, N, TC, SPAN_GRADS_ONLY><<<batch.grid, g.threads, chunk * per_step * sizeof(T), stream>>>(
-					in, spans, tables, states, derivs, eg_rows, sg_rows, path_out, table_grads,
-					offset, chunk, lanes, use_warp_buf, batch.offset, batch.size);
-				off += batch.size;
+	const uint64_t table = layout.table(batch, 0);
+	const T* const entries = table_block(tables, layout, table, 0);
+	Cell cell(thread.cell, entries, layout);
+	typename Cell::Coefficients c_grad{};
+	T grad[Cell::VALUES] = {};
+	if (active && end_grads.data != nullptr) cell.w.each_owned([&](uint32_t i, uint64_t position) { grad[i] = end_grads.at(task, 0)[position - 1]; });
+	sig += batch * rows.stride();
+	derivs += batch * rows.stride();
+	path_out += path * in.input.stride;
+
+	WarpSums<Cell::KEYS> sums;
+	if constexpr (Final) sums.init([&](int k) { return thread.team * dim + cell.key(k); });
+
+	for (uint64_t rest = spans.steps; rest > 0;) {
+		const uint32_t count = static_cast<uint32_t>(min(static_cast<uint64_t>(chunk), rest));
+		rest -= count;
+		thread.load(increments, in, path, begin + rest, count);
+		if constexpr (Final) thread.share(count * dim, [&](uint32_t i) { increment_grads[i] = T(0); });
+		__syncthreads();
+		for (uint32_t k = count; k-- > 0;) {
+			const uint64_t segment = begin + rest + k, step = min(segment, layout.steps - 1);
+			T s[Cell::VALUES] = {}, x[Cell::LETTERS] = {}, x_grad[Cell::LETTERS];
+			if (active && segment == step) {
+				const T* const row = derivs + rows.offset(step) - rows.skip;
+				cell.w.each_owned([&](uint32_t i, uint64_t position) { grad[i] += row[position]; });
 			}
+			if (Final && step > 0) {
+				const T* const row = sig + rows.offset(step - 1) - rows.skip;
+				cell.w.each_value([&](uint32_t i, uint64_t position) { s[i] = row[position]; });
+			}
+			cell.each_letter([&](int i, uint32_t letter) { x[i] = increments[k * dim + letter]; });
+			cell.pull(s, x, grad, x_grad, c_grad);
+			if constexpr (Final) {
+				sums.template reduce<Cell::LETTERS>(x_grad, [](int i) { return Cell::letter_key(i); });
+				cell.each_letter([&](int i, uint32_t letter) {
+					if (sums.sums[Cell::letter_key(i)].last) myAtomicAdd(increment_grads + k * dim + letter, x_grad[i]);
+				});
+			}
+		}
+		__syncthreads();
+		if constexpr (Final) {
+			thread.share(count * dim, [&](uint32_t i) {
+				if (!thread.exists || i % dim >= in.input.dimension) return;
+				T* const point = path_out + min(begin + rest + i / dim, layout.steps - 1) * in.input.dimension + i % dim;
+				myAtomicAdd(point + in.input.dimension, increment_grads[i]);
+				myAtomicAdd(point, -increment_grads[i]);
+			});
+			__syncthreads();
+		}
+	}
+
+	if constexpr (Final) {
+		T* const entry_grads = table_block(table_grads, layout, table, 0);
+		cell.pull_table(c_grad, entries, [&](T* values, uint32_t m) {
+			sums.template reduce<Cell::ENTRIES>(values, [](int i) { return Cell::entry_key(i); });
+			cell.each_entry(m, [&](int i, uint64_t at) { if (sums.sums[Cell::entry_key(i)].last) myAtomicAdd(entry_grads + at, values[i]); });
 		});
-		return;
 	}
-	const uint64_t nb = l.blocks(), words = nb * nb;
-	const bool pow2_nb = (nb >= 2) && ((nb & (nb - 1)) == 0);
-	const PackedGrid g = pack_small_tasks_(words, tasks, pow2_nb, 32u);
-	const size_t per_step = (SPAN_GRADS_ONLY ? 1 : 2) * g.tpb * l.dimension;
-	const uint32_t chunk = static_cast<uint32_t>(std::clamp<size_t>((24576 / sizeof(T)) / per_step, 1, 32));
-	for (uint64_t off = 0; off < g.groups;) {
-		const auto batch = make_cuda_batch_grid_chunk(g.gx, g.groups, off);
-		ew_b2_deg2_collapsed_bwd_ker<T, SPAN_GRADS_ONLY><<<batch.grid, g.threads, chunk * per_step * sizeof(T), stream>>>(
-			in, spans, tables, states, derivs, eg_rows, sg_rows, path_out, table_grads,
-			offset, chunk, words, g.lane_stride, g.tpb, batch.offset, tasks);
-		off += batch.size;
-	}
+	else if (active) cell.w.each_value([&](uint32_t i, uint64_t position) { myAtomicAdd(start_grads.at(task, 0) + position - 1, grad[i]); });
+}
+
+// Calls run<Cell>(cells per span).
+template<typename T, typename Run>
+void dispatch_cell(const EwInputs<T>& in, const Run& run) {
+	const uint64_t dim = in.layout.dimension;
+	if (in.layout.block == 2) return run.template operator()<PairCell<T>>(in.layout.blocks() * in.layout.blocks());
+	const int tile = tile_width(dim, in.degree);
+	const uint64_t cells = tile_count(dim, in.degree, tile);
+	auto with_degree = [&]<int N>() {
+		if (tile == 4) run.template operator()<TileCell<T, N, 4>>(cells);
+		else if (tile == 2) run.template operator()<TileCell<T, N, 2>>(cells);
+		else run.template operator()<TileCell<T, N, 1>>(cells);
+	};
+	if (in.degree == 2) with_degree.template operator()<2>();
+	else if (in.degree == 3) with_degree.template operator()<3>();
+	else with_degree.template operator()<4>();
+}
+
+// Calls launch<Cell>(first CUDA block, CUDA blocks, threads, bytes of shared memory, teams) with `arrays` arrays of increments.
+template<typename T, typename Launch>
+void launch_cells(const EwInputs<T>& in, const Spans& spans, int arrays, const Launch& launch) {
+	dispatch_cell(in, [&]<class Cell>(uint64_t cells) {
+		const unsigned int threads = static_cast<unsigned int>(std::clamp<uint64_t>((cells + 31) / 32 * 32, 32, 128));
+		// A warp can take several small spans.
+		const uint64_t stride = cells < 32 ? std::bit_ceil(cells) : (cells + threads - 1) / threads * threads;
+		const size_t segment = std::max<size_t>(threads / stride, 1) * arrays * in.layout.dimension * sizeof(T);
+		const Teams teams{ cells, stride, static_cast<uint32_t>(std::clamp<size_t>(FAST_CHUNK_BYTES / segment, 1, 32)) };
+		launch_blocks((checked_cuda_size_mul(spans.tasks(), stride, "CUDA ew_sig") + threads - 1) / threads, [&](uint64_t first, unsigned int grid) {
+			launch.template operator()<Cell>(first, grid, threads, teams.chunk * segment, teams);
+		});
+	});
 }
 
 }  // namespace
 
-namespace fast_fwd {
-
 template<typename T>
-void compute_fast_states(
-	const EwInputs<T>& in, const T* tables, T* out, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream
-) {
-	const Spans spans = in.spans(count);
-	Arena<T> arena{ scratch };
-	const SpanScan<T> scan(in, offset, spans, false, arena, stream);
-	if (spans.bits != 0) {
-		launch_fast_fwd_spans_<T>(in, spans, tables, nullptr, scan.span_signatures(), nullptr, offset, stream);
-		scan.join();
-		if (!in.rows.stream) {
-			scan.starts(out);
-			return;
-		}
-		scan.starts();
-	}
-	launch_fast_fwd_spans_<T>(in, spans, tables, scan.edges, nullptr, out, offset, stream);
-}
-
-template void compute_fast_states<float>(const EwInputs<float>&, const float*, float*, uint64_t, uint64_t, float*, cudaStream_t);
-template void compute_fast_states<double>(const EwInputs<double>&, const double*, double*, uint64_t, uint64_t, double*, cudaStream_t);
-
-}  // namespace fast_fwd
-
-namespace fast_bwd {
-
-template<typename T>
-void pull_fast_states(
-	const EwInputs<T>& in, const T* tables, const T* states, const T* derivs,
-	T* path_out, T* table_grads, uint64_t offset, uint64_t count, T* scratch, cudaStream_t stream
-) {
-	const Spans spans = in.spans(count);
+void run_fast(const EwInputs<T>& in, const Spans& spans, const T* tables, const T* starts, T* ends, T* out, uint64_t offset, cudaStream_t stream) {
 	const uint64_t width = in.rows.size - 1;
-	Arena<T> arena{ scratch };
-	const SpanScan<T> scan(in, offset, spans, true, arena, stream);
-	if (spans.bits != 0) {
-		launch_fast_fwd_spans_<T>(in, spans, tables, nullptr, scan.span_signatures(), nullptr, offset, stream);
-		scan.join();
-		fill_zero(scan.span_grads(), spans.tasks() * width, stream);
-		launch_fast_bwd_spans_<T, true>(in, spans, tables, states, derivs, nullptr, scan.span_grads(), nullptr, nullptr, offset, stream);
-		scan.ends(scan.edges);
-	}
-	launch_fast_bwd_spans_<T, false>(in, spans, tables, states, derivs, scan.edges, nullptr, path_out, table_grads, offset, stream);
+	launch_cells(in, spans, 1, [&]<class Cell>(uint64_t first, unsigned int grid, unsigned int threads, size_t bytes, const Teams& teams) {
+		ew_fast_forward_ker<T, Cell><<<grid, threads, bytes, stream>>>(in, spans, tables, one_row(starts, width, spans.tasks()),
+			one_row(ends, width, spans.tasks()), out, offset, teams, first);
+	});
 }
 
-template void pull_fast_states<float>(const EwInputs<float>&, const float*, const float*, const float*, float*, float*, uint64_t, uint64_t, float*, cudaStream_t);
-template void pull_fast_states<double>(const EwInputs<double>&, const double*, const double*, const double*, double*, double*, uint64_t, uint64_t, double*, cudaStream_t);
+template<typename T, bool Final>
+void pull_fast(
+	const EwInputs<T>& in, const Spans& spans, const T* tables, const T* sig, const T* derivs, const T* end_grads, T* start_grads,
+	T* path_out, T* table_grads, uint64_t offset, cudaStream_t stream
+) {
+	const uint64_t width = in.rows.size - 1;
+	launch_cells(in, spans, Final ? 2 : 1, [&]<class Cell>(uint64_t first, unsigned int grid, unsigned int threads, size_t bytes, const Teams& teams) {
+		ew_fast_backward_ker<T, Cell, Final><<<grid, threads, bytes, stream>>>(in, spans, tables, sig, derivs,
+			one_row(end_grads, width, spans.tasks()), one_row(start_grads, width, spans.tasks()), path_out, table_grads, offset, teams, first);
+	});
+}
 
-}  // namespace fast_bwd
+#define INSTANTIATE_EW_FAST(T) \
+	template void run_fast(const EwInputs<T>&, const Spans&, const T*, const T*, T*, T*, uint64_t, cudaStream_t); \
+	template void pull_fast<T, false>(const EwInputs<T>&, const Spans&, const T*, const T*, const T*, const T*, T*, T*, T*, uint64_t, cudaStream_t); \
+	template void pull_fast<T, true>(const EwInputs<T>&, const Spans&, const T*, const T*, const T*, const T*, T*, T*, T*, uint64_t, cudaStream_t);
+INSTANTIATE_EW_FAST(float)
+INSTANTIATE_EW_FAST(double)
+#undef INSTANTIATE_EW_FAST
 
 }  // namespace cuda_ew
