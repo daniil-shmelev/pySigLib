@@ -30,3 +30,9 @@ sig_join_backprop
 
 .. doxygengroup:: sig_join_backprop_functions
    :content-only:
+
+ew_sig
+-------
+
+.. doxygengroup:: ew_sig_functions
+   :content-only:

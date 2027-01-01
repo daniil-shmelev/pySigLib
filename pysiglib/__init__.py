@@ -26,6 +26,8 @@ from .basis.trees import (
 from .basis.sig_length import sig_length, log_sig_length
 from .sig.sig import sig_combine, sig
 from .sig.sig_backprop import sig_backprop, sig_combine_backprop
+from .sig.ew_sig import ew_sig, ew_log_sig
+from .sig.ew_sig_backprop import ew_sig_backprop
 from .sig.linear_sig import linear_sig
 from .log_sig.linear_log_sig import linear_log_sig, linear_log_sig_backprop
 from .branched.linear_branched_sig import linear_branched_sig, linear_branched_sig_backprop

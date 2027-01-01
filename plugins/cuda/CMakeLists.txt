@@ -89,6 +89,7 @@ set(_jax_ffi_cuda_enabled FALSE)
 if(PYSIGLIB_JAX_FFI AND JAXLIB_FOUND)
     add_library(pysiglib_jax_ffi_cuda SHARED
         "${PYSIGLIB_REPO_ROOT}/bindings/jax/signature.cc"
+        "${PYSIGLIB_REPO_ROOT}/bindings/jax/ew_signature.cc"
         "${PYSIGLIB_REPO_ROOT}/bindings/jax/log_sig.cc"
         "${PYSIGLIB_REPO_ROOT}/bindings/jax/kernels.cc"
         "${PYSIGLIB_REPO_ROOT}/bindings/jax/branched.cc"

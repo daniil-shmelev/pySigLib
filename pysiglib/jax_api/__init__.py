@@ -14,6 +14,7 @@
 # =========================================================================
 
 from ._sig import sig, sig_combine, transform_path, sig_join, linear_sig, sig_coef
+from ._ew_sig import ew_sig, ew_log_sig
 from ._log_sig import (
     sig_to_log_sig, logsig_to_sig, log_sig, log_sig_combine,
     log_sig_join, linear_log_sig,
@@ -88,6 +89,7 @@ __all__ = [
     "SYSTEM", "BUILT_WITH_CUDA", "BUILT_WITH_AVX", "BUILT_WITH_JAX_FFI",
     "branched_sig_score", "expected_branched_sig_score", "branched_sig_mmd",
     "sig", "sig_combine", "transform_path",
+    "ew_sig", "ew_log_sig",
     "sig_to_log_sig", "logsig_to_sig", "log_sig", "log_sig_combine",
     "sig_join", "log_sig_join", "linear_sig",
     "linear_log_sig", "linear_branched_sig", "linear_branched_log_sig",

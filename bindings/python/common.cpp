@@ -113,6 +113,8 @@ void init_cuda(const std::string& lib_path) {
     PYSIGLIB_LOAD_PAIR(transform_path_backprop)
     PYSIGLIB_LOAD_PAIR(signature)
     PYSIGLIB_LOAD_PAIR(sig_backprop)
+    PYSIGLIB_LOAD_PAIR(ew_sig)
+    PYSIGLIB_LOAD_PAIR(ew_sig_backprop)
     PYSIGLIB_LOAD_PAIR(sig_combine)
     PYSIGLIB_LOAD_PAIR(sig_combine_backprop)
     PYSIGLIB_LOAD_PAIR(linear_sig)

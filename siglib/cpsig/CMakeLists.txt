@@ -21,6 +21,7 @@ add_library(cpsig SHARED
     signature/cp_sig_coef.cpp
     kernels/cp_sig_kernel.cpp
     signature/cp_signature.cpp
+    signature/cp_ew_signature.cpp
     common/cp_utils.cpp
     signature/cp_sig_combine.cpp
     signature/cp_sig_join.cpp
@@ -125,6 +126,7 @@ set(_cpsig_kernels
     kernels/cp_sig_kernel_impl.cpp
     signature/cp_signature_impl.cpp
     signature/cp_signature_backprop_impl.cpp
+    signature/cp_ew_signature_impl.cpp
     prefix_suffix/cp_prefix_suffix_impl.cpp
 )
 if(NOT PYSIGLIB_AVX)

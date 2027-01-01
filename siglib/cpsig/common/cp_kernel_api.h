@@ -160,6 +160,12 @@ template<std::floating_point T>
 void sig_kernel_paths_backprop_(const T* path1, const T* path2, const T* derivs, T* grad1, T* grad2, uint64_t batch1, uint64_t batch2, bool is_gram, bool symmetric, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, int kernel_type, T kernel_param, int n_jobs);
 
 template<std::floating_point T>
+void ew_sig_(const T* path, const T* decay, const T* clock, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug, T end_time, bool scalar_term, bool stream, int n_jobs);
+
+template<std::floating_point T>
+void ew_sig_backprop_(const T* path, const T* decay, const T* clock, T* path_out, T* decay_out, T* clock_out, const T* sig_derivs, const T* sig, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, uint64_t block_size, bool batch_decay, bool batch_clock, uint64_t dyadic_order, bool time_aug, T end_time, bool scalar_term, bool stream, int n_jobs);
+
+template<std::floating_point T>
 void signature_(const T* path, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length, uint64_t degree, bool time_aug, bool lead_lag, T end_time, bool scalar_term, int n_jobs, const T* correction, uint64_t correction_len, uint64_t correction_batch_stride, uint64_t correction_segment_stride, int method, uint64_t ps_split, bool stream);
 
 template<std::floating_point T>

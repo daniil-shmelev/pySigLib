@@ -33,6 +33,7 @@ from ..kernels.static_kernels import (
     RationalQuadraticKernel,
 )
 from ._sig import sig, sig_combine, sig_coef, transform_path, linear_sig, sig_join
+from ._ew_sig import ew_sig, ew_log_sig
 from ._log_sig import (
     sig_to_log_sig, log_sig, log_sig_combine, logsig_to_sig,
     log_sig_join, linear_log_sig,

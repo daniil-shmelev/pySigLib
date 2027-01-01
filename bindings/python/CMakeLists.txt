@@ -19,6 +19,7 @@ nanobind_add_module(_pysiglib
     module.cpp
     common.cpp
     signature.cpp
+    ew_signature.cpp
     log_sig.cpp
     branched.cpp
     kernels.cpp

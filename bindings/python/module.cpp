@@ -25,6 +25,7 @@ NB_MODULE(_pysiglib, m) {
     });
 
     pysiglib_nb::bind_signature(m);
+    pysiglib_nb::bind_ew_signature(m);
     pysiglib_nb::bind_log_sig(m);
     pysiglib_nb::bind_branched(m);
     pysiglib_nb::bind_kernels(m);

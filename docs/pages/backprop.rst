@@ -17,6 +17,7 @@ PyTorch and JAX integrations and available for direct use in custom gradient pip
 
    backprop/transform_path_backprop
    backprop/sig_backprop
+   backprop/ew_sig_backprop
    backprop/sig_combine_backprop
    backprop/sig_join_backprop
    backprop/sig_coef_backprop

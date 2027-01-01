@@ -1,6 +1,7 @@
 # plugins/cuda builds the same sources with PYSIGLIB_JAX_WITH_CUDA.
 add_library(pysiglib_jax_ffi_cpu SHARED
     signature.cc
+    ew_signature.cc
     log_sig.cc
     kernels.cc
     branched.cc
