@@ -102,17 +102,6 @@ def check_kernel_input(arr, name, path, shape, *, check_size_only=False):
         raise ValueError(f"{name} must have shape {shape}, got {tuple(arr.shape)}")
     return ensure_contiguous_storage(arr)
 
-def displacement_to_path(displacement, dimension):
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type_multiple(displacement, "displacement", (np.ndarray, torch.Tensor))
-    check_dtype(displacement, "displacement")
-    if displacement.ndim < 1 or displacement.shape[-1] != dimension:
-        raise ValueError("displacement must have shape (..., dimension)")
-    if isinstance(displacement, torch.Tensor):
-        return torch.stack([torch.zeros_like(displacement), displacement], dim=-2)
-    return np.stack([np.zeros_like(displacement), displacement], axis=-2)
-
 def _infer_correction_degree(dimension, degree, length):
     if length == 0:
         return 1
@@ -169,10 +158,6 @@ def parse_dyadic_order(dyadic_order):
 
 def dyadic_grid_length(path_length, dyadic_order):
     return ((path_length - 1) * (1 << dyadic_order)) + 1
-
-def check_log_sig_method(method):
-    if method < 0 or method > 3:
-        raise ValueError("method must be one of 0, 1, 2 or 3. Got " + str(method) + " instead.")
 
 def check_word(word, max_val, word_name):
     if type(word) is not tuple and not isinstance(word, tuple):

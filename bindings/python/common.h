@@ -146,9 +146,6 @@ struct CudaApi {
     PYSIGLIB_DECL_CUDA_PAIR(ew_sig_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(sig_combine)
     PYSIGLIB_DECL_CUDA_PAIR(sig_combine_backprop)
-    PYSIGLIB_DECL_CUDA_PAIR(linear_sig)
-    PYSIGLIB_DECL_CUDA_PAIR(sig_join)
-    PYSIGLIB_DECL_CUDA_PAIR(sig_join_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(sig_coef)
     PYSIGLIB_DECL_CUDA_PAIR(sig_coef_backprop)
 
@@ -160,8 +157,6 @@ struct CudaApi {
     PYSIGLIB_DECL_CUDA_PAIR(log_sig_from_path_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(logsig_to_sig)
     PYSIGLIB_DECL_CUDA_PAIR(logsig_to_sig_backprop)
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_join)
-    PYSIGLIB_DECL_CUDA_PAIR(log_sig_join_backprop)
 
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig)
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_backprop)
@@ -171,8 +166,8 @@ struct CudaApi {
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_to_log_sig_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_from_path)
     PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_from_path_backprop)
-    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_join)
-    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_join_backprop)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_combine)
+    PYSIGLIB_DECL_CUDA_PAIR(branched_log_sig_combine_backprop)
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_coef)
     PYSIGLIB_DECL_CUDA_PAIR(branched_sig_coef_backprop)
 
@@ -246,6 +241,7 @@ int parse_method(nb::handle method_obj, bool allow_auto);
 
 std::string format_native_error(int err_code, DeviceKind device);
 void throw_native_error(const char* fn_name, int err_code, DeviceKind device);
+void throw_not_implemented(const char* msg);
 void warn_if_non_finite(const ArrayView& out_view, const char* message);
 
 struct CudaStreamGuard {

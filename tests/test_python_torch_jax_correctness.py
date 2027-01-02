@@ -39,21 +39,15 @@ def test_non_sig_inputs_reject_plus_one_width():
     pysiglib.prepare_log_sig(d, deg, method=3)
     ls_len = pysiglib.log_sig_length(d, deg)
 
-    with pytest.raises(ValueError):
-        pysiglib.linear_sig(np.zeros((d + 1,), dtype=np.float64), d, deg)
-
-    sig = pysiglib.sig(np.zeros((4, d), dtype=np.float64), deg)
-    with pytest.raises(ValueError):
-        pysiglib.sig_join(sig, np.zeros((d + 1,), dtype=np.float64), d, deg)
-
     ls = np.zeros((ls_len,), dtype=np.float64)
     ls_plus1 = np.zeros((ls_len + 1,), dtype=np.float64)
     with pytest.raises(ValueError):
         pysiglib.log_sig_combine(ls_plus1, ls_plus1, d, deg)
     with pytest.raises(ValueError):
-        pysiglib.log_sig_join(ls_plus1, np.zeros((d,), dtype=np.float64), d, deg)
+        pysiglib.log_sig_combine(ls, ls_plus1, d, deg)
+    bls_plus1 = np.zeros((pysiglib.branched_log_sig_length(d, deg, planar=True) + 1,), dtype=np.float64)
     with pytest.raises(ValueError):
-        pysiglib.log_sig_join(ls, np.zeros((d + 1,), dtype=np.float64), d, deg)
+        pysiglib.branched_log_sig_combine(bls_plus1, bls_plus1, d, deg)
     with pytest.raises(ValueError):
         pysiglib.logsig_to_sig(ls_plus1, d, deg, method=2)
 
@@ -396,7 +390,6 @@ def test_torch_api_preserves_numpy_outputs():
 
     x = rng.normal(scale=0.3, size=(3, 5, d))
     y = rng.normal(scale=0.3, size=(3, 5, d))
-    disp = rng.normal(scale=0.3, size=(3, d))
 
     s1 = torch_api.sig(x, deg)
     s2 = torch_api.sig(y, deg)
@@ -432,19 +425,6 @@ def test_torch_api_preserves_numpy_outputs():
     s_rec = torch_api.logsig_to_sig(ls, d, deg, method=2)
     assert isinstance(s_rec, np.ndarray)
     check_close(s_rec, pysiglib.logsig_to_sig(ls, d, deg, method=2))
-
-    lin_s = torch_api.linear_sig(disp, d, deg)
-    assert isinstance(lin_s, np.ndarray)
-    check_close(lin_s, pysiglib.linear_sig(disp, d, deg))
-
-    for prepend in (False, True):
-        sj = torch_api.sig_join(s1, disp, d, deg, prepend=prepend)
-        assert isinstance(sj, np.ndarray)
-        check_close(sj, pysiglib.sig_join(s1, disp, d, deg, prepend=prepend))
-
-    lsj = torch_api.log_sig_join(ls, disp, d, deg)
-    assert isinstance(lsj, np.ndarray)
-    check_close(lsj, pysiglib.log_sig_join(ls, disp, d, deg))
 
     sk = torch_api.sig_kernel(x, y, dyadic_order=0)
     assert isinstance(sk, np.ndarray)
@@ -487,6 +467,10 @@ def test_torch_api_preserves_numpy_outputs():
     assert isinstance(bls3, np.ndarray)
     check_close(bls3, pysiglib.branched_log_sig(x, deg, planar=True, method=3))
 
+    blsc = torch_api.branched_log_sig_combine(bls3, bls3[::-1], d, deg)
+    assert isinstance(blsc, np.ndarray)
+    check_close(blsc, pysiglib.branched_log_sig_combine(bls3, bls3[::-1], d, deg))
+
     bsk = torch_api.branched_sig_kernel(x, y, depth=2, dyadic_order=0)
     assert isinstance(bsk, np.ndarray)
     check_close(bsk, pysiglib.branched_sig_kernel(x, y, depth=2, dyadic_order=0))
@@ -511,9 +495,11 @@ def test_torch_api_preserves_numpy_outputs():
     with pytest.raises(ValueError):
         torch_api.sig_combine(torch.tensor(s1), s2, d, deg)
     with pytest.raises(ValueError):
-        torch_api.sig_join(torch.tensor(s1), disp, d, deg)
+        torch_api.log_sig_combine(torch.tensor(ls), ls2, d, deg)
     with pytest.raises(ValueError):
-        torch_api.branched_sig_join(torch.tensor(bs1), disp, d, deg)
+        torch_api.branched_sig_combine(torch.tensor(bs1), bs2, d, deg)
+    with pytest.raises(ValueError):
+        torch_api.branched_log_sig_combine(torch.tensor(bls3), bls3, d, deg)
 
 
 # =========================================================================
@@ -664,7 +650,6 @@ def test_torch_api_second_order_autograd_raises_not_implemented():
     rng = np.random.default_rng(61)
     x = torch.tensor(rng.normal(scale=0.3, size=(2, 4, d)), dtype=torch.float64, requires_grad=True)
     y = torch.tensor(rng.normal(scale=0.3, size=(2, 4, d)), dtype=torch.float64, requires_grad=True)
-    disp = torch.tensor(rng.normal(scale=0.3, size=(2, d)), dtype=torch.float64, requires_grad=True)
     s = pysiglib.sig(x.detach(), deg).requires_grad_(True)
     ls = pysiglib.log_sig(x.detach(), deg, method=2).requires_grad_(True)
     bs = pysiglib.branched_sig(x.detach(), deg).requires_grad_(True)
@@ -675,18 +660,16 @@ def test_torch_api_second_order_autograd_raises_not_implemented():
         (lambda: torch_api.sig_combine(s, s, d, deg).sum(), s),
         (lambda: torch_api.sig_coef(x, [(0,), (0, 1)]).sum(), x),
         (lambda: torch_api.transform_path(x, time_aug=True).sum(), x),
-        (lambda: torch_api.sig_join(s, disp, d, deg).sum(), s),
         (lambda: torch_api.sig_to_log_sig(s, d, deg, method=2).sum(), s),
         (lambda: torch_api.log_sig(x, deg, method=3).sum(), x),
         (lambda: torch_api.log_sig_combine(ls, ls, d, deg).sum(), ls),
         (lambda: torch_api.logsig_to_sig(ls, d, deg, method=2).sum(), ls),
-        (lambda: torch_api.log_sig_join(ls, disp, d, deg).sum(), ls),
         (lambda: torch_api.branched_sig(x, deg).sum(), x),
         (lambda: torch_api.branched_sig_combine(bs, bs, d, deg).sum(), bs),
         (lambda: torch_api.branched_sig_coef(x, trees).sum(), x),
         (lambda: torch_api.branched_sig_to_log_sig(bs, d, deg, method=0).sum(), bs),
         (lambda: torch_api.branched_log_sig(x, deg, planar=True, method=3).sum(), x),
-        (lambda: torch_api.branched_log_sig_join(bls, disp, d, deg).sum(), bls),
+        (lambda: torch_api.branched_log_sig_combine(bls, bls, d, deg).sum(), bls),
         (lambda: torch_api.sig_kernel(x, y, dyadic_order=0).sum(), x),
         (lambda: torch_api.sig_kernel_gram(x, y, dyadic_order=0).sum(), x),
         (lambda: torch_api.branched_sig_kernel(x, y, depth=2, dyadic_order=0).sum(), x),

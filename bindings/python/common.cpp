@@ -117,9 +117,6 @@ void init_cuda(const std::string& lib_path) {
     PYSIGLIB_LOAD_PAIR(ew_sig_backprop)
     PYSIGLIB_LOAD_PAIR(sig_combine)
     PYSIGLIB_LOAD_PAIR(sig_combine_backprop)
-    PYSIGLIB_LOAD_PAIR(linear_sig)
-    PYSIGLIB_LOAD_PAIR(sig_join)
-    PYSIGLIB_LOAD_PAIR(sig_join_backprop)
     PYSIGLIB_LOAD_PAIR(sig_coef)
     PYSIGLIB_LOAD_PAIR(sig_coef_backprop)
 
@@ -131,8 +128,6 @@ void init_cuda(const std::string& lib_path) {
     PYSIGLIB_LOAD_PAIR(log_sig_from_path_backprop)
     PYSIGLIB_LOAD_PAIR(logsig_to_sig)
     PYSIGLIB_LOAD_PAIR(logsig_to_sig_backprop)
-    PYSIGLIB_LOAD_PAIR(log_sig_join)
-    PYSIGLIB_LOAD_PAIR(log_sig_join_backprop)
 
     PYSIGLIB_LOAD_PAIR(branched_sig)
     PYSIGLIB_LOAD_PAIR(branched_sig_backprop)
@@ -142,8 +137,8 @@ void init_cuda(const std::string& lib_path) {
     PYSIGLIB_LOAD_PAIR(branched_sig_to_log_sig_backprop)
     PYSIGLIB_LOAD_PAIR(branched_log_sig_from_path)
     PYSIGLIB_LOAD_PAIR(branched_log_sig_from_path_backprop)
-    PYSIGLIB_LOAD_PAIR(branched_log_sig_join)
-    PYSIGLIB_LOAD_PAIR(branched_log_sig_join_backprop)
+    PYSIGLIB_LOAD_PAIR(branched_log_sig_combine)
+    PYSIGLIB_LOAD_PAIR(branched_log_sig_combine_backprop)
     PYSIGLIB_LOAD_PAIR(branched_sig_coef)
     PYSIGLIB_LOAD_PAIR(branched_sig_coef_backprop)
 
@@ -603,6 +598,11 @@ std::string format_native_error(int err_code, DeviceKind device) {
 
 void throw_native_error(const char* fn_name, int err_code, DeviceKind device) {
     throw std::runtime_error(std::string("Error in ") + fn_name + ": " + format_native_error(err_code, device));
+}
+
+void throw_not_implemented(const char* msg) {
+    PyErr_SetString(PyExc_NotImplementedError, msg);
+    throw nb::python_error();
 }
 
 void warn_if_non_finite(const ArrayView& out_view, const char* message) {

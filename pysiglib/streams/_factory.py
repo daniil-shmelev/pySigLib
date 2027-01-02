@@ -30,10 +30,8 @@ from ._window import (
 def _make_backend_streams(
     *,
     sig,
-    sig_join,
     sig_combine,
     log_sig,
-    log_sig_join,
     log_sig_combine,
     branched_sig,
     branched_sig_combine,
@@ -50,7 +48,7 @@ def _make_backend_streams(
                      method="auto", ps_split=None, n_jobs: int = 1):
             super().__init__(dimension, degree, scalar_term=scalar_term, n_jobs=n_jobs,
                              method=method, ps_split=ps_split,
-                             _sig_join=sig_join, _sig_combine=sig_combine, _sig=sig)
+                             _sig_combine=sig_combine, _sig=sig)
 
     class LogSigStream(_LogSigStream):
         __doc__ = _LogSigStream.__doc__
@@ -59,8 +57,7 @@ def _make_backend_streams(
                      sig_method="auto", ps_split=None, n_jobs: int = 1):
             super().__init__(dimension, degree, method=method, n_jobs=n_jobs,
                              sig_method=sig_method, ps_split=ps_split,
-                             _log_sig_join=log_sig_join, _log_sig_combine=log_sig_combine,
-                             _log_sig=log_sig)
+                             _log_sig_combine=log_sig_combine, _log_sig=log_sig)
 
     class SigWindowStream(_SigWindowStream):
         __doc__ = _SigWindowStream.__doc__

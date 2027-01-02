@@ -281,48 +281,6 @@ static void BM_sig_combine_backprop(benchmark::State& state) {
 BENCHMARK(BM_sig_combine_backprop)->Unit(benchmark::kMicrosecond);
 
 // =========================================================================
-// Linear sig / sig_join / sig_join_backprop
-// =========================================================================
-
-static void BM_linear_sig(benchmark::State& state) {
-    const uint64_t slen = ::sig_length(4, 5);
-    auto displacement = random_data(16 * 4, 1);
-    std::vector<double> out(16 * slen);
-    for (auto _ : state) {
-        ::linear_sig_d(displacement.data(), out.data(), 16, 4, 5);
-        benchmark::DoNotOptimize(out.data());
-    }
-}
-BENCHMARK(BM_linear_sig)->Unit(benchmark::kMicrosecond);
-
-static void BM_sig_join(benchmark::State& state) {
-    const uint64_t slen = ::sig_length(4, 5);
-    auto sig = random_data(8 * slen, 1);
-    auto displacement = random_data(8 * 4, 2);
-    std::vector<double> out(8 * slen);
-    for (auto _ : state) {
-        ::sig_join_d(sig.data(), displacement.data(), out.data(), 8, 4, 5);
-        benchmark::DoNotOptimize(out.data());
-    }
-}
-BENCHMARK(BM_sig_join)->Unit(benchmark::kMicrosecond);
-
-static void BM_sig_join_backprop(benchmark::State& state) {
-    const uint64_t slen = ::sig_length(4, 5);
-    auto sig = random_data(8 * slen, 1);
-    auto displacement = random_data(8 * 4, 2);
-    auto d_out_data = random_data(8 * slen, 3);
-    std::vector<double> d_sig(8 * slen);
-    std::vector<double> d_disp(8 * 4);
-    for (auto _ : state) {
-        ::sig_join_backprop_d(d_out_data.data(), d_sig.data(), d_disp.data(),
-                              sig.data(), displacement.data(), 8, 4, 5);
-        benchmark::DoNotOptimize(d_sig.data());
-    }
-}
-BENCHMARK(BM_sig_join_backprop)->Unit(benchmark::kMicrosecond);
-
-// =========================================================================
 // Sig coef / backprop
 // =========================================================================
 
@@ -624,6 +582,19 @@ static void BM_log_sig_combine(benchmark::State& state) {
 }
 BENCHMARK(BM_log_sig_combine)->Unit(benchmark::kMicrosecond);
 
+static void BM_branched_log_sig_combine(benchmark::State& state) {
+    const uint64_t ls_len = ::branched_log_sig_length(3, 4, true);
+    auto ls1 = random_data(64 * ls_len, 1);
+    auto ls2 = random_data(64 * ls_len, 2);
+    std::vector<double> out(64 * ls_len);
+    check(::prepare_branched_log_sig(3, 4, 3, true, false), "prepare_branched_log_sig");
+    for (auto _ : state) {
+        ::branched_log_sig_combine_d(ls1.data(), ls2.data(), out.data(), 64, 3, 4);
+        benchmark::DoNotOptimize(out.data());
+    }
+}
+BENCHMARK(BM_branched_log_sig_combine)->Unit(benchmark::kMicrosecond);
+
 static void BM_log_sig_combine_backprop(benchmark::State& state) {
     const uint64_t ls_len = ::log_sig_length(3, 5);
     auto ls1 = random_data(64 * ls_len, 1);
@@ -640,40 +611,6 @@ static void BM_log_sig_combine_backprop(benchmark::State& state) {
     }
 }
 BENCHMARK(BM_log_sig_combine_backprop)->Unit(benchmark::kMicrosecond);
-
-// =========================================================================
-// Log sig join / backprop
-// =========================================================================
-
-static void BM_log_sig_join(benchmark::State& state) {
-    const uint64_t ls_len = ::log_sig_length(3, 5);
-    auto log_sig = random_data(64 * ls_len, 1);
-    auto displacement = random_data(64 * 3, 2);
-    std::vector<double> out(64 * ls_len);
-    check(::prepare_log_sig(3, 5, 3, false), "prepare_log_sig");
-    for (auto _ : state) {
-        ::log_sig_join_d(log_sig.data(), displacement.data(), out.data(), 64, 3, 5);
-        benchmark::DoNotOptimize(out.data());
-    }
-}
-BENCHMARK(BM_log_sig_join)->Unit(benchmark::kMicrosecond);
-
-static void BM_log_sig_join_backprop(benchmark::State& state) {
-    const uint64_t ls_len = ::log_sig_length(3, 5);
-    auto log_sig = random_data(64 * ls_len, 1);
-    auto displacement = random_data(64 * 3, 2);
-    auto d_out_data = random_data(64 * ls_len, 3);
-    std::vector<double> d_ls(64 * ls_len);
-    std::vector<double> d_disp(64 * 3);
-    check(::prepare_log_sig(3, 5, 3, false), "prepare_log_sig");
-    for (auto _ : state) {
-        ::log_sig_join_backprop_d(d_out_data.data(), d_ls.data(),
-                                  d_disp.data(), log_sig.data(),
-                                  displacement.data(), 64, 3, 5);
-        benchmark::DoNotOptimize(d_ls.data());
-    }
-}
-BENCHMARK(BM_log_sig_join_backprop)->Unit(benchmark::kMicrosecond);
 
 // =========================================================================
 // Sig kernel / backprop

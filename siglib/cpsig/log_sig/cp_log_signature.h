@@ -248,7 +248,12 @@ void log_sig_combine_(
 		return;
 	}
 
-	batch_bch_combine_(log_sig1, log_sig2, out, batch_size, cache.general_schedule, m, n_jobs);
+	// A linear segment has a log signature that is zero above level 1, and needs far fewer products.
+	bool linear = true;
+	for (uint64_t i = 0; linear && i < batch_size; ++i)
+		linear = std::all_of(log_sig2 + i * m + dimension, log_sig2 + (i + 1) * m, [](T x) { return x == T(0); });
+	batch_bch_combine_(log_sig1, log_sig2, out, batch_size,
+		linear ? cache.linear_schedule : cache.general_schedule, n_jobs);
 }
 
 // Reduce arbitrary log-signature sequences; the same schedule computes prefixes.
@@ -272,65 +277,6 @@ void log_sig_reduce_(const T* inputs, T* out, uint64_t batch, uint64_t length,
 	};
 	if (n_jobs == 1 || batch < 2) work(0, batch);
 	else spawn_batch_threads(batch, n_jobs, work);
-}
-
-// ========================================================================
-// log_sig_join_: extend a log-signature by a displacement via BCH
-// ========================================================================
-
-template<std::floating_point T>
-void log_sig_join_(
-	const T* log_sig, const T* displacement, T* out,
-	uint64_t batch_size, uint64_t dimension, uint64_t degree,
-	int n_jobs = 1
-) {
-	if (dimension == 0) throw std::invalid_argument("log_sig_join received dimension 0");
-	if (degree == 0) throw std::invalid_argument("log_sig_join received degree 0");
-
-	const auto cache_ptr = get_bch_cache(dimension, degree);
-	const BchCache& cache = *cache_ptr;
-	uint64_t m = cache.m;
-
-	if (degree < 2) {
-		for (uint64_t b = 0; b < batch_size; ++b) {
-			std::memcpy(out + b * m, log_sig + b * m, m * sizeof(T));
-			for (uint64_t i = 0; i < dimension; ++i)
-				out[b * m + i] += displacement[b * dimension + i];
-		}
-		return;
-	}
-
-	batch_bch_combine_(log_sig, displacement, out, batch_size, cache.linear_schedule, dimension, n_jobs);
-}
-
-// ========================================================================
-// log_sig_join_backprop_: backward pass through log_sig_join
-// ========================================================================
-
-template<std::floating_point T>
-void log_sig_join_backprop_(
-	const T* d_out, T* d_logsig, T* d_displacement,
-	const T* log_sig, const T* displacement,
-	uint64_t batch_size, uint64_t dimension, uint64_t degree,
-	int n_jobs = 1
-) {
-	if (dimension == 0) throw std::invalid_argument("log_sig_join_backprop received dimension 0");
-	if (degree == 0) throw std::invalid_argument("log_sig_join_backprop received degree 0");
-
-	const auto cache_ptr = get_bch_cache(dimension, degree);
-	const BchCache& cache = *cache_ptr;
-	uint64_t m = cache.m;
-
-	if (degree < 2) {
-		for (uint64_t b = 0; b < batch_size; ++b) {
-			std::memcpy(d_logsig + b * m, d_out + b * m, m * sizeof(T));
-			std::memcpy(d_displacement + b * dimension, d_out + b * m, dimension * sizeof(T));
-		}
-		return;
-	}
-
-	batch_bch_backprop_(d_out, d_logsig, d_displacement, log_sig, displacement,
-		batch_size, cache.linear_schedule, dimension, n_jobs);
 }
 
 // ========================================================================
@@ -471,7 +417,7 @@ void log_sig_combine_backprop_(
 	}
 
 	batch_bch_backprop_(d_out, d_ls1, d_ls2, ls1, ls2,
-		batch_size, cache.general_schedule, m, n_jobs);
+		batch_size, cache.general_schedule, n_jobs);
 }
 
 }  // namespace HWY_NAMESPACE

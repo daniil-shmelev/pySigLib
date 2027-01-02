@@ -29,6 +29,7 @@ from ..branched.branched_sig_coef import (
     prepare_branched_sig_coef,
     _branched_coef_data,
 )
+from ..branched.branched_log_sig_combine import branched_log_sig_combine as branched_log_sig_combine_forward
 from ..branched.branched_log_sig import (
     _resolve_branched_log_sig_method,
     branched_log_sig as branched_log_sig_forward,
@@ -36,13 +37,7 @@ from ..branched.branched_log_sig import (
     branched_sig_to_log_sig as branched_sig_to_log_sig_forward,
     prepare_branched_log_sig,
 )
-from ..branched.linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
-from ..branched.linear_branched_log_sig import linear_branched_log_sig as linear_branched_log_sig_forward
-from ..branched.branched_sig_join import branched_sig_join as branched_sig_join_forward, _branched_join_scalar_term
-from ..branched.branched_log_sig_join import (
-    branched_log_sig_join as branched_log_sig_join_forward,
-)
-from .._core.param_checks import check_type, displacement_to_path
+from .._core.param_checks import check_type
 from ._common import _has_non_empty_correction, _reject_forward_ad, _select_op
 from ._ops import _branched as ops
 from ._sig import transform_path
@@ -191,50 +186,20 @@ def branched_log_sig(
 branched_log_sig.__doc__ = branched_log_sig_forward.__doc__
 
 
-def linear_branched_sig(displacement, dimension: int, degree: int, *,
-                        planar: bool = False, scalar_term: bool = False, n_jobs: int = 1):
-    if not isinstance(displacement, torch.Tensor):
-        return linear_branched_sig_forward(displacement, dimension, degree, planar=planar, scalar_term=scalar_term, n_jobs=n_jobs)
-    path = displacement_to_path(displacement, dimension)
-    return branched_sig(path, degree, planar=planar, scalar_term=scalar_term, n_jobs=n_jobs)
+def branched_log_sig_combine(
+        blogsig1: Union[np.ndarray, torch.Tensor],
+        blogsig2: Union[np.ndarray, torch.Tensor],
+        dimension: int,
+        degree: int,
+        *,
+        n_jobs: int = 1,
+) -> Union[np.ndarray, torch.Tensor]:
+    if not isinstance(blogsig1, torch.Tensor) or not isinstance(blogsig2, torch.Tensor):
+        return branched_log_sig_combine_forward(
+            blogsig1, blogsig2, dimension, degree, n_jobs=n_jobs)
+    _reject_forward_ad("branched_log_sig_combine")
+    op = _select_op(ops.branched_log_sig_combine_op, ops.EagerBranchedLogSigCombine, blogsig1, blogsig2)
+    return op(blogsig1, blogsig2, dimension, degree, n_jobs)
 
 
-linear_branched_sig.__doc__ = linear_branched_sig_forward.__doc__
-
-
-def linear_branched_log_sig(displacement, dimension: int, degree: int, *,
-                            planar: bool = False, scalar_term: bool = False,
-                            method: Optional[int] = None, n_jobs: int = 1):
-    if not isinstance(displacement, torch.Tensor):
-        return linear_branched_log_sig_forward(displacement, dimension, degree, planar=planar, scalar_term=scalar_term, method=method, n_jobs=n_jobs)
-    path = displacement_to_path(displacement, dimension)
-    return branched_log_sig(path, degree, planar=planar, scalar_term=scalar_term, method=method, n_jobs=n_jobs)
-
-
-linear_branched_log_sig.__doc__ = linear_branched_log_sig_forward.__doc__
-
-
-def branched_sig_join(bsig, displacement, dimension: int, degree: int, *,
-                      planar: bool = False, prepend: bool = False, n_jobs: int = 1):
-    if not isinstance(bsig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
-        return branched_sig_join_forward(bsig, displacement, dimension, degree, planar=planar, prepend=prepend, n_jobs=n_jobs)
-    check_type(prepend, "prepend", bool)
-    scalar_term = _branched_join_scalar_term(bsig, displacement, dimension, degree, planar)
-    segment = linear_branched_sig(displacement, dimension, degree, planar=planar, scalar_term=scalar_term, n_jobs=n_jobs)
-    left, right = (segment, bsig) if prepend else (bsig, segment)
-    return branched_sig_combine(left, right, dimension, degree, planar=planar, n_jobs=n_jobs)
-
-
-branched_sig_join.__doc__ = branched_sig_join_forward.__doc__
-
-
-def branched_log_sig_join(blogsig, displacement, dimension: int, degree: int, *,
-                          prepend: bool = False, n_jobs: int = 1):
-    if not isinstance(blogsig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
-        return branched_log_sig_join_forward(blogsig, displacement, dimension, degree, prepend=prepend, n_jobs=n_jobs)
-    _reject_forward_ad("branched_log_sig_join")
-    op = _select_op(ops.branched_log_sig_join_op, ops.EagerBranchedLogSigJoin, blogsig, displacement)
-    return op(blogsig, displacement, dimension, degree, prepend, n_jobs)
-
-
-branched_log_sig_join.__doc__ = branched_log_sig_join_forward.__doc__
+branched_log_sig_combine.__doc__ = branched_log_sig_combine_forward.__doc__

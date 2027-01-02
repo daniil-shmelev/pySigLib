@@ -20,7 +20,6 @@
 #include "signature/cu_signature.h"
 #include "signature_method.h"
 #include "path_validation.h"
-#include "signature/cu_sig_combine.h"
 #include "common/cu_atomic.h"
 #include "common/cu_path_transforms.h"
 

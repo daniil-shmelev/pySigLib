@@ -29,8 +29,6 @@ struct BranchedCpuFns<float> {
     static constexpr auto bsig_backprop = branched_sig_backprop_f;
     static constexpr auto bsig_coef = branched_sig_coef_f;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_f;
-    static constexpr auto blogsig_join = branched_log_sig_join_f;
-    static constexpr auto blogsig_join_backprop = branched_log_sig_join_backprop_f;
     static constexpr auto bsig_combine = branched_sig_combine_f;
     static constexpr auto bsig_combine_backprop = branched_sig_combine_backprop_f;
     static constexpr auto bsig_to_log_sig = branched_sig_to_log_sig_f;
@@ -45,8 +43,6 @@ struct BranchedCpuFns<double> {
     static constexpr auto bsig_backprop = branched_sig_backprop_d;
     static constexpr auto bsig_coef = branched_sig_coef_d;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_d;
-    static constexpr auto blogsig_join = branched_log_sig_join_d;
-    static constexpr auto blogsig_join_backprop = branched_log_sig_join_backprop_d;
     static constexpr auto bsig_combine = branched_sig_combine_d;
     static constexpr auto bsig_combine_backprop = branched_sig_combine_backprop_d;
     static constexpr auto bsig_to_log_sig = branched_sig_to_log_sig_d;
@@ -66,8 +62,6 @@ struct BranchedCudaFns<float> {
     static constexpr auto bsig_backprop = branched_sig_backprop_cuda_f;
     static constexpr auto bsig_coef = branched_sig_coef_cuda_f;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_cuda_f;
-    static constexpr auto blogsig_join = branched_log_sig_join_cuda_f;
-    static constexpr auto blogsig_join_backprop = branched_log_sig_join_backprop_cuda_f;
     static constexpr auto bsig_combine = branched_sig_combine_cuda_f;
     static constexpr auto bsig_combine_backprop = branched_sig_combine_backprop_cuda_f;
     static constexpr auto bsig_to_log_sig = branched_sig_to_log_sig_cuda_f;
@@ -82,8 +76,6 @@ struct BranchedCudaFns<double> {
     static constexpr auto bsig_backprop = branched_sig_backprop_cuda_d;
     static constexpr auto bsig_coef = branched_sig_coef_cuda_d;
     static constexpr auto bsig_coef_backprop = branched_sig_coef_backprop_cuda_d;
-    static constexpr auto blogsig_join = branched_log_sig_join_cuda_d;
-    static constexpr auto blogsig_join_backprop = branched_log_sig_join_backprop_cuda_d;
     static constexpr auto bsig_combine = branched_sig_combine_cuda_d;
     static constexpr auto bsig_combine_backprop = branched_sig_combine_backprop_cuda_d;
     static constexpr auto bsig_to_log_sig = branched_sig_to_log_sig_cuda_d;
@@ -365,110 +357,6 @@ ffi::Error BranchedSigCoefBackpropImpl(
                 corr_spec.batch_stride, corr_spec.segment_stride
             );
             return err_code ? NativeCallErrorCpu("branched_sig_coef_backprop", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CPU FFI support is not enabled");
-#endif
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------
-// branched_log_sig_join
-// ---------------------------------------------------------------------------
-
-template <bool Cuda>
-ffi::Error BranchedLogSigJoinImpl(
-    [[maybe_unused]] void* stream,
-    std::int64_t dimension,
-    std::int64_t max_nodes,
-    [[maybe_unused]] std::int64_t n_jobs,
-    bool prepend,
-    ffi::AnyBuffer& logsig,
-    ffi::AnyBuffer& displacement,
-    ffi::Result<ffi::AnyBuffer>& out
-) {
-    if (auto msg = ValidateSameFloatDtype("logsig", logsig, "displacement", displacement); !msg.empty())
-        return InvalidArgument(msg);
-    SigSpec spec;
-    if (auto msg = GetSigSpec(logsig, spec); !msg.empty()) return InvalidArgument(msg);
-
-    return DispatchFloatDtype(BufferElementType(logsig), [&]<typename T>() -> ffi::Error {
-        if constexpr (Cuda) {
-#ifdef PYSIGLIB_JAX_WITH_CUDA
-            ScopedCusigStream stream_guard(stream);
-            const int err_code = BranchedCudaFns<T>::blogsig_join(
-                BufferData<T>(logsig), BufferData<T>(displacement), BufferData<T>(out),
-                spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes), prepend
-            );
-            return err_code ? NativeCallErrorCuda("branched_log_sig_join_cuda", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CUDA FFI support is not enabled");
-#endif
-        } else {
-#ifdef PYSIGLIB_JAX_WITH_CPU
-            const int err_code = BranchedCpuFns<T>::blogsig_join(
-                BufferData<T>(logsig), BufferData<T>(displacement), BufferData<T>(out),
-                spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes), prepend, static_cast<int>(n_jobs)
-            );
-            return err_code ? NativeCallErrorCpu("branched_log_sig_join", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CPU FFI support is not enabled");
-#endif
-        }
-    });
-}
-
-template <bool Cuda>
-ffi::Error BranchedLogSigJoinBackpropImpl(
-    [[maybe_unused]] void* stream,
-    std::int64_t dimension,
-    std::int64_t max_nodes,
-    [[maybe_unused]] std::int64_t n_jobs,
-    bool prepend,
-    ffi::AnyBuffer& cotangent,
-    ffi::AnyBuffer& logsig,
-    ffi::AnyBuffer& displacement,
-    ffi::Result<ffi::AnyBuffer>& grad1,
-    ffi::Result<ffi::AnyBuffer>& grad2
-) {
-    if (auto msg = ValidateSameFloatDtype("logsig", logsig, "displacement", displacement); !msg.empty())
-        return InvalidArgument(msg);
-    SigSpec spec;
-    if (auto msg = GetSigSpec(logsig, spec); !msg.empty()) return InvalidArgument(msg);
-
-    return DispatchFloatDtype(BufferElementType(logsig), [&]<typename T>() -> ffi::Error {
-        if constexpr (Cuda) {
-#ifdef PYSIGLIB_JAX_WITH_CUDA
-            ScopedCusigStream stream_guard(stream);
-            const int err_code = BranchedCudaFns<T>::blogsig_join_backprop(
-                BufferData<T>(cotangent), BufferData<T>(grad1), BufferData<T>(grad2),
-                BufferData<T>(logsig), BufferData<T>(displacement),
-                spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes), prepend
-            );
-            return err_code ? NativeCallErrorCuda("branched_log_sig_join_backprop_cuda", err_code)
-                            : ffi::Error::Success();
-#else
-            return InternalError("CUDA FFI support is not enabled");
-#endif
-        } else {
-#ifdef PYSIGLIB_JAX_WITH_CPU
-            const int err_code = BranchedCpuFns<T>::blogsig_join_backprop(
-                BufferData<T>(cotangent), BufferData<T>(grad1), BufferData<T>(grad2),
-                BufferData<T>(logsig), BufferData<T>(displacement),
-                spec.is_batch ? spec.batch_size : 1,
-                static_cast<std::uint64_t>(dimension),
-                static_cast<std::uint64_t>(max_nodes), prepend, static_cast<int>(n_jobs)
-            );
-            return err_code ? NativeCallErrorCpu("branched_log_sig_join_backprop", err_code)
                             : ffi::Error::Success();
 #else
             return InternalError("CPU FFI support is not enabled");
@@ -838,26 +726,6 @@ ffi::Error BranchedSigCoefBackpropCpu(
     );
 }
 
-ffi::Error BranchedLogSigJoinCpu(
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool prepend,
-    ffi::AnyBuffer logsig, ffi::AnyBuffer displacement, ffi::Result<ffi::AnyBuffer> out
-) {
-    return BranchedLogSigJoinImpl<false>(
-        nullptr, dimension, max_nodes, n_jobs, prepend, logsig, displacement, out
-    );
-}
-
-ffi::Error BranchedLogSigJoinBackpropCpu(
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool prepend,
-    ffi::AnyBuffer cotangent, ffi::AnyBuffer logsig, ffi::AnyBuffer displacement,
-    ffi::Result<ffi::AnyBuffer> grad1, ffi::Result<ffi::AnyBuffer> grad2
-) {
-    return BranchedLogSigJoinBackpropImpl<false>(
-        nullptr, dimension, max_nodes, n_jobs, prepend, cotangent, logsig, displacement,
-        grad1, grad2
-    );
-}
-
 ffi::Error BranchedSigCombineCpu(
     std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool planar,
     ffi::AnyBuffer bsig1, ffi::AnyBuffer bsig2, ffi::Result<ffi::AnyBuffer> out
@@ -962,28 +830,6 @@ ffi::Error BranchedSigCoefBackpropCuda(
     return BranchedSigCoefBackpropImpl<true>(
         stream, max_nodes, time_aug, lead_lag, end_time, n_jobs, planar, tree_data,
         path, coefs, cotangent, correction, out
-    );
-}
-
-ffi::Error BranchedLogSigJoinCuda(
-    cudaStream_t stream,
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool prepend,
-    ffi::AnyBuffer logsig, ffi::AnyBuffer displacement, ffi::Result<ffi::AnyBuffer> out
-) {
-    return BranchedLogSigJoinImpl<true>(
-        stream, dimension, max_nodes, n_jobs, prepend, logsig, displacement, out
-    );
-}
-
-ffi::Error BranchedLogSigJoinBackpropCuda(
-    cudaStream_t stream,
-    std::int64_t dimension, std::int64_t max_nodes, std::int64_t n_jobs, bool prepend,
-    ffi::AnyBuffer cotangent, ffi::AnyBuffer logsig, ffi::AnyBuffer displacement,
-    ffi::Result<ffi::AnyBuffer> grad1, ffi::Result<ffi::AnyBuffer> grad2
-) {
-    return BranchedLogSigJoinBackpropImpl<true>(
-        stream, dimension, max_nodes, n_jobs, prepend, cotangent, logsig, displacement,
-        grad1, grad2
     );
 }
 
@@ -1119,34 +965,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedLogSigJoinCpu,
-    BranchedLogSigJoinCpu,
-    ffi::Ffi::Bind()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("max_nodes")
-        .Attr<std::int64_t>("n_jobs")
-        .Attr<bool>("prepend")
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedLogSigJoinBackpropCpu,
-    BranchedLogSigJoinBackpropCpu,
-    ffi::Ffi::Bind()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("max_nodes")
-        .Attr<std::int64_t>("n_jobs")
-        .Attr<bool>("prepend")
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
 );
 
@@ -1301,36 +1119,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
         .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedLogSigJoinCuda,
-    BranchedLogSigJoinCuda,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("max_nodes")
-        .Attr<std::int64_t>("n_jobs")
-        .Attr<bool>("prepend")
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-);
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PySigLibBranchedLogSigJoinBackpropCuda,
-    BranchedLogSigJoinBackpropCuda,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Attr<std::int64_t>("dimension")
-        .Attr<std::int64_t>("max_nodes")
-        .Attr<std::int64_t>("n_jobs")
-        .Attr<bool>("prepend")
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
         .Ret<ffi::AnyBuffer>()
 );
 

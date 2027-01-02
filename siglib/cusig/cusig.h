@@ -1130,134 +1130,38 @@ extern "C" {
 	[[nodiscard]] CUSIG_API int branched_log_sig_from_path_backprop_cuda_d(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, bool stream = false) noexcept;
 
 	/**
-	* @brief Append or prepend a linear segment to planar method-2/3 log coordinates on CUDA.
-	* Requires method-3 preparation.
-	* @param logsig Input log coordinates.
-	* @param displacement Segment displacement.
-	* @param out Output log coordinates.
-	* @param batch_size Number of batch items.
-	* @param dimension Number of channels.
-	* @param max_nodes Truncation degree.
-	* @param prepend If true, prepend the segment.
-	* @return Status code, zero on success.
-	*/
-	[[nodiscard]] CUSIG_API int branched_log_sig_join_cuda_f(const float* logsig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept;
-	/** @copydoc branched_log_sig_join_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_log_sig_join_cuda_d(const double* logsig, const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept;
-	/**
-	* @brief Backpropagate through a planar branched log signature join on CUDA.
-	* @param derivs Output derivatives.
-	* @param d_logsig Input log coordinate derivatives.
-	* @param d_displacement Displacement derivatives.
-	* @param logsig Input log coordinates.
-	* @param displacement Segment displacement.
-	* @param batch_size Number of batch items.
-	* @param dimension Number of channels.
-	* @param max_nodes Truncation degree.
-	* @param prepend If true, prepend the segment.
-	* @return Status code, zero on success.
-	*/
-	[[nodiscard]] CUSIG_API int branched_log_sig_join_backprop_cuda_f(const float* derivs, float* d_logsig, float* d_displacement, const float* logsig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept;
-	/** @copydoc branched_log_sig_join_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int branched_log_sig_join_backprop_cuda_d(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept;
-	/** @} */
-
-	/** @defgroup linear_sig_cuda_functions Linear sig CUDA functions
-	* @{
-	*/
-	/**
-	* @brief Computes the signature of each straight-line displacement.
-	* @param displacement Row-major segment displacements, size batch_size * dimension.
-	* @param out Preallocated signatures, size batch_size * (sig_length(dimension, degree) - !scalar_term), using the transformed dimension.
-	* @param batch_size Number of independent batch items.
-	* @param dimension Path dimension; include any augmentation already applied to input features.
-	* @param degree Truncation degree.
-	* @param scalar_term Whether signature buffers include the leading scalar entry. If false, subtract one from each expanded signature buffer length.
+	* @brief Combines batches of planar branched log signatures on the GPU using the Baker-Campbell-Hausdorff formula.
+	*
+	* The log signatures are in the coordinates of methods 2 and 3. Call prepare_branched_log_sig_cuda with method 3 and planar = true first.
+	*
+	* @param log_sig1 Pointer to the batch of first log signatures (row-major, on device), size = `batch_size * branched_log_sig_length(dimension, max_nodes, true)`.
+	* @param log_sig2 Pointer to the batch of second log signatures, same size as log_sig1.
+	* @param out Pointer to the output buffer (preallocated, on device), same size as log_sig1.
+	* @param batch_size Batch size.
+	* @param dimension Dimension of the underlying paths.
+	* @param max_nodes Truncation degree of the log signatures (at most 20).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int linear_sig_cuda_f(const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool scalar_term = true) noexcept;
-	/** @copydoc linear_sig_cuda_f */
-	[[nodiscard]] CUSIG_API int linear_sig_cuda_d(const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool scalar_term = true) noexcept;
-	/** @} */
+	[[nodiscard]] CUSIG_API int branched_log_sig_combine_cuda_f(const float* log_sig1, const float* log_sig2, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes) noexcept;
+	/** @copydoc branched_log_sig_combine_cuda_f */
+	[[nodiscard]] CUSIG_API int branched_log_sig_combine_cuda_d(const double* log_sig1, const double* log_sig2, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes) noexcept;
 
-	/** @defgroup sig_join_cuda_functions Sig join CUDA functions
-	* @{
-	*/
 	/**
-	* @brief Appends or prepends a straight-line segment to each signature.
-	* @param sig Input signature buffer, size batch_size * (sig_length(dimension, degree) - !scalar_term).
-	* @param displacement Row-major segment displacements, size batch_size * dimension.
-	* @param out Preallocated signatures, size batch_size * (sig_length(dimension, degree) - !scalar_term), using the transformed dimension.
-	* @param batch_size Number of independent batch items.
-	* @param dimension Path dimension; include any augmentation already applied to input features.
-	* @param degree Truncation degree.
-	* @param prepend Whether to prepend the segment; false appends it.
-	* @param scalar_term Whether signature buffers include the leading scalar entry. If false, subtract one from each expanded signature buffer length.
+	* @brief Backpropagates through branched_log_sig_combine to both inputs.
+	*
+	* @param derivs Pointer to the derivatives with respect to the combined log signatures (row-major, on device), size = `batch_size * branched_log_sig_length(dimension, max_nodes, true)`.
+	* @param log_sig1_deriv Pointer to the output derivatives with respect to log_sig1, same size as derivs.
+	* @param log_sig2_deriv Pointer to the output derivatives with respect to log_sig2, same size as derivs.
+	* @param log_sig1 Pointer to the batch of first log signatures, same size as derivs.
+	* @param log_sig2 Pointer to the batch of second log signatures, same size as derivs.
+	* @param batch_size Batch size.
+	* @param dimension Dimension of the underlying paths.
+	* @param max_nodes Truncation degree of the log signatures (at most 20).
 	* @return Status code (0 = success).
 	*/
-	[[nodiscard]] CUSIG_API int sig_join_cuda_f(const float* sig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool prepend = false, bool scalar_term = true) noexcept;
-	/** @copydoc sig_join_cuda_f */
-	[[nodiscard]] CUSIG_API int sig_join_cuda_d(const double* sig, const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool prepend = false, bool scalar_term = true) noexcept;
-	/** @} */
-
-	/** @defgroup sig_join_backprop_cuda_functions Sig join backprop CUDA functions
-	* @{
-	*/
-	/**
-	* @brief Backpropagates through sig_join to signatures and displacements.
-	* @param d_out Input cotangents, with the same layout as the forward output.
-	* @param d_sig Preallocated gradient buffer, size batch_size * (sig_length(dimension, degree) - !scalar_term).
-	* @param d_displacement Preallocated displacement gradients, size batch_size * dimension.
-	* @param sig Input signature buffer, size batch_size * (sig_length(dimension, degree) - !scalar_term).
-	* @param displacement Row-major segment displacements, size batch_size * dimension.
-	* @param batch_size Number of independent batch items.
-	* @param dimension Path dimension; include any augmentation already applied to input features.
-	* @param degree Truncation degree.
-	* @param prepend Whether to prepend the segment; false appends it.
-	* @param scalar_term Whether signature buffers include the leading scalar entry. If false, subtract one from each expanded signature buffer length.
-	* @return Status code (0 = success).
-	*/
-	[[nodiscard]] CUSIG_API int sig_join_backprop_cuda_f(const float* d_out, float* d_sig, float* d_displacement, const float* sig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool prepend = false, bool scalar_term = true) noexcept;
-	/** @copydoc sig_join_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int sig_join_backprop_cuda_d(const double* d_out, double* d_sig, double* d_displacement, const double* sig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool prepend = false, bool scalar_term = true) noexcept;
-	/** @} */
-
-	/** @defgroup log_sig_join_cuda_functions Log sig join CUDA functions
-	* @{
-	*/
-	/**
-	* @brief Appends a straight-line segment to a Lyndon-basis log signature. Prepare method 3 first.
-	* @param log_sig Input log signatures, size batch_size * log_sig_length(dimension, degree).
-	* @param displacement Row-major segment displacements, size batch_size * dimension.
-	* @param out Preallocated Lyndon-basis logarithms, size batch_size * log_sig_length(dimension, degree).
-	* @param batch_size Number of independent batch items.
-	* @param dimension Path dimension; include any augmentation already applied to input features.
-	* @param degree Truncation degree.
-	* @return Status code (0 = success).
-	*/
-	[[nodiscard]] CUSIG_API int log_sig_join_cuda_f(const float* log_sig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t degree) noexcept;
-	/** @copydoc log_sig_join_cuda_f */
-	[[nodiscard]] CUSIG_API int log_sig_join_cuda_d(const double* log_sig, const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t degree) noexcept;
-	/** @} */
-
-	/** @defgroup log_sig_join_backprop_cuda_functions Log sig join backprop CUDA functions
-	* @{
-	*/
-	/**
-	* @brief Backpropagates through log_sig_join. Prepare method 3 first.
-	* @param d_out Input cotangents, with the same layout as the forward output.
-	* @param d_logsig Preallocated log-signature gradients, size batch_size * log_sig_length(dimension, degree).
-	* @param d_displacement Preallocated displacement gradients, size batch_size * dimension.
-	* @param log_sig Input log signatures, size batch_size * log_sig_length(dimension, degree).
-	* @param displacement Row-major segment displacements, size batch_size * dimension.
-	* @param batch_size Number of independent batch items.
-	* @param dimension Path dimension; include any augmentation already applied to input features.
-	* @param degree Truncation degree.
-	* @return Status code (0 = success).
-	*/
-	[[nodiscard]] CUSIG_API int log_sig_join_backprop_cuda_f(const float* d_out, float* d_logsig, float* d_displacement, const float* log_sig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree) noexcept;
-	/** @copydoc log_sig_join_backprop_cuda_f */
-	[[nodiscard]] CUSIG_API int log_sig_join_backprop_cuda_d(const double* d_out, double* d_logsig, double* d_displacement, const double* log_sig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree) noexcept;
+	[[nodiscard]] CUSIG_API int branched_log_sig_combine_backprop_cuda_f(const float* derivs, float* log_sig1_deriv, float* log_sig2_deriv, const float* log_sig1, const float* log_sig2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes) noexcept;
+	/** @copydoc branched_log_sig_combine_backprop_cuda_f */
+	[[nodiscard]] CUSIG_API int branched_log_sig_combine_backprop_cuda_d(const double* derivs, double* log_sig1_deriv, double* log_sig2_deriv, const double* log_sig1, const double* log_sig2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes) noexcept;
 	/** @} */
 
 	/** @brief Release all cached device allocations and the CUDA stream pool. Synchronizes the device first. Idempotent. */

@@ -16,7 +16,9 @@
 #include "common.h"
 #include "path_validation.h"
 
+#include <algorithm>
 #include <limits>
+#include <memory>
 
 namespace pysiglib_nb {
 
@@ -209,6 +211,11 @@ nb::object sig_coef_backprop_impl(
     return result.owner;
 }
 
+constexpr const char* sig_non_finite_message =
+    "sig produced NaN or Inf values. This is typically caused by paths "
+    "with large increments, leading to numerical overflow. Consider "
+    "normalizing your paths.";
+
 } // namespace
 
 void bind_signature(nb::module_& m) {
@@ -333,9 +340,7 @@ void bind_signature(nb::module_& m) {
         }
         warn_if_non_finite(
             checked,
-            "sig produced NaN or Inf values. This is typically caused by paths "
-            "with large increments, leading to numerical overflow. Consider "
-            "normalizing your paths.");
+            sig_non_finite_message);
         return result.owner;
     }, nb::arg("path"), nb::arg("degree"), nb::arg("time_aug") = false,
        nb::arg("lead_lag") = false, nb::arg("end_time") = 1.0,
@@ -392,6 +397,50 @@ void bind_signature(nb::module_& m) {
        nb::arg("end_time") = 1.0, nb::arg("correction") = nb::none(),
        nb::arg("method").none() = "auto", nb::arg("ps_split") = nb::none(),
        nb::arg("n_jobs") = 1);
+
+    // Internal: sig_combine(sig, sig(segment from last to point)) on the CPU in one call, for SigStream.push.
+    m.def("sig_push", [](nb::object sig, nb::object last, nb::object point, int64_t dimension, int64_t degree,
+                         nb::object method, nb::object ps_split, int n_jobs) -> nb::object {
+        const uint64_t dim = check_non_neg(dimension, "dimension");
+        const uint64_t deg = check_non_neg(degree, "degree");
+        check_n_jobs(n_jobs);
+        const auto [method_code, ps_split_u64] = parse_sig_method(method, ps_split, deg);
+        const auto [sv, scalar_term] = extract_sig_with_optional_scalar(sig, checked_sig_length(dim, deg, true), "sig");
+        const SigView start = extract_sig(last, dim, "last"), end = extract_sig(point, dim, "point");
+        check_compatible(sv.arr, start.arr, sv.batch_shape, start.batch_shape, "sig, last");
+        check_compatible(sv.arr, end.arr, sv.batch_shape, end.batch_shape, "sig, point");
+        if (sv.arr.device != DeviceKind::CPU) throw nb::value_error("sig_push supports CPU arrays only");
+
+        ArrayView result = alloc_output(sv.arr, sv.arr.shape);
+        const uint64_t slen = sv.arr.shape.back(), batch = sv.batch_size, width = 2 * dim + slen;
+        int err = dispatch_dtype(sv.arr.dtype, [&, code = method_code, split = ps_split_u64, scalar = scalar_term]<typename T>() {
+            // Serial work goes through a small buffer, which stays in cache. Threads need the whole batch.
+            const uint64_t chunk = n_jobs == 1
+                ? std::clamp<uint64_t>(32768 / sizeof(T) / std::max<uint64_t>(width, 1), 1, std::max<uint64_t>(batch, 1)) : batch;
+            const auto paths = std::make_unique_for_overwrite<T[]>(chunk * width);
+            T* const segments = paths.get() + chunk * 2 * dim;
+            for (uint64_t b = 0; b < batch; b += chunk) {
+                const uint64_t count = std::min(chunk, batch - b);
+                for (uint64_t i = 0; i < count; ++i) {
+                    std::copy_n(start.arr.cptr<T>() + (b + i) * dim, dim, paths.get() + 2 * i * dim);
+                    std::copy_n(end.arr.cptr<T>() + (b + i) * dim, dim, paths.get() + (2 * i + 1) * dim);
+                }
+                if (const int e = run_native(FnPair{::signature_f, ::signature_d}.get<T>(),
+                        paths.get(), segments, count, dim, 2, deg, false, false, T(1), scalar, n_jobs,
+                        nullptr, 0, 0, 0, code, split, false)) return e;
+                if (const int e = run_native(FnPair{::sig_combine_f, ::sig_combine_d}.get<T>(),
+                        sv.arr.cptr<T>() + b * slen, segments, result.mptr<T>() + b * slen, count, dim, deg,
+                        scalar, n_jobs)) return e;
+            }
+            return 0;
+        });
+        if (err) {
+            throw_native_error("pysiglib.sig", err, result.device);
+        }
+        warn_if_non_finite(result, sig_non_finite_message);
+        return result.owner;
+    }, nb::arg("sig"), nb::arg("last"), nb::arg("point"), nb::arg("dimension"), nb::arg("degree"),
+       nb::arg("method"), nb::arg("ps_split").none(), nb::arg("n_jobs"));
 
     m.def("sig_combine", [](nb::object sig1, nb::object sig2, int64_t dimension, int64_t degree,
                             bool time_aug, bool lead_lag, int n_jobs) -> nb::object {
@@ -459,101 +508,6 @@ void bind_signature(nb::module_& m) {
         return nb::make_tuple(r1.owner, r2.owner);
     }, nb::arg("deriv"), nb::arg("sig1"), nb::arg("sig2"), nb::arg("dimension"), nb::arg("degree"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false, nb::arg("n_jobs") = 1);
-
-    m.def("linear_sig", [](nb::object displacement, int64_t dimension, int64_t degree,
-                           bool scalar_term, int n_jobs) -> nb::object {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        uint64_t slen = checked_sig_length(dim, deg, scalar_term);
-        SigView disp = extract_sig(displacement, dim, "displacement");
-
-        Shape out_shape = disp.batch_shape;
-        out_shape.push_back(slen);
-        ArrayView result = alloc_output(disp.arr, out_shape);
-        if (disp.batch_size == 0) {
-            return result.owner;
-        }
-
-        int err = dispatch_dtype(disp.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(disp.arr, n_jobs,
-                FnPair{::linear_sig_f, ::linear_sig_d}, cuda_api().linear_sig,
-                disp.arr.cptr<T>(), result.mptr<T>(), disp.batch_size, dim, deg, scalar_term);
-        });
-        if (err) {
-            throw_native_error("pysiglib.linear_sig", err, result.device);
-        }
-        return result.owner;
-    }, nb::arg("displacement"), nb::arg("dimension"), nb::arg("degree"),
-       nb::arg("scalar_term") = false, nb::arg("n_jobs") = 1);
-
-    m.def("sig_join", [](nb::object sig_obj, nb::object displacement, int64_t dimension,
-                         int64_t degree, bool prepend, int n_jobs) -> nb::object {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        auto [sv, scalar_term] = extract_sig_with_optional_scalar(sig_obj, checked_sig_length(dim, deg, true), "sig");
-        uint64_t slen = sv.arr.shape.back();
-        SigView disp = extract_sig(displacement, dim, "displacement");
-        check_compatible(sv.arr, disp.arr, sv.batch_shape, disp.batch_shape, "sig and displacement");
-
-        Shape out_shape = sv.batch_shape;
-        out_shape.push_back(slen);
-        ArrayView result = alloc_output(sv.arr, out_shape);
-        if (sv.batch_size == 0) {
-            return result.owner;
-        }
-
-        int err = dispatch_dtype(sv.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(sv.arr, n_jobs,
-                FnPair{::sig_join_f, ::sig_join_d}, cuda_api().sig_join,
-                sv.arr.cptr<T>(), disp.arr.cptr<T>(), result.mptr<T>(), sv.batch_size, dim, deg, prepend,
-                scalar_term);
-        });
-        if (err) {
-            throw_native_error("pysiglib.sig_join", err, result.device);
-        }
-        return result.owner;
-    }, nb::arg("sig"), nb::arg("displacement"), nb::arg("dimension"), nb::arg("degree"),
-       nb::arg("prepend") = false, nb::arg("n_jobs") = 1);
-
-    m.def("sig_join_backprop", [](nb::object d_out, nb::object sig_obj, nb::object displacement,
-                                  int64_t dimension, int64_t degree, bool prepend, int n_jobs) -> nb::tuple {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        auto [sv, scalar_term] = extract_sig_with_optional_scalar(sig_obj, checked_sig_length(dim, deg, true), "sig");
-        SigView dout = extract_sig(d_out, sv.arr.shape.back(), "d_out", true);
-        SigView disp = extract_sig(displacement, dim, "displacement");
-        check_compatible(dout.arr, sv.arr, dout.batch_shape, sv.batch_shape, "d_out and sig");
-        check_compatible(sv.arr, disp.arr, sv.batch_shape, disp.batch_shape, "sig and displacement");
-
-        Shape sig_shape = dout.batch_shape;
-        sig_shape.push_back(sv.arr.shape.back());
-        Shape disp_shape = dout.batch_shape;
-        disp_shape.push_back(dim);
-
-        ArrayView d_sig = alloc_output(dout.arr, sig_shape);
-        ArrayView d_disp = alloc_output(dout.arr, disp_shape);
-        if (dout.batch_size == 0) {
-            return nb::make_tuple(d_sig.owner, d_disp.owner);
-        }
-
-        int err = dispatch_dtype(dout.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(dout.arr, n_jobs,
-                FnPair{::sig_join_backprop_f, ::sig_join_backprop_d}, cuda_api().sig_join_backprop,
-                dout.arr.cptr<T>(), d_sig.mptr<T>(), d_disp.mptr<T>(), sv.arr.cptr<T>(), disp.arr.cptr<T>(),
-                dout.batch_size, dim, deg, prepend, scalar_term);
-        });
-        if (err) {
-            throw_native_error("pysiglib.sig_join_backprop", err, d_sig.device);
-        }
-        return nb::make_tuple(d_sig.owner, d_disp.owner);
-    }, nb::arg("d_out"), nb::arg("sig"), nb::arg("displacement"), nb::arg("dimension"),
-       nb::arg("degree"), nb::arg("prepend") = false, nb::arg("n_jobs") = 1);
 
     m.def("sig_coef", [](nb::object path, nb::object words, bool time_aug, bool lead_lag,
                          double end_time, bool prefixes, nb::object method, int n_jobs) -> nb::object {

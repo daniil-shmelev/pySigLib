@@ -18,13 +18,11 @@ import numpy as np
 import torch
 
 from ..basis.sig_length import aug_dim
-from .._core.param_checks import check_word_or_word_list, displacement_to_path
+from .._core.param_checks import check_word_or_word_list
 from ..sig.sig import sig as sig_forward, _check_sig_method
 from ..sig.sig import sig_combine as sig_combine_forward
 from ..sig.sig_coef import sig_coef as sig_coef_forward, _check_coef_method
 from ..sig.transform_path import transform_path as transform_path_forward
-from ..sig.linear_sig import linear_sig as linear_sig_forward
-from ..sig.sig_join import sig_join as sig_join_forward
 from ._common import _reject_forward_ad, _select_op, _use_custom_op
 from ._ops import _sig as ops
 
@@ -143,39 +141,3 @@ def transform_path(
 
 
 transform_path.__doc__ = transform_path_forward.__doc__
-
-
-def linear_sig(
-        displacement: Union[np.ndarray, torch.Tensor],
-        dimension: int,
-        degree: int,
-        *,
-        scalar_term: bool = False,
-        n_jobs: int = 1
-) -> Union[np.ndarray, torch.Tensor]:
-    if not isinstance(displacement, torch.Tensor):
-        return linear_sig_forward(displacement, dimension, degree, scalar_term=scalar_term, n_jobs=n_jobs)
-    path = displacement_to_path(displacement, dimension)
-    return sig(path, degree, scalar_term=scalar_term, n_jobs=n_jobs)
-
-
-linear_sig.__doc__ = linear_sig_forward.__doc__
-
-
-def sig_join(
-        sig: Union[np.ndarray, torch.Tensor],
-        displacement: Union[np.ndarray, torch.Tensor],
-        dimension: int,
-        degree: int,
-        *,
-        prepend: bool = False,
-        n_jobs: int = 1
-) -> Union[np.ndarray, torch.Tensor]:
-    if not isinstance(sig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
-        return sig_join_forward(sig, displacement, dimension, degree, prepend=prepend, n_jobs=n_jobs)
-    _reject_forward_ad("sig_join")
-    op = _select_op(ops.sig_join_op, ops.EagerSigJoin, sig, displacement)
-    return op(sig, displacement, dimension, degree, prepend, n_jobs)
-
-
-sig_join.__doc__ = sig_join_forward.__doc__

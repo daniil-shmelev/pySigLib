@@ -18,10 +18,9 @@ import numpy as np
 import torch
 
 from .._core.param_checks import check_type, check_n_jobs
+from ..load_siglib import _pysiglib
 from ..basis.sig_length import sig_length, log_sig_length
-from ..sig.sig_join import sig_join
 from ..sig.sig import sig_combine, sig, _check_sig_method
-from ..log_sig.log_sig_join import log_sig_join
 from ..log_sig.log_sig_combine import log_sig_combine
 from ..log_sig.log_sig import log_sig
 from ..branched.branched_sig import branched_sig, branched_sig_combine, branched_sig_length
@@ -30,11 +29,13 @@ from ..branched.branched_log_sig import (branched_sig_to_log_sig,
 from ._utils import (
     _make_zero,
     _make_identity_sig,
+    _pad_zeros,
     _stack,
     _validate_push_point,
     _validate_push_batch,
     _cat_time,
     _expand_time,
+    _is_plain_cpu,
     _flip_time,
     _last_time_step,
     _copy_sig,
@@ -57,8 +58,8 @@ class _CumulativeStream:
     def _init_first_point(self, batch, point):
         raise NotImplementedError
 
-    def _push_displacement(self, displacement):
-        raise NotImplementedError
+    def _push_point(self, point):
+        self._push_batch_path(_cat_time(_expand_time(self._last_point), _expand_time(point)))
 
     def _push_batch_path(self, batch_path):
         raise NotImplementedError
@@ -76,7 +77,7 @@ class _CumulativeStream:
             self._last_point = point
             self._init_first_point(batch, point)
             return
-        self._push_displacement(point - self._last_point)
+        self._push_point(point)
         self._last_point = point
 
     def push_batch(self, points: Union[np.ndarray, torch.Tensor]) -> None:
@@ -171,16 +172,15 @@ class SigStream(_CumulativeStream):
     :param scalar_term: If True, stored signatures include the leading constant
         1 at index 0. If False (default), the leading element is stripped.
     :type scalar_term: bool
-    :param method: Signature algorithm for ``push_batch``: ``"auto"`` (default),
-        ``"horner"``, or ``"ps"`` (prefix-suffix factorisation). Single-point
-        updates use ``sig_join``.
+    :param method: Signature algorithm for ``push`` and ``push_batch``: ``"auto"`` (default),
+        ``"horner"``, or ``"ps"`` (prefix-suffix factorisation).
     :type method: str
     :param ps_split: Optional maximum degree of a prefix in the prefix-suffix
         algorithm for ``method="ps"``.
         See :func:`sig`. ``None`` selects the split automatically.
     :type ps_split: int | None
-    :param n_jobs: Number of threads to run in parallel in the internal ``sig``,
-        ``sig_join`` and ``sig_combine`` calls. If ``n_jobs = 1`` the computation is
+    :param n_jobs: Number of threads to run in parallel in the internal ``sig``
+        and ``sig_combine`` calls. If ``n_jobs = 1`` the computation is
         serial. If ``-1``, all available threads are used. For ``n_jobs < -1``,
         ``max_threads + 1 + n_jobs`` threads are used.
     :type n_jobs: int
@@ -209,8 +209,7 @@ class SigStream(_CumulativeStream):
     def __init__(self, dimension: int, degree: int,
                  *,
                  scalar_term: bool = False, method="auto", ps_split=None, n_jobs: int = 1,
-                 _sig_join=None, _sig_combine=None, _sig=None, _sig_length=None,
-                 _use_sig_method=True):
+                 _sig_combine=None, _sig=None, _sig_length=None, _use_sig_method=True):
         check_n_jobs(n_jobs)
         if _use_sig_method:
             _check_sig_method(method, ps_split, degree)
@@ -218,23 +217,24 @@ class SigStream(_CumulativeStream):
         self._scalar_term = scalar_term
         self._sig_len = (_sig_length or sig_length)(dimension, degree, scalar_term=scalar_term)
         raw_sig = _sig or sig
-        raw_sig_join = _sig_join or sig_join
         raw_sig_combine = _sig_combine or sig_combine
         sig_options = dict(method=method, ps_split=ps_split) if _use_sig_method else {}
         self._sig_fn = lambda path, deg: raw_sig(
             path, deg, scalar_term=scalar_term, n_jobs=n_jobs, **sig_options)
         self._sig_combine_fn = lambda s1, s2, dim, deg: raw_sig_combine(
             s1, s2, dim, deg, n_jobs=n_jobs)
-        self._sig_join_fn = lambda s, disp, dim, deg, prepend=False: raw_sig_join(
-            s, disp, dim, deg, prepend=prepend, n_jobs=n_jobs)
+        self._push_options = (method, ps_split, n_jobs) if _use_sig_method else None
         self._reversals = {}  # word reversal by array type, dtype and device
 
     def _init_first_point(self, batch, point):
         self._entries.append(_make_identity_sig(self._sig_len, batch, point, self._scalar_term))
 
-    def _push_displacement(self, displacement):
-        self._entries.append(self._sig_join_fn(
-            self._entries[-1], displacement, self._dimension, self._degree))
+    def _push_point(self, point):
+        if self._push_options is None or not _is_plain_cpu(self._entries[-1], self._last_point, point):
+            super()._push_point(point)
+            return
+        self._entries.append(_pysiglib.sig_push(
+            self._entries[-1], self._last_point, point, self._dimension, self._degree, *self._push_options))
 
     def _push_batch_path(self, batch_path):
         batch_sig = self._sig_fn(batch_path, self._degree)
@@ -276,7 +276,7 @@ class SigStream(_CumulativeStream):
         """
         Append multiple points to the stream and store one checkpoint, at the last
         point. Computes the batch signature in a single batched call rather than
-        per-point sequential joins.
+        point by point.
 
         :param points: Shape ``(..., n_points, dimension)``. The leading batch
             dimensions are either empty (single-path stream) or match the batch
@@ -381,27 +381,14 @@ class BranchedSigStream(SigStream):
         length_fn = lambda dim, deg, **kwargs: branched_sig_length(
             dim, deg, planar=planar, **kwargs)
 
-        def join_fn(s, displacement, dim, deg, *, prepend=False, n_jobs=1):
-            zero = _make_zero(dim, displacement.shape[:-1], displacement)
-            segment = _cat_time(_expand_time(zero), _expand_time(displacement))
-            segment_sig = sig_fn(segment, deg, scalar_term=scalar_term, n_jobs=n_jobs)
-            if prepend:
-                return combine_fn(segment_sig, s, dim, deg, n_jobs=n_jobs)
-            return combine_fn(s, segment_sig, dim, deg, n_jobs=n_jobs)
-
         super().__init__(dimension, degree, scalar_term=scalar_term, n_jobs=n_jobs,
-                         _sig_join=join_fn, _sig_combine=combine_fn, _sig=sig_fn,
-                         _sig_length=length_fn, _use_sig_method=False)
+                         _sig_combine=combine_fn, _sig=sig_fn, _sig_length=length_fn,
+                         _use_sig_method=False)
         self._inv_entries = []  # cumulative inverse sigs at each checkpoint
 
     def _init_first_point(self, batch, point):
         super()._init_first_point(batch, point)
         self._inv_entries.append(self._entries[0])
-
-    def _push_displacement(self, displacement):
-        super()._push_displacement(displacement)
-        self._inv_entries.append(self._sig_join_fn(
-            self._inv_entries[-1], -displacement, self._dimension, self._degree, prepend=True))
 
     def _push_batch_path(self, batch_path):
         super()._push_batch_path(batch_path)
@@ -545,14 +532,14 @@ class LogSigStream(_CumulativeStream):
     :type method: int
     :param sig_method: Signature algorithm for ``push_batch`` with ``method=2``:
         ``"auto"`` (default), ``"horner"``, or ``"ps"`` (prefix-suffix
-        factorisation). Ignored for method ``3``. Single-point updates use ``log_sig_join``.
+        factorisation). Ignored for method ``3`` and for ``push``, which needs no signature.
     :type sig_method: str
     :param ps_split: Optional maximum degree of a prefix in the prefix-suffix
         algorithm for ``sig_method="ps"``.
         See :func:`sig`. ``None`` selects the split automatically. Ignored for method ``3``.
     :type ps_split: int | None
-    :param n_jobs: Number of threads to run in parallel in internal ``log_sig``,
-        ``log_sig_join`` and ``log_sig_combine`` calls. ``-1`` uses all
+    :param n_jobs: Number of threads to run in parallel in internal ``log_sig``
+        and ``log_sig_combine`` calls. ``-1`` uses all
         available threads; for ``n_jobs < -1``, ``max_threads + 1 + n_jobs``
         threads are used.
     :type n_jobs: int
@@ -584,35 +571,33 @@ class LogSigStream(_CumulativeStream):
     def __init__(self, dimension: int, degree: int,
                  *,
                  method: int = 2, sig_method="auto", ps_split=None, n_jobs: int = 1,
-                 _log_sig_join=None, _log_sig_combine=None, _log_sig=None):
+                 _log_sig_combine=None, _log_sig=None):
         if method not in (2, 3):
             raise ValueError(
                 f"LogSigStream requires method=2 or method=3 (Lyndon basis); "
                 f"got method={method}. Method 1 uses the Hall basis which is "
-                f"incompatible with log_sig_combine/log_sig_join.")
+                f"incompatible with log_sig_combine.")
         check_n_jobs(n_jobs)
         if method != 3:
             _check_sig_method(sig_method, ps_split, degree)
         super().__init__(dimension, degree)
         self._ls_len = log_sig_length(dimension, degree)
         raw_log_sig = _log_sig or log_sig
-        raw_log_sig_join = _log_sig_join or log_sig_join
         raw_log_sig_combine = _log_sig_combine or log_sig_combine
         sig_options = {} if method == 3 else dict(sig_method=sig_method, ps_split=ps_split)
         self._log_sig_fn = lambda path, deg: raw_log_sig(
             path, deg, method=method, n_jobs=n_jobs, **sig_options)
         self._log_sig_combine_fn = lambda s1, s2, dim, deg: raw_log_sig_combine(
             s1, s2, dim, deg, n_jobs=n_jobs)
-        self._log_sig_join_fn = lambda ls, disp, dim, deg: raw_log_sig_join(
-            ls, disp, dim, deg, n_jobs=n_jobs)
 
     def _init_first_point(self, batch, point):
         self._entries.append(_make_zero(self._ls_len, batch, point))
 
-    def _push_displacement(self, displacement):
-        new_ls = self._log_sig_join_fn(
-            self._entries[-1], displacement, self._dimension, self._degree)
-        self._entries.append(new_ls)
+    def _push_point(self, point):
+        # The log-signature of a segment is its displacement, with zeros at all higher degrees.
+        segment_ls = _pad_zeros(point - self._last_point, self._ls_len)
+        self._entries.append(self._log_sig_combine_fn(
+            self._entries[-1], segment_ls, self._dimension, self._degree))
 
     def _push_batch_path(self, batch_path):
         batch_ls = self._log_sig_fn(batch_path, self._degree)
@@ -638,7 +623,7 @@ class LogSigStream(_CumulativeStream):
         """
         Append multiple points to the stream and store one checkpoint, at the last
         point. Computes the batch log-signature in a single batched call rather than
-        per-point sequential joins.
+        point by point.
 
         :param points: Shape ``(..., n_points, dimension)``.
         :type points: numpy.ndarray | torch.Tensor

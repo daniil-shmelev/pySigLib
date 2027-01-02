@@ -40,73 +40,100 @@ std::vector<T> make_gram(const std::vector<T>& p1, const std::vector<T>& p2, uin
     return out;
 }
 
+// The combine of two transforms must be the transform of the concatenated path, for every split of the path, and
+// its backward pass must match central differences.
+template<typename T, typename Transform, typename Combine, typename Backprop>
+void check_cuda_combine(uint64_t width, bool scalar_term, const Transform& transform, const Combine& combine, const Backprop& backprop) {
+    const uint64_t dim = 2, len = 5;
+    const double tol = std::is_same_v<T, float> ? 1e-5 : 1e-12;
+    const std::vector<T> path = { T(0), T(0), T(0.2), T(-0.1), T(0.4), T(0.3), T(0.1), T(0.5), T(0.45), T(0.35) };
+    const auto piece = [&](uint64_t first, uint64_t last) {
+        DeviceBuffer<T> d_path(std::vector<T>(path.begin() + first * dim, path.begin() + (last + 1) * dim)), d_out(width);
+        EXPECT_EQ(0, transform(d_path.data(), d_out.data(), last - first + 1));
+        return d_out.download();
+    };
+    const auto combined = [&](const std::vector<T>& left, const std::vector<T>& right) {
+        DeviceBuffer<T> d_left(left), d_right(right), d_out(width);
+        EXPECT_EQ(0, combine(d_left.data(), d_right.data(), d_out.data()));
+        return d_out.download();
+    };
+    std::vector<T> derivs(width);
+    for (uint64_t i = 0; i < width; ++i) derivs[i] = T(0.1) * static_cast<T>(i % 7) - T(0.25);
+
+    const auto whole = piece(0, len - 1);
+    for (uint64_t split = 1; split + 1 < len; ++split) {
+        const auto left = piece(0, split), right = piece(split, len - 1);
+        const auto out = combined(left, right);
+        for (uint64_t i = 0; i < width; ++i) EXPECT_NEAR(out[i], whole[i], tol);
+
+        DeviceBuffer<T> d_derivs(derivs), d_left(left), d_right(right), d_left_grad(width), d_right_grad(width);
+        ASSERT_EQ(0, backprop(d_derivs.data(), d_left_grad.data(), d_right_grad.data(), d_left.data(), d_right.data()));
+        const auto left_grad = d_left_grad.download(), right_grad = d_right_grad.download();
+        const double eps = std::is_same_v<T, float> ? 1e-2 : 1e-6;
+        const double grad_tol = std::is_same_v<T, float> ? 1e-3 : 1e-8;
+        const auto check_grad = [&](const auto& kernel, const std::vector<T>& point, const std::vector<T>& grad) {
+            for (uint64_t k = scalar_term; k < width; ++k) {
+                auto plus = point, minus = point;
+                plus[k] += static_cast<T>(eps); minus[k] -= static_cast<T>(eps);
+                const auto up = kernel(plus), down = kernel(minus);
+                double expected = 0.;
+                for (uint64_t i = 0; i < width; ++i) expected += derivs[i] * (static_cast<double>(up[i]) - down[i]) / (2. * eps);
+                EXPECT_NEAR(grad[k], expected, grad_tol);
+            }
+        };
+        check_grad([&](const auto& x) { return combined(x, right); }, left, left_grad);
+        check_grad([&](const auto& x) { return combined(left, x); }, right, right_grad);
+    }
+}
+
 template<typename T>
-void check_cuda_linear_sig_and_join() {
+void check_cuda_sig_combine() {
     const uint64_t dim = 2, deg = 3;
-    const uint64_t sl = sig_length_(dim, deg);
-    const double tol = std::is_same_v<T, float> ? 1e-4 : 1e-11;
-
-    std::vector<T> disp = { T(0.3), T(-0.2) };
-    std::vector<T> two_pt = { T(0), T(0), disp[0], disp[1] };
-    DeviceBuffer<T> d_disp(disp), d_two_pt(two_pt), d_lin(sl), d_path_sig(sl);
-
-    if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, linear_sig_cuda_f(d_disp.data(), d_lin.data(), 1, dim, deg, true));
-        ASSERT_EQ(0, signature_cuda_f(d_two_pt.data(), d_path_sig.data(), 1, dim, 2, deg, false, false, 1.f, true));
-    } else {
-        ASSERT_EQ(0, linear_sig_cuda_d(d_disp.data(), d_lin.data(), 1, dim, deg, true));
-        ASSERT_EQ(0, signature_cuda_d(d_two_pt.data(), d_path_sig.data(), 1, dim, 2, deg, false, false, 1., true));
+    const auto signature = [] { if constexpr (std::is_same_v<T, float>) return &::signature_cuda_f; else return &::signature_cuda_d; }();
+    const auto branched_sig = [] { if constexpr (std::is_same_v<T, float>) return &::branched_sig_cuda_f; else return &::branched_sig_cuda_d; }();
+    const auto combine = [] { if constexpr (std::is_same_v<T, float>) return &::sig_combine_cuda_f; else return &::sig_combine_cuda_d; }();
+    const auto backprop = [] { if constexpr (std::is_same_v<T, float>) return &::sig_combine_backprop_cuda_f; else return &::sig_combine_backprop_cuda_d; }();
+    const auto branched_combine = [] { if constexpr (std::is_same_v<T, float>) return &::branched_sig_combine_cuda_f; else return &::branched_sig_combine_cuda_d; }();
+    const auto branched_backprop = [] { if constexpr (std::is_same_v<T, float>) return &::branched_sig_combine_backprop_cuda_f; else return &::branched_sig_combine_backprop_cuda_d; }();
+    for (const int kind : { 0, 1, 2 }) {  // words, trees, forests
+        const bool words = kind == 0, planar = kind == 2;
+        if (!words) { ASSERT_EQ(0, prepare_branched_sig_cuda(dim, deg, planar, false)); }
+        const uint64_t full = words ? sig_length_(dim, deg) : compute_branched_sig_length(dim, deg, planar);
+        for (const bool scalar_term : { true, false })
+            check_cuda_combine<T>(scalar_term ? full : full - 1, scalar_term,
+                [&](const T* path, T* out, uint64_t n) {
+                    return words ? signature(path, out, 1, dim, n, deg, false, false, T(1), scalar_term, nullptr, 0, 0, 0, 2, 0, false)
+                        : branched_sig(path, out, 1, dim, n, deg, false, false, T(1), planar, scalar_term, nullptr, 0, 0, 0, false);
+                },
+                [&](const T* left, const T* right, T* out) {
+                    return words ? combine(left, right, out, 1, dim, deg, scalar_term)
+                        : branched_combine(left, right, out, 1, dim, deg, planar, scalar_term);
+                },
+                [&](const T* derivs, T* left_grad, T* right_grad, const T* left, const T* right) {
+                    return words ? backprop(derivs, left_grad, right_grad, left, right, 1, dim, deg, scalar_term)
+                        : branched_backprop(left, right, derivs, left_grad, right_grad, 1, dim, deg, planar, scalar_term);
+                });
     }
-    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-    auto lin_out = d_lin.download();
-    auto path_out = d_path_sig.download();
-    for (uint64_t i = 0; i < sl; ++i)
-        EXPECT_NEAR(static_cast<double>(lin_out[i]), static_cast<double>(path_out[i]), tol);
+}
 
-    std::vector<T> path1 = { T(0), T(0), T(0.2), T(-0.1), T(0.4), T(0.3) };
-    DeviceBuffer<T> d_p1(path1), d_sig1(sl), d_joined(sl), d_combined(sl);
-    if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, signature_cuda_f(d_p1.data(), d_sig1.data(), 1, dim, 3, deg, false, false, 1.f, true));
-        ASSERT_EQ(0, sig_join_cuda_f(d_sig1.data(), d_disp.data(), d_joined.data(), 1, dim, deg, false, true));
-        ASSERT_EQ(0, sig_combine_cuda_f(d_sig1.data(), d_lin.data(), d_combined.data(), 1, dim, deg, true));
-    } else {
-        ASSERT_EQ(0, signature_cuda_d(d_p1.data(), d_sig1.data(), 1, dim, 3, deg, false, false, 1., true));
-        ASSERT_EQ(0, sig_join_cuda_d(d_sig1.data(), d_disp.data(), d_joined.data(), 1, dim, deg, false, true));
-        ASSERT_EQ(0, sig_combine_cuda_d(d_sig1.data(), d_lin.data(), d_combined.data(), 1, dim, deg, true));
-    }
-    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-    auto joined = d_joined.download();
-    auto combined = d_combined.download();
-    for (uint64_t i = 0; i < sl; ++i)
-        EXPECT_NEAR(static_cast<double>(joined[i]), static_cast<double>(combined[i]), tol);
-
-    std::vector<T> derivs(sl);
-    for (uint64_t i = 0; i < sl; ++i) derivs[i] = static_cast<T>(0.1 * (i + 1));
-    DeviceBuffer<T> d_derivs(derivs), d_grad_sig(sl), d_grad_disp(dim);
-    if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, sig_join_backprop_cuda_f(d_derivs.data(), d_grad_sig.data(), d_grad_disp.data(), d_sig1.data(), d_disp.data(), 1, dim, deg, false, true));
-        DeviceBuffer<T> d_s1(sl), d_s2(sl);
-        ASSERT_EQ(0, sig_combine_backprop_cuda_f(d_derivs.data(), d_s1.data(), d_s2.data(), d_sig1.data(), d_lin.data(), 1, dim, deg, true));
-        EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-        auto gs = d_grad_sig.download();
-        auto cs = d_s1.download();
-        for (uint64_t i = 0; i < sl; ++i) EXPECT_NEAR(gs[i], cs[i], 1e-3f);
-    } else {
-        ASSERT_EQ(0, sig_join_backprop_cuda_d(d_derivs.data(), d_grad_sig.data(), d_grad_disp.data(), d_sig1.data(), d_disp.data(), 1, dim, deg, false, true));
-        EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-        auto gd = d_grad_disp.download();
-        const double eps = 1e-6;
-        for (uint64_t c = 0; c < dim; ++c) {
-            std::vector<double> dp = disp, dm = disp;
-            dp[c] += eps; dm[c] -= eps;
-            DeviceBuffer<double> d_dp(dp), d_dm(dm), d_op(sl), d_om(sl);
-            ASSERT_EQ(0, sig_join_cuda_d(d_sig1.data(), d_dp.data(), d_op.data(), 1, dim, deg, false, true));
-            ASSERT_EQ(0, sig_join_cuda_d(d_sig1.data(), d_dm.data(), d_om.data(), 1, dim, deg, false, true));
-            auto op = d_op.download(), om = d_om.download();
-            double fd = 0.;
-            for (uint64_t i = 0; i < sl; ++i) fd += derivs[i] * (op[i] - om[i]) / (2. * eps);
-            EXPECT_NEAR(gd[c], fd, 1e-6);
-        }
+template<typename T>
+void check_cuda_log_sig_combine() {
+    const uint64_t dim = 2, deg = 4;
+    ASSERT_EQ(0, prepare_log_sig_cuda(dim, deg, 3, false));
+    ASSERT_EQ(0, prepare_branched_log_sig_cuda(dim, deg, 3, true, false));
+    const auto log_sig = [] { if constexpr (std::is_same_v<T, float>) return &::log_sig_from_path_cuda_f; else return &::log_sig_from_path_cuda_d; }();
+    const auto branched_log_sig = [] { if constexpr (std::is_same_v<T, float>) return &::branched_log_sig_from_path_cuda_f; else return &::branched_log_sig_from_path_cuda_d; }();
+    const auto combine = [] { if constexpr (std::is_same_v<T, float>) return &::log_sig_combine_cuda_f; else return &::log_sig_combine_cuda_d; }();
+    const auto backprop = [] { if constexpr (std::is_same_v<T, float>) return &::log_sig_combine_backprop_cuda_f; else return &::log_sig_combine_backprop_cuda_d; }();
+    const auto branched_combine = [] { if constexpr (std::is_same_v<T, float>) return &::branched_log_sig_combine_cuda_f; else return &::branched_log_sig_combine_cuda_d; }();
+    const auto branched_backprop = [] { if constexpr (std::is_same_v<T, float>) return &::branched_log_sig_combine_backprop_cuda_f; else return &::branched_log_sig_combine_backprop_cuda_d; }();
+    for (const bool words : { true, false }) {
+        check_cuda_combine<T>(words ? log_sig_length_(dim, deg) : compute_branched_log_sig_length(dim, deg, true), false,
+            [&](const T* path, T* out, uint64_t n) { return (words ? log_sig : branched_log_sig)(path, out, 1, n, dim, deg, false); },
+            [&](const T* left, const T* right, T* out) { return (words ? combine : branched_combine)(left, right, out, 1, dim, deg); },
+            [&](const T* derivs, T* left_grad, T* right_grad, const T* left, const T* right) {
+                return (words ? backprop : branched_backprop)(derivs, left_grad, right_grad, left, right, 1, dim, deg);
+            });
     }
 }
 
@@ -120,31 +147,19 @@ void check_cuda_log_sig_ops() {
     const double tol = std::is_same_v<T, float> ? 1e-3 : 1e-10;
 
     std::vector<T> path1 = { T(0), T(0), T(0.2), T(-0.15), T(0.35), T(0.25) };
-    std::vector<T> disp = { T(-0.1), T(0.3) };
-    std::vector<T> path_full = path1;
-    path_full.push_back(path1[4] + disp[0]);
-    path_full.push_back(path1[5] + disp[1]);
 
-    DeviceBuffer<T> d_p1(path1), d_pfull(path_full), d_disp(disp);
-    DeviceBuffer<T> d_ls1(lsl), d_ls_join(lsl), d_ls_full(lsl), d_sig_exp(sl), d_sig_ref(sl);
+    DeviceBuffer<T> d_p1(path1), d_ls1(lsl), d_sig_exp(sl), d_sig_ref(sl);
     if constexpr (std::is_same_v<T, float>) {
         ASSERT_EQ(0, log_sig_from_path_cuda_f(d_p1.data(), d_ls1.data(), 1, 3, dim, deg));
-        ASSERT_EQ(0, log_sig_join_cuda_f(d_ls1.data(), d_disp.data(), d_ls_join.data(), 1, dim, deg));
-        ASSERT_EQ(0, log_sig_from_path_cuda_f(d_pfull.data(), d_ls_full.data(), 1, 4, dim, deg));
         ASSERT_EQ(0, logsig_to_sig_cuda_f(d_ls1.data(), d_sig_exp.data(), 1, dim, deg, 2, true));
         ASSERT_EQ(0, signature_cuda_f(d_p1.data(), d_sig_ref.data(), 1, dim, 3, deg, false, false, 1.f, true));
     } else {
         ASSERT_EQ(0, log_sig_from_path_cuda_d(d_p1.data(), d_ls1.data(), 1, 3, dim, deg));
-        ASSERT_EQ(0, log_sig_join_cuda_d(d_ls1.data(), d_disp.data(), d_ls_join.data(), 1, dim, deg));
-        ASSERT_EQ(0, log_sig_from_path_cuda_d(d_pfull.data(), d_ls_full.data(), 1, 4, dim, deg));
         ASSERT_EQ(0, logsig_to_sig_cuda_d(d_ls1.data(), d_sig_exp.data(), 1, dim, deg, 2, true));
         ASSERT_EQ(0, signature_cuda_d(d_p1.data(), d_sig_ref.data(), 1, dim, 3, deg, false, false, 1., true));
     }
     EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-    auto ls_join = d_ls_join.download(), ls_full = d_ls_full.download();
     auto sig_exp = d_sig_exp.download(), sig_ref = d_sig_ref.download();
-    for (uint64_t i = 0; i < lsl; ++i)
-        EXPECT_NEAR(static_cast<double>(ls_join[i]), static_cast<double>(ls_full[i]), tol);
     for (uint64_t i = 0; i < sl; ++i)
         EXPECT_NEAR(static_cast<double>(sig_exp[i]), static_cast<double>(sig_ref[i]), tol);
 
@@ -152,14 +167,11 @@ void check_cuda_log_sig_ops() {
     for (uint64_t i = 0; i < lsl; ++i) d_ls[i] = static_cast<T>(0.15 * (i + 1));
     for (uint64_t i = 0; i < sl; ++i) d_sig[i] = static_cast<T>(0.1 * (i + 1));
     DeviceBuffer<T> d_ls_deriv(d_ls), d_sig_deriv(d_sig);
-    DeviceBuffer<T> d_grad_ls(lsl), d_grad_disp(dim), d_grad_path(path1.size()), d_grad_exp_ls(lsl);
+    DeviceBuffer<T> d_grad_path(path1.size()), d_grad_exp_ls(lsl);
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, log_sig_join_backprop_cuda_f(d_ls_deriv.data(), d_grad_ls.data(), d_grad_disp.data(), d_ls1.data(), d_disp.data(), 1, dim, deg));
         ASSERT_EQ(0, logsig_to_sig_backprop_cuda_f(d_ls1.data(), d_grad_exp_ls.data(), d_sig_deriv.data(), 1, dim, deg, 2, true));
         ASSERT_EQ(0, log_sig_from_path_backprop_cuda_f(d_ls_deriv.data(), d_grad_path.data(), d_p1.data(), 1, 3, dim, deg));
-        DeviceBuffer<float> d_c_out(lsl), d_c1(lsl), d_c2(lsl), d_s2l_out(sl);
-        ASSERT_EQ(0, log_sig_combine_cuda_f(d_ls1.data(), d_ls1.data(), d_c_out.data(), 1, dim, deg));
-        ASSERT_EQ(0, log_sig_combine_backprop_cuda_f(d_ls_deriv.data(), d_c1.data(), d_c2.data(), d_ls1.data(), d_ls1.data(), 1, dim, deg));
+        DeviceBuffer<float> d_s2l_out(sl);
         ASSERT_EQ(0, sig_to_log_sig_backprop_cuda_f(d_sig_ref.data(), d_s2l_out.data(), d_ls_deriv.data(), 1, dim, deg, 2, true));
         EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
         for (float v : d_grad_path.download()) EXPECT_TRUE(std::isfinite(v));
@@ -205,7 +217,6 @@ void check_cuda_kernels_and_branched() {
     std::vector<T> g = make_gram(p1, p2, dim, len1, len2);
     const uint64_t g_len = (len1 - 1) * (len2 - 1);
     const uint64_t depth = 2;
-    const double tol = std::is_same_v<T, float> ? 1e-4 : 1e-10;
 
     DeviceBuffer<T> d_p1(p1), d_p2(p2), d_g(g), d_one(std::vector<T>{ T(1) });
     DeviceBuffer<T> d_bk_fd(1), d_bk_grad_fd(g_len);
@@ -247,58 +258,14 @@ void check_cuda_kernels_and_branched() {
     EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
     EXPECT_GT(d_bk_fd.download()[0], T(0));
 
-    // branched_log_sig_join_cuda & float branched ops
-    const uint64_t max_nodes = 2;
-    ASSERT_EQ(0, prepare_branched_sig_cuda(dim, max_nodes, true, false));
-    ASSERT_EQ(0, prepare_branched_log_sig_cuda(dim, max_nodes, 3, true, false));
-    const uint64_t bls_len = compute_branched_log_sig_length(dim, max_nodes, true);
-    const uint64_t bs_len = compute_branched_sig_length(dim, max_nodes, true);
-    std::vector<T> disp = { T(0.2), T(-0.1) };
-    std::vector<T> p1_ext = p1;
-    p1_ext.push_back(p1[p1.size() - 2] + disp[0]);
-    p1_ext.push_back(p1[p1.size() - 1] + disp[1]);
-
-    DeviceBuffer<T> d_disp(disp), d_p1_ext(p1_ext), d_bls(bls_len), d_bls_join(bls_len), d_bls_ext(bls_len);
-    DeviceBuffer<T> d_derivs(std::vector<T>(bls_len, T(1))), d_grad_bls(bls_len), d_grad_disp(dim);
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, branched_log_sig_from_path_cuda_f(d_p1.data(), d_bls.data(), 1, len1, dim, max_nodes));
-        ASSERT_EQ(0, branched_log_sig_join_cuda_f(d_bls.data(), d_disp.data(), d_bls_join.data(), 1, dim, max_nodes, false));
-        ASSERT_EQ(0, branched_log_sig_from_path_cuda_f(d_p1_ext.data(), d_bls_ext.data(), 1, len1 + 1, dim, max_nodes));
-        ASSERT_EQ(0, branched_log_sig_join_backprop_cuda_f(d_derivs.data(), d_grad_bls.data(), d_grad_disp.data(), d_bls.data(), d_disp.data(), 1, dim, max_nodes, false));
-        DeviceBuffer<float> d_bsig(bs_len), d_bsig_comb(bs_len), d_o1(bs_len), d_o2(bs_len), d_bderiv(std::vector<float>(bs_len, 1.f));
-        ASSERT_EQ(0, branched_sig_cuda_f(d_p1.data(), d_bsig.data(), 1, dim, len1, max_nodes, false, false, 1.f, true, true));
-        ASSERT_EQ(0, branched_sig_combine_cuda_f(d_bsig.data(), d_bsig.data(), d_bsig_comb.data(), 1, dim, max_nodes, true, true));
-        ASSERT_EQ(0, branched_sig_combine_backprop_cuda_f(d_bsig.data(), d_bsig.data(), d_bderiv.data(), d_o1.data(), d_o2.data(), 1, dim, max_nodes, true, true));
         std::vector<uint64_t> tree_data = { 1, 1, 0, 0 }; // 1 forest, 1 tree (root label 0, 0 children)
         ASSERT_EQ(0, prepare_branched_sig_coef_cuda(tree_data.data(), tree_data.size(), dim, dim, 1, false, false));
         DeviceBuffer<float> d_coefs(1), d_cderiv(std::vector<float>{ 1.f }), d_cgrad(p1.size());
         ASSERT_EQ(0, branched_sig_coef_cuda_f(d_p1.data(), d_coefs.data(), tree_data.data(), tree_data.size(), 1, dim, len1, 1, false, false, 1.f, false));
         ASSERT_EQ(0, branched_sig_coef_backprop_cuda_f(d_p1.data(), d_cgrad.data(), d_coefs.data(), d_cderiv.data(), tree_data.data(), tree_data.size(), 1, dim, len1, 1, false, false, 1.f, false));
         EXPECT_NEAR(d_coefs.download()[0], p1[(len1 - 1) * dim] - p1[0], 1e-5f);
-    } else {
-        ASSERT_EQ(0, branched_log_sig_from_path_cuda_d(d_p1.data(), d_bls.data(), 1, len1, dim, max_nodes));
-        ASSERT_EQ(0, branched_log_sig_join_cuda_d(d_bls.data(), d_disp.data(), d_bls_join.data(), 1, dim, max_nodes, false));
-        ASSERT_EQ(0, branched_log_sig_from_path_cuda_d(d_p1_ext.data(), d_bls_ext.data(), 1, len1 + 1, dim, max_nodes));
-        ASSERT_EQ(0, branched_log_sig_join_backprop_cuda_d(d_derivs.data(), d_grad_bls.data(), d_grad_disp.data(), d_bls.data(), d_disp.data(), 1, dim, max_nodes, false));
-        EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-        auto gd = d_grad_disp.download();
-        const double eps = 1e-6;
-        for (uint64_t c = 0; c < dim; ++c) {
-            std::vector<double> dp = disp, dm = disp;
-            dp[c] += eps; dm[c] -= eps;
-            DeviceBuffer<double> d_dp(dp), d_dm(dm), d_op(bls_len), d_om(bls_len);
-            ASSERT_EQ(0, branched_log_sig_join_cuda_d(d_bls.data(), d_dp.data(), d_op.data(), 1, dim, max_nodes, false));
-            ASSERT_EQ(0, branched_log_sig_join_cuda_d(d_bls.data(), d_dm.data(), d_om.data(), 1, dim, max_nodes, false));
-            auto op = d_op.download(), om = d_om.download();
-            double fd = 0.;
-            for (uint64_t i = 0; i < bls_len; ++i) fd += (op[i] - om[i]) / (2. * eps);
-            EXPECT_NEAR(gd[c], fd, 1e-6);
-        }
     }
-    EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
-    auto bls_join = d_bls_join.download(), bls_ext = d_bls_ext.download();
-    for (uint64_t i = 0; i < bls_len; ++i)
-        EXPECT_NEAR(static_cast<double>(bls_join[i]), static_cast<double>(bls_ext[i]), tol);
 }
 
 // Single-pair calls of the infinite-depth kernel functions in dimension 2. Corrected paths have levels 1 and 2.
@@ -500,8 +467,10 @@ void check_cuda_stream() {
 
 } // namespace
 
-TEST(cAbiCoverageCudaTest, LinearSigAndJoinFloat) { check_cuda_linear_sig_and_join<float>(); }
-TEST(cAbiCoverageCudaTest, LinearSigAndJoinDouble) { check_cuda_linear_sig_and_join<double>(); }
+TEST(cAbiCoverageCudaTest, SigCombineFloat) { check_cuda_sig_combine<float>(); }
+TEST(cAbiCoverageCudaTest, SigCombineDouble) { check_cuda_sig_combine<double>(); }
+TEST(cAbiCoverageCudaTest, LogSigCombineFloat) { check_cuda_log_sig_combine<float>(); }
+TEST(cAbiCoverageCudaTest, LogSigCombineDouble) { check_cuda_log_sig_combine<double>(); }
 TEST(cAbiCoverageCudaTest, LogSigOpsFloat) { check_cuda_log_sig_ops<float>(); }
 TEST(cAbiCoverageCudaTest, LogSigOpsDouble) { check_cuda_log_sig_ops<double>(); }
 TEST(cAbiCoverageCudaTest, KernelsAndBranchedFloat) { check_cuda_kernels_and_branched<float>(); }

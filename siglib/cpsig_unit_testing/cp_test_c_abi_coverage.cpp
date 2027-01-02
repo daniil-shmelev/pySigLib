@@ -39,65 +39,128 @@ std::vector<T> make_gram(const std::vector<T>& p1, const std::vector<T>& p2, uin
     return out;
 }
 
+enum class Basis { Words, Trees, Forests };
+
+// Expanded signatures, or method-3 logarithms when `log` is set.
 template<typename T>
-void check_linear_sig_and_join() {
-    const uint64_t dim = 2, deg = 3;
-    const uint64_t sl = sig_length(dim, deg);
-    const double tol = std::is_same_v<T, float> ? 1e-4 : 1e-11;
-
-    std::vector<T> disp = { T(0.3), T(-0.2) };
-    std::vector<T> lin_out(sl), path_out(sl);
-    std::vector<T> two_pt = { T(0), T(0), disp[0], disp[1] };
-
+std::vector<T> path_features(const T* path, uint64_t length, uint64_t dim, uint64_t deg, Basis basis, bool log) {
+    const bool planar = basis == Basis::Forests;
+    std::vector<T> out(basis == Basis::Words
+        ? (log ? log_sig_length(dim, deg) : sig_length(dim, deg))
+        : (log ? branched_log_sig_length(dim, deg, planar) : branched_sig_length(dim, deg, planar)));
+    int err;
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, linear_sig_f(disp.data(), lin_out.data(), 1, dim, deg, true, 1));
-        ASSERT_EQ(0, signature_f(two_pt.data(), path_out.data(), 1, dim, 2, deg, false, false, 1.f, true, 1));
+        if (basis == Basis::Words)
+            err = log ? log_sig_from_path_f(path, out.data(), 1, length, dim, deg)
+                : signature_f(path, out.data(), 1, dim, length, deg);
+        else
+            err = log ? branched_log_sig_from_path_f(path, out.data(), 1, length, dim, deg)
+                : branched_sig_f(path, out.data(), 1, dim, length, deg, 1, false, false, 1.f, planar);
     } else {
-        ASSERT_EQ(0, linear_sig_d(disp.data(), lin_out.data(), 1, dim, deg, true, 1));
-        ASSERT_EQ(0, signature_d(two_pt.data(), path_out.data(), 1, dim, 2, deg, false, false, 1., true, 1));
+        if (basis == Basis::Words)
+            err = log ? log_sig_from_path_d(path, out.data(), 1, length, dim, deg)
+                : signature_d(path, out.data(), 1, dim, length, deg);
+        else
+            err = log ? branched_log_sig_from_path_d(path, out.data(), 1, length, dim, deg)
+                : branched_sig_d(path, out.data(), 1, dim, length, deg, 1, false, false, 1., planar);
     }
-    for (uint64_t i = 0; i < sl; ++i)
-        EXPECT_NEAR(static_cast<double>(lin_out[i]), static_cast<double>(path_out[i]), tol);
+    EXPECT_EQ(0, err);
+    return out;
+}
 
-    std::vector<T> path1 = { T(0), T(0), T(0.2), T(-0.1), T(0.4), T(0.3) };
-    std::vector<T> sig1(sl), joined(sl), combined(sl);
+template<typename T>
+int call_combine(const T* left, const T* right, T* out, uint64_t dim, uint64_t deg, Basis basis, bool log) {
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, signature_f(path1.data(), sig1.data(), 1, dim, 3, deg, false, false, 1.f, true, 1));
-        ASSERT_EQ(0, sig_join_f(sig1.data(), disp.data(), joined.data(), 1, dim, deg, false, true, 1));
-        ASSERT_EQ(0, sig_combine_f(sig1.data(), lin_out.data(), combined.data(), 1, dim, deg, true, 1));
+        if (basis == Basis::Words)
+            return log ? log_sig_combine_f(left, right, out, 1, dim, deg) : sig_combine_f(left, right, out, 1, dim, deg);
+        return log ? branched_log_sig_combine_f(left, right, out, 1, dim, deg)
+            : branched_sig_combine_f(left, right, out, 1, dim, deg, 1, basis == Basis::Forests);
     } else {
-        ASSERT_EQ(0, signature_d(path1.data(), sig1.data(), 1, dim, 3, deg, false, false, 1., true, 1));
-        ASSERT_EQ(0, sig_join_d(sig1.data(), disp.data(), joined.data(), 1, dim, deg, false, true, 1));
-        ASSERT_EQ(0, sig_combine_d(sig1.data(), lin_out.data(), combined.data(), 1, dim, deg, true, 1));
+        if (basis == Basis::Words)
+            return log ? log_sig_combine_d(left, right, out, 1, dim, deg) : sig_combine_d(left, right, out, 1, dim, deg);
+        return log ? branched_log_sig_combine_d(left, right, out, 1, dim, deg)
+            : branched_sig_combine_d(left, right, out, 1, dim, deg, 1, basis == Basis::Forests);
     }
-    for (uint64_t i = 0; i < sl; ++i)
-        EXPECT_NEAR(static_cast<double>(joined[i]), static_cast<double>(combined[i]), tol);
+}
 
-    std::vector<T> d_out(sl), d_sig(sl), d_disp(dim);
-    for (uint64_t i = 0; i < sl; ++i) d_out[i] = static_cast<T>(0.1 * (i + 1));
+template<typename T>
+int call_combine_backprop(const T* derivs, T* d_left, T* d_right, const T* left, const T* right, uint64_t dim, uint64_t deg, Basis basis, bool log) {
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, sig_join_backprop_f(d_out.data(), d_sig.data(), d_disp.data(), sig1.data(), disp.data(), 1, dim, deg, false, true, 1));
-        std::vector<T> d_s1(sl), d_s2(sl);
-        ASSERT_EQ(0, sig_combine_backprop_f(d_out.data(), d_s1.data(), d_s2.data(), sig1.data(), lin_out.data(), 1, dim, deg, true, 1));
-        for (uint64_t i = 0; i < sl; ++i)
-            EXPECT_NEAR(static_cast<double>(d_sig[i]), static_cast<double>(d_s1[i]), 1e-3);
+        if (basis == Basis::Words)
+            return log ? log_sig_combine_backprop_f(derivs, d_left, d_right, left, right, 1, dim, deg)
+                : sig_combine_backprop_f(derivs, d_left, d_right, left, right, 1, dim, deg);
+        return log ? branched_log_sig_combine_backprop_f(derivs, d_left, d_right, left, right, 1, dim, deg)
+            : branched_sig_combine_backprop_f(left, right, derivs, d_left, d_right, 1, dim, deg, 1, basis == Basis::Forests);
     } else {
-        ASSERT_EQ(0, sig_join_backprop_d(d_out.data(), d_sig.data(), d_disp.data(), sig1.data(), disp.data(), 1, dim, deg, false, true, 1));
-        const double eps = 1e-6;
-        for (uint64_t c = 0; c < dim; ++c) {
-            std::vector<double> dp = disp, dm = disp, op(sl), om(sl);
-            dp[c] += eps; dm[c] -= eps;
-            ASSERT_EQ(0, sig_join_d(sig1.data(), dp.data(), op.data(), 1, dim, deg, false, true, 1));
-            ASSERT_EQ(0, sig_join_d(sig1.data(), dm.data(), om.data(), 1, dim, deg, false, true, 1));
-            double fd = 0.;
-            for (uint64_t i = 0; i < sl; ++i) fd += d_out[i] * (op[i] - om[i]) / (2. * eps);
-            EXPECT_NEAR(d_disp[c], fd, 1e-6);
+        if (basis == Basis::Words)
+            return log ? log_sig_combine_backprop_d(derivs, d_left, d_right, left, right, 1, dim, deg)
+                : sig_combine_backprop_d(derivs, d_left, d_right, left, right, 1, dim, deg);
+        return log ? branched_log_sig_combine_backprop_d(derivs, d_left, d_right, left, right, 1, dim, deg)
+            : branched_sig_combine_backprop_d(left, right, derivs, d_left, d_right, 1, dim, deg, 1, basis == Basis::Forests);
+    }
+}
+
+template<typename T>
+std::vector<T> combine(const std::vector<T>& left, const std::vector<T>& right, uint64_t dim, uint64_t deg, Basis basis, bool log) {
+    std::vector<T> out(left.size());
+    EXPECT_EQ(0, call_combine(left.data(), right.data(), out.data(), dim, deg, basis, log));
+    return out;
+}
+
+// Splitting a path at any interior point, so that either factor can be a single segment.
+template<typename T>
+void check_combine(Basis basis, bool log) {
+    const uint64_t dim = 2, length = 5;
+    const double tol = std::is_same_v<T, float> ? 1e-5 : 1e-13;
+    const double fd_tol = std::is_same_v<T, float> ? 1e-4 : 1e-8;
+    const bool planar = basis == Basis::Forests;
+    const std::vector<T> path = { T(0), T(0), T(0.2), T(-0.15), T(0.35), T(0.25), T(0.25), T(0.55), T(0.6), T(0.3) };
+    for (uint64_t deg = 1; deg <= 4; ++deg) {
+        if (basis == Basis::Words)
+            ASSERT_EQ(0, prepare_log_sig(dim, deg, 3, false));
+        else
+            ASSERT_EQ(0, prepare_branched_log_sig(dim, deg, planar ? 3 : 0, planar, false));
+        const auto whole = path_features(path.data(), length, dim, deg, basis, log);
+        for (uint64_t split = 1; split + 1 < length; ++split) {
+            SCOPED_TRACE(::testing::Message() << "degree " << deg << " split " << split);
+            const auto left = path_features(path.data(), split + 1, dim, deg, basis, log);
+            const auto right = path_features(path.data() + split * dim, length - split, dim, deg, basis, log);
+            const auto out = combine(left, right, dim, deg, basis, log);
+            for (uint64_t i = 0; i < whole.size(); ++i)
+                EXPECT_NEAR(out[i], whole[i], tol);
+
+            std::vector<T> derivs(whole.size()), d_left(whole.size()), d_right(whole.size());
+            for (uint64_t i = 0; i < derivs.size(); ++i) derivs[i] = static_cast<T>(std::sin(0.7 * (i + 1)));
+            ASSERT_EQ(0, call_combine_backprop(derivs.data(), d_left.data(), d_right.data(), left.data(), right.data(), dim, deg, basis, log));
+            // The leading scalar of a signature is a constant.
+            const double eps = 1e-5;
+            for (uint64_t side = 0; side < 2; ++side)
+                for (uint64_t k = log ? 0 : 1; k < whole.size(); ++k) {
+                    std::vector<double> l(left.begin(), left.end()), r(right.begin(), right.end());
+                    double& x = side ? r[k] : l[k];
+                    x += eps;
+                    const auto plus = combine(l, r, dim, deg, basis, log);
+                    x -= 2. * eps;
+                    const auto minus = combine(l, r, dim, deg, basis, log);
+                    double fd = 0.;
+                    for (uint64_t i = 0; i < plus.size(); ++i) fd += derivs[i] * (plus[i] - minus[i]) / (2. * eps);
+                    EXPECT_NEAR(side ? d_right[k] : d_left[k], fd, fd_tol);
+                }
         }
     }
 }
 
 template<typename T>
-void check_log_sig_join_and_exp() {
+void check_combine_all() {
+    for (Basis basis : { Basis::Words, Basis::Trees, Basis::Forests }) {
+        SCOPED_TRACE(::testing::Message() << "basis " << static_cast<int>(basis));
+        check_combine<T>(basis, false);
+        if (basis != Basis::Trees) check_combine<T>(basis, true);
+    }
+}
+
+template<typename T>
+void check_logsig_to_sig() {
     const uint64_t dim = 2, deg = 3;
     ASSERT_EQ(0, prepare_log_sig(dim, deg, 2, false));
     ASSERT_EQ(0, prepare_log_sig(dim, deg, 3, false));
@@ -106,57 +169,34 @@ void check_log_sig_join_and_exp() {
     const double tol = std::is_same_v<T, float> ? 1e-3 : 1e-10;
 
     std::vector<T> path1 = { T(0), T(0), T(0.2), T(-0.15), T(0.35), T(0.25) };
-    std::vector<T> disp = { T(-0.1), T(0.3) };
-    std::vector<T> path_full = path1;
-    path_full.push_back(path1[4] + disp[0]);
-    path_full.push_back(path1[5] + disp[1]);
 
-    std::vector<T> ls1(lsl), ls_joined(lsl), ls_full(lsl), sig_exp(sl), sig_ref(sl);
+    std::vector<T> ls1(lsl), sig_exp(sl), sig_ref(sl);
     if constexpr (std::is_same_v<T, float>) {
         ASSERT_EQ(0, log_sig_from_path_f(path1.data(), ls1.data(), 1, 3, dim, deg, 1));
-        ASSERT_EQ(0, log_sig_join_f(ls1.data(), disp.data(), ls_joined.data(), 1, dim, deg, 1));
-        ASSERT_EQ(0, log_sig_from_path_f(path_full.data(), ls_full.data(), 1, 4, dim, deg, 1));
         ASSERT_EQ(0, logsig_to_sig_f(ls1.data(), sig_exp.data(), 1, dim, deg, false, false, 2, true, 1));
         ASSERT_EQ(0, signature_f(path1.data(), sig_ref.data(), 1, dim, 3, deg, false, false, 1.f, true, 1));
     } else {
         ASSERT_EQ(0, log_sig_from_path_d(path1.data(), ls1.data(), 1, 3, dim, deg, 1));
-        ASSERT_EQ(0, log_sig_join_d(ls1.data(), disp.data(), ls_joined.data(), 1, dim, deg, 1));
-        ASSERT_EQ(0, log_sig_from_path_d(path_full.data(), ls_full.data(), 1, 4, dim, deg, 1));
         ASSERT_EQ(0, logsig_to_sig_d(ls1.data(), sig_exp.data(), 1, dim, deg, false, false, 2, true, 1));
         ASSERT_EQ(0, signature_d(path1.data(), sig_ref.data(), 1, dim, 3, deg, false, false, 1., true, 1));
     }
-    for (uint64_t i = 0; i < lsl; ++i)
-        EXPECT_NEAR(static_cast<double>(ls_joined[i]), static_cast<double>(ls_full[i]), tol);
     for (uint64_t i = 0; i < sl; ++i)
         EXPECT_NEAR(static_cast<double>(sig_exp[i]), static_cast<double>(sig_ref[i]), tol);
 
-    std::vector<T> d_ls(lsl), d_ls_in(lsl), d_disp(dim);
+    std::vector<T> d_ls(lsl);
     std::vector<T> d_sig(sl), d_ls_exp(lsl);
     for (uint64_t i = 0; i < lsl; ++i) d_ls[i] = static_cast<T>(0.15 * (i + 1));
     for (uint64_t i = 0; i < sl; ++i) d_sig[i] = static_cast<T>(0.1 * (i + 1));
 
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, log_sig_join_backprop_f(d_ls.data(), d_ls_in.data(), d_disp.data(), ls1.data(), disp.data(), 1, dim, deg, 1));
         ASSERT_EQ(0, logsig_to_sig_backprop_f(ls1.data(), d_ls_exp.data(), d_sig.data(), 1, dim, deg, false, false, 2, true, 1));
-        std::vector<T> d_path(path1.size()), d_ls_b1(lsl), d_ls_b2(lsl), d_sig_out(sl);
+        std::vector<T> d_path(path1.size()), d_sig_out(sl);
         ASSERT_EQ(0, log_sig_from_path_backprop_f(d_ls.data(), d_path.data(), path1.data(), 1, 3, dim, deg, 1));
-        ASSERT_EQ(0, log_sig_combine_backprop_f(d_ls.data(), d_ls_b1.data(), d_ls_b2.data(), ls1.data(), ls1.data(), 1, dim, deg, 1));
         ASSERT_EQ(0, sig_to_log_sig_backprop_f(sig_ref.data(), d_sig_out.data(), d_ls.data(), 1, dim, deg, false, false, 2, true, 1));
-        for (T v : d_disp) EXPECT_TRUE(std::isfinite(v));
         for (T v : d_ls_exp) EXPECT_TRUE(std::isfinite(v));
     } else {
-        ASSERT_EQ(0, log_sig_join_backprop_d(d_ls.data(), d_ls_in.data(), d_disp.data(), ls1.data(), disp.data(), 1, dim, deg, 1));
         ASSERT_EQ(0, logsig_to_sig_backprop_d(ls1.data(), d_ls_exp.data(), d_sig.data(), 1, dim, deg, false, false, 2, true, 1));
         const double eps = 1e-6;
-        for (uint64_t c = 0; c < dim; ++c) {
-            std::vector<double> dp = disp, dm = disp, op(lsl), om(lsl);
-            dp[c] += eps; dm[c] -= eps;
-            ASSERT_EQ(0, log_sig_join_d(ls1.data(), dp.data(), op.data(), 1, dim, deg, 1));
-            ASSERT_EQ(0, log_sig_join_d(ls1.data(), dm.data(), om.data(), 1, dim, deg, 1));
-            double fd = 0.;
-            for (uint64_t i = 0; i < lsl; ++i) fd += d_ls[i] * (op[i] - om[i]) / (2. * eps);
-            EXPECT_NEAR(d_disp[c], fd, 1e-6);
-        }
         for (uint64_t k = 0; k < lsl; ++k) {
             std::vector<double> lp = ls1, lm = ls1, op(sl), om(sl);
             lp[k] += eps; lm[k] -= eps;
@@ -234,34 +274,24 @@ void check_kernels_and_branched() {
     }
     EXPECT_TRUE(std::isfinite(bk_fd) && bk_fd > T(0));
 
-    // branched_log_sig_join & branched_sig_to_log_sig_backprop
+    // branched_sig_to_log_sig_backprop
     const uint64_t max_nodes = 2;
     ASSERT_EQ(0, prepare_branched_sig(dim, max_nodes, true, false));
     ASSERT_EQ(0, prepare_branched_log_sig(dim, max_nodes, 3, true, false));
     ASSERT_EQ(0, prepare_branched_log_sig(dim, max_nodes, 0, true, false));
     const uint64_t bls_len = branched_log_sig_length(dim, max_nodes, true);
     const uint64_t bs_len = branched_sig_length(dim, max_nodes, true);
-    std::vector<T> disp = { T(0.2), T(-0.1) };
-    std::vector<T> p1_ext = p1;
-    p1_ext.push_back(p1[p1.size() - 2] + disp[0]);
-    p1_ext.push_back(p1[p1.size() - 1] + disp[1]);
-    std::vector<T> bls(bls_len), bls_joined(bls_len), bls_ext(bls_len);
-    std::vector<T> d_bls(bls_len, T(1)), d_bls_in(bls_len), d_disp(dim);
+    std::vector<T> d_bls(bls_len, T(1));
     std::vector<T> bsig(bs_len), bsig_ls(bs_len), d_bsig_out(bs_len);
     std::vector<T> d_bsig_ls(bs_len, T(0.5));
     if constexpr (std::is_same_v<T, float>) {
-        ASSERT_EQ(0, branched_log_sig_from_path_f(p1.data(), bls.data(), 1, len1, dim, max_nodes, 1));
-        ASSERT_EQ(0, branched_log_sig_join_f(bls.data(), disp.data(), bls_joined.data(), 1, dim, max_nodes, false, 1));
-        ASSERT_EQ(0, branched_log_sig_from_path_f(p1_ext.data(), bls_ext.data(), 1, len1 + 1, dim, max_nodes, 1));
-        ASSERT_EQ(0, branched_log_sig_join_backprop_f(d_bls.data(), d_bls_in.data(), d_disp.data(), bls.data(), disp.data(), 1, dim, max_nodes, false, 1));
         std::vector<float> d_path(p1.size());
         ASSERT_EQ(0, branched_log_sig_from_path_backprop_f(d_bls.data(), d_path.data(), p1.data(), 1, len1, dim, max_nodes, 1));
         ASSERT_EQ(0, branched_sig_f(p1.data(), bsig.data(), 1, dim, len1, max_nodes, 1, false, false, 1.f, true, true));
         ASSERT_EQ(0, branched_sig_to_log_sig_f(bsig.data(), bsig_ls.data(), 1, dim, max_nodes, 0, 1, true, true));
         ASSERT_EQ(0, branched_sig_to_log_sig_backprop_f(bsig.data(), d_bsig_ls.data(), d_bsig_out.data(), 1, dim, max_nodes, 0, 1, true, true));
-        std::vector<float> d_p_bsig(p1.size()), d_c1(bs_len), d_c2(bs_len);
+        std::vector<float> d_p_bsig(p1.size());
         ASSERT_EQ(0, branched_sig_backprop_f(p1.data(), d_p_bsig.data(), d_bsig_ls.data(), bsig.data(), 1, dim, len1, max_nodes, 1, false, false, 1.f, true, true));
-        ASSERT_EQ(0, branched_sig_combine_backprop_f(bsig.data(), bsig.data(), d_bsig_ls.data(), d_c1.data(), d_c2.data(), 1, dim, max_nodes, 1, true, true));
         // Also cover sig_backprop_f and transform_path_backprop_f
         const uint64_t sl = sig_length(dim, 2);
         std::vector<float> s_f(sl), ds_f(sl, 1.f), dp_f(p1.size());
@@ -277,23 +307,10 @@ void check_kernels_and_branched() {
         ASSERT_EQ(0, branched_sig_coef_backprop_f(p1.data(), c_grad.data(), coefs.data(), c_derivs.data(), tree_data.data(), tree_data.size(), 1, dim, len1, 1, 1, false, false, 1.f, false));
         EXPECT_NEAR(coefs[0], p1[(len1 - 1) * dim] - p1[0], 1e-5f);
     } else {
-        ASSERT_EQ(0, branched_log_sig_from_path_d(p1.data(), bls.data(), 1, len1, dim, max_nodes, 1));
-        ASSERT_EQ(0, branched_log_sig_join_d(bls.data(), disp.data(), bls_joined.data(), 1, dim, max_nodes, false, 1));
-        ASSERT_EQ(0, branched_log_sig_from_path_d(p1_ext.data(), bls_ext.data(), 1, len1 + 1, dim, max_nodes, 1));
-        ASSERT_EQ(0, branched_log_sig_join_backprop_d(d_bls.data(), d_bls_in.data(), d_disp.data(), bls.data(), disp.data(), 1, dim, max_nodes, false, 1));
         ASSERT_EQ(0, branched_sig_d(p1.data(), bsig.data(), 1, dim, len1, max_nodes, 1, false, false, 1., true, true));
         ASSERT_EQ(0, branched_sig_to_log_sig_d(bsig.data(), bsig_ls.data(), 1, dim, max_nodes, 0, 1, true, true));
         ASSERT_EQ(0, branched_sig_to_log_sig_backprop_d(bsig.data(), d_bsig_ls.data(), d_bsig_out.data(), 1, dim, max_nodes, 0, 1, true, true));
         const double eps = 1e-6;
-        for (uint64_t c = 0; c < dim; ++c) {
-            std::vector<double> dp = disp, dm = disp, op(bls_len), om(bls_len);
-            dp[c] += eps; dm[c] -= eps;
-            ASSERT_EQ(0, branched_log_sig_join_d(bls.data(), dp.data(), op.data(), 1, dim, max_nodes, false, 1));
-            ASSERT_EQ(0, branched_log_sig_join_d(bls.data(), dm.data(), om.data(), 1, dim, max_nodes, false, 1));
-            double fd = 0.;
-            for (uint64_t i = 0; i < bls_len; ++i) fd += d_bls[i] * (op[i] - om[i]) / (2. * eps);
-            EXPECT_NEAR(d_disp[c], fd, 1e-6);
-        }
         for (uint64_t k = 1; k < bs_len; ++k) {
             std::vector<double> bp = bsig, bm = bsig, op(bs_len), om(bs_len);
             bp[k] += eps; bm[k] -= eps;
@@ -304,8 +321,6 @@ void check_kernels_and_branched() {
             EXPECT_NEAR(d_bsig_out[k], fd, 1e-6);
         }
     }
-    for (uint64_t i = 0; i < bls_len; ++i)
-        EXPECT_NEAR(static_cast<double>(bls_joined[i]), static_cast<double>(bls_ext[i]), tol);
 }
 
 // Single-pair calls of the infinite-depth kernel functions in dimension 2. Corrected paths have levels 1 and 2.
@@ -515,10 +530,10 @@ void check_stream() {
 
 } // namespace
 
-TEST(cAbiCoverageCpuTest, LinearSigAndJoinFloat) { check_linear_sig_and_join<float>(); }
-TEST(cAbiCoverageCpuTest, LinearSigAndJoinDouble) { check_linear_sig_and_join<double>(); }
-TEST(cAbiCoverageCpuTest, LogSigJoinAndExpFloat) { check_log_sig_join_and_exp<float>(); }
-TEST(cAbiCoverageCpuTest, LogSigJoinAndExpDouble) { check_log_sig_join_and_exp<double>(); }
+TEST(cAbiCoverageCpuTest, CombineFloat) { check_combine_all<float>(); }
+TEST(cAbiCoverageCpuTest, CombineDouble) { check_combine_all<double>(); }
+TEST(cAbiCoverageCpuTest, LogSigToSigFloat) { check_logsig_to_sig<float>(); }
+TEST(cAbiCoverageCpuTest, LogSigToSigDouble) { check_logsig_to_sig<double>(); }
 TEST(cAbiCoverageCpuTest, KernelsAndBranchedFloat) { check_kernels_and_branched<float>(); }
 TEST(cAbiCoverageCpuTest, KernelsAndBranchedDouble) { check_kernels_and_branched<double>(); }
 TEST(cAbiCoverageCpuTest, BranchedPolyKernelsFloat) { check_branched_poly_kernels<float>(); }

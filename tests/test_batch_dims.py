@@ -181,30 +181,6 @@ class TestLogSigCombine:
         assert result.shape == (*batch_shape, ls_len)
 
 
-class TestSigJoin:
-    @pytest.mark.parametrize("batch_shape", BATCH_SHAPES)
-    def test_shape_and_values(self, batch_shape):
-        path = _random_path(batch_shape, length=5)
-        sig_ = pysiglib.sig(path, DEGREE)
-        disp = np.random.default_rng(99).standard_normal((*batch_shape, DIM))
-        result = pysiglib.sig_join(sig_, disp, DIM, DEGREE)
-
-        sig_len = pysiglib.sig_length(DIM, DEGREE)
-        assert result.shape == (*batch_shape, sig_len)
-
-
-class TestLogSigJoin:
-    @pytest.mark.parametrize("batch_shape", BATCH_SHAPES)
-    def test_shape_and_values(self, batch_shape):
-        path = _random_path(batch_shape, length=5)
-        ls = pysiglib.log_sig(path, DEGREE)
-        disp = np.random.default_rng(99).standard_normal((*batch_shape, DIM))
-        result = pysiglib.log_sig_join(ls, disp, DIM, DEGREE)
-
-        ls_len = pysiglib.log_sig_length(DIM, DEGREE)
-        assert result.shape == (*batch_shape, ls_len)
-
-
 # ---------------------------------------------------------------------------
 # Kernel functions
 # ---------------------------------------------------------------------------
@@ -457,10 +433,3 @@ class TestEmptyBatch:
         path = np.empty((0, LENGTH, DIM), dtype=np.float64)
         result = pysiglib.transform_path(path, time_aug=True)
         assert result.shape == (0, LENGTH, DIM + 1)
-
-    def test_sig_join_empty(self):
-        sig_len = pysiglib.sig_length(DIM, DEGREE)
-        s = np.empty((0, sig_len), dtype=np.float64)
-        d = np.empty((0, DIM), dtype=np.float64)
-        result = pysiglib.sig_join(s, d, DIM, DEGREE)
-        assert result.shape == (0, sig_len)

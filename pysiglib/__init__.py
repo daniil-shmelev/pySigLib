@@ -28,16 +28,6 @@ from .sig.sig import sig_combine, sig
 from .sig.sig_backprop import sig_backprop, sig_combine_backprop
 from .sig.ew_sig import ew_sig, ew_log_sig
 from .sig.ew_sig_backprop import ew_sig_backprop
-from .sig.linear_sig import linear_sig
-from .log_sig.linear_log_sig import linear_log_sig, linear_log_sig_backprop
-from .branched.linear_branched_sig import linear_branched_sig, linear_branched_sig_backprop
-from .branched.linear_branched_log_sig import linear_branched_log_sig, linear_branched_log_sig_backprop
-from .branched.branched_sig_join import branched_sig_join, branched_sig_join_backprop
-from .branched.branched_log_sig_join import branched_log_sig_join, branched_log_sig_join_backprop
-from .sig.sig_join import sig_join
-from .sig.sig_join_backprop import sig_join_backprop
-from .log_sig.log_sig_join import log_sig_join
-from .log_sig.log_sig_join_backprop import log_sig_join_backprop
 from .sig.sig_coef import extract_sig_coef, sig_coef
 from .sig.sig_coef_backprop import sig_coef_backprop
 from .log_sig.log_sig import set_cache_dir, prepare_log_sig, clear_cache, sig_to_log_sig, log_sig
@@ -56,6 +46,7 @@ from .sig.transform_path_backprop import transform_path_backprop
 from .kernels.static_kernels import Context, StaticKernel, LinearKernel, ScaledLinearKernel, RBFKernel, PolynomialKernel, Matern12Kernel, Matern32Kernel, Matern52Kernel, RationalQuadraticKernel
 from .branched.branched_sig import prepare_branched_sig, branched_sig, branched_sig_combine, branched_sig_length
 from .branched.branched_sig_backprop import branched_sig_backprop, branched_sig_combine_backprop
+from .branched.branched_log_sig_combine import branched_log_sig_combine, branched_log_sig_combine_backprop
 from .branched.branched_sig_coef import extract_branched_sig_coef, prepare_branched_sig_coef, branched_sig_coef
 from .branched.branched_sig_coef_backprop import branched_sig_coef_backprop
 from .branched.branched_log_sig import (branched_log_sig, branched_log_sig_length,

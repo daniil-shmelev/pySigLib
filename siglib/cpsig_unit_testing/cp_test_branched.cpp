@@ -580,4 +580,8 @@ TEST(treeEnumerationTest, PreservesBckAndMkwBasisOrdering) {
 TEST(branchedLogSigMethodsTest, BchEmptyBasisPreparation) {
     EXPECT_EQ(prepare_branched_log_sig(2, 0, 3, true, false), 0);
     EXPECT_EQ(prepare_branched_log_sig(0, 3, 3, true, false), 0);
+    for (const auto [dimension, max_nodes] : { std::pair<uint64_t, uint64_t>{2, 0}, {0, 3} }) {
+        EXPECT_EQ(branched_log_sig_combine_d(nullptr, nullptr, nullptr, 2, dimension, max_nodes), 0);
+        EXPECT_EQ(branched_log_sig_combine_backprop_d(nullptr, nullptr, nullptr, nullptr, nullptr, 2, dimension, max_nodes), 0);
+    }
 }

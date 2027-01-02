@@ -376,7 +376,7 @@ const CuMkwBchCache& get_cuda_mkw_bch_cache_(
 	return *static_cast<const CuMkwBchCache*>(found->second.bch.get());
 }
 
-template<typename T, bool Displacement = false>
+template<typename T>
 __device__ __forceinline__ void evaluate_mkw_segment_(
 	const T* left,
 	const T* right,
@@ -389,7 +389,7 @@ __device__ __forceinline__ void evaluate_mkw_segment_(
 		for (uint32_t position = data.segment_label_offsets[q];
 			position < data.segment_label_offsets[q + 1]; ++position) {
 			const uint8_t label = data.segment_labels[position];
-			value *= right[label] - (Displacement ? T(0) : left[label]);
+			value *= right[label] - left[label];
 		}
 		target[data.segment_idx[q]] = value;
 	}
@@ -577,7 +577,7 @@ void branched_log_sig_from_path_cuda_(
 			"CUDA MKW path reduction");
 }
 
-template<typename T, bool Displacement = false>
+template<typename T>
 __device__ __forceinline__ void add_mkw_segment_vjp_(
 	const T* left,
 	const T* right,
@@ -606,13 +606,13 @@ __device__ __forceinline__ void add_mkw_segment_vjp_(
 					if (other == position)
 						continue;
 					const uint8_t other_label = data.segment_labels[other];
-					product *= right[other_label] - (Displacement ? T(0) : left[other_label]);
+					product *= right[other_label] - left[other_label];
 				}
 				derivative += product;
 			}
 		}
 		right_derivs[label] += derivative;
-		if constexpr (!Displacement) left_derivs[label] -= derivative;
+		left_derivs[label] -= derivative;
 	}
 }
 
@@ -1044,24 +1044,20 @@ void branched_log_sig_from_path_backprop_cuda_(
 }
 
 template<typename T, bool Backward>
-__global__ void branched_log_sig_join_kernel_(
-	const T* logsig, const T* displacement, T* out, T* displacement_derivs,
-	const T* derivs, T* workspace, uint64_t dimension, bool prepend,
-	CuMkwBchDeviceData data
+__global__ void branched_log_sig_combine_kernel_(
+	const T* ls1, const T* ls2, T* out, T* d_ls1, T* d_ls2,
+	const T* derivs, T* workspace, CuMkwBchDeviceData data
 ) {
 	const uint64_t row = blockIdx.x;
 	const uint64_t memo_size = data.m2 * data.m;
 	T* memo = workspace + row * memo_size * (Backward ? 2 : 1);
-	T* d_memo = memo + memo_size;
-	const T sign = prepend ? T(-1) : T(1);
-	for (uint64_t k = threadIdx.x; k < memo_size; k += blockDim.x) memo[k] = T(0);
-	__syncthreads();
-	for (uint64_t k = threadIdx.x; k < data.m; k += blockDim.x)
-		memo[k] = sign * logsig[row * data.m + k];
-	evaluate_mkw_segment_<T, true>(nullptr, displacement + row * dimension,
-		memo + data.m, sign, data);
+	for (uint64_t k = threadIdx.x; k < data.m; k += blockDim.x) {
+		memo[k] = ls1[row * data.m + k];
+		memo[data.m + k] = ls2[row * data.m + k];
+	}
 	__syncthreads();
 	if constexpr (Backward) {
+		T* d_memo = memo + memo_size;
 		evaluate_mkw_bch_nodes_<T, false, false, false>(memo, nullptr, nullptr, nullptr, data);
 		for (uint64_t w = 0; w < data.m2; ++w) {
 			const T coefficient = w < 2 ? T(1) : static_cast<T>(data.bch_operations[w - 2].coefficient);
@@ -1070,44 +1066,29 @@ __global__ void branched_log_sig_join_kernel_(
 		}
 		__syncthreads();
 		reverse_mkw_bch_nodes_<T, false, false>(memo, d_memo, nullptr, nullptr, data);
-		for (uint64_t k = threadIdx.x; k < data.m; k += blockDim.x)
-			out[row * data.m + k] = d_memo[k];
-		for (uint64_t k = threadIdx.x; k < dimension; k += blockDim.x)
-			displacement_derivs[row * dimension + k] = T(0);
-		__syncthreads();
-		add_mkw_segment_vjp_<T, true>(nullptr, displacement + row * dimension,
-			d_memo + data.m, nullptr, nullptr,
-			displacement_derivs + row * dimension, dimension, data);
+		for (uint64_t k = threadIdx.x; k < data.m; k += blockDim.x) {
+			d_ls1[row * data.m + k] = d_memo[k];
+			d_ls2[row * data.m + k] = d_memo[data.m + k];
+		}
 	} else {
 		for (uint64_t k = threadIdx.x; k < data.m; k += blockDim.x)
 			out[row * data.m + k] = memo[k] + memo[data.m + k];
 		__syncthreads();
 		evaluate_mkw_bch_nodes_<T, false, false, true>(memo, out + row * data.m, nullptr, nullptr, data);
-		if (prepend)
-			for (uint64_t k = threadIdx.x; k < data.m; k += blockDim.x) out[row * data.m + k] *= sign;
 	}
 }
 
 template<typename T, bool Backward>
-void branched_log_sig_join_cuda_(
-	const T* logsig, const T* displacement, T* out, T* displacement_derivs,
-	const T* derivs, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend
+void launch_mkw_combine_(
+	const T* ls1, const T* ls2, T* out, T* d_ls1, T* d_ls2,
+	const T* derivs, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
 ) {
 	const auto data = get_cuda_mkw_bch_cache_(dimension, max_nodes).device_data();
-	if (batch_size == 0) return;
+	if (batch_size == 0 || data.m == 0) return;
 	const cudaStream_t stream = cusig_active_stream();
-	if (data.m == 0) {
-		if constexpr (Backward) {
-			const uint64_t bytes = checked_mkw_product_(
-				checked_mkw_product_(batch_size, dimension, "MKW join gradient overflow"),
-				sizeof(T), "MKW join gradient byte size overflow");
-			if (bytes) CUDA_CHECK(cudaMemsetAsync(displacement_derivs, 0, bytes, stream));
-		}
-		return;
-	}
 	const uint64_t workspace_bytes = checked_mkw_product_(
-		checked_mkw_product_(data.m2, data.m, "MKW join workspace overflow"),
-		(Backward ? 2 : 1) * sizeof(T), "MKW join workspace byte size overflow");
+		checked_mkw_product_(data.m2, data.m, "MKW combine workspace overflow"),
+		(Backward ? 2 : 1) * sizeof(T), "MKW combine workspace byte size overflow");
 	cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
 	const bool capturing = cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess
 		&& capture_status != cudaStreamCaptureStatusNone;
@@ -1115,19 +1096,20 @@ void branched_log_sig_join_cuda_(
 	if (!capturing) {
 		size_t free_memory = 0, total_memory = 0;
 		CUDA_CHECK(cudaMemGetInfo(&free_memory, &total_memory));
-		const uint64_t reservation = checked_mkw_product_(2, workspace_bytes, "MKW join reservation overflow");
+		const uint64_t reservation = checked_mkw_product_(2, workspace_bytes, "MKW combine reservation overflow");
 		chunk_size = std::min<uint64_t>(chunk_size,
 			std::max<uint64_t>(1, free_memory / reservation));
 	}
 	StreamCudaBuf<T> workspace(
-		checked_mkw_product_(chunk_size, workspace_bytes, "MKW join allocation overflow"),
+		checked_mkw_product_(chunk_size, workspace_bytes, "MKW combine allocation overflow"),
 		stream);
 	for (uint64_t offset = 0; offset < batch_size; offset += chunk_size) {
 		const uint64_t count = std::min(chunk_size, batch_size - offset);
-		branched_log_sig_join_kernel_<T, Backward><<<static_cast<unsigned int>(count), 128, 0, stream>>>(
-			logsig + offset * data.m, displacement + offset * dimension, out + offset * data.m,
-			Backward ? displacement_derivs + offset * dimension : nullptr,
-			Backward ? derivs + offset * data.m : nullptr, workspace.get(), dimension, prepend, data);
+		const uint64_t start = offset * data.m;
+		branched_log_sig_combine_kernel_<T, Backward><<<static_cast<unsigned int>(count), 128, 0, stream>>>(
+			ls1 + start, ls2 + start, Backward ? nullptr : out + start,
+			Backward ? d_ls1 + start : nullptr, Backward ? d_ls2 + start : nullptr,
+			Backward ? derivs + start : nullptr, workspace.get(), data);
 		check_cuda_kernel_launch();
 	}
 }
@@ -1156,20 +1138,25 @@ void prepare_cuda_branched_bch_cache_(
 		found->second.bch = std::move(built);
 }
 
-extern "C" {
-	CUSIG_API int branched_log_sig_join_cuda_f(const float* logsig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept {
-		CUDA_SAFE_CALL((branched_log_sig_join_cuda_<float, false>(logsig, displacement, out, nullptr, nullptr, batch_size, dimension, max_nodes, prepend)));
-	}
-	CUSIG_API int branched_log_sig_join_cuda_d(const double* logsig, const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept {
-		CUDA_SAFE_CALL((branched_log_sig_join_cuda_<double, false>(logsig, displacement, out, nullptr, nullptr, batch_size, dimension, max_nodes, prepend)));
-	}
-	CUSIG_API int branched_log_sig_join_backprop_cuda_f(const float* derivs, float* d_logsig, float* d_displacement, const float* logsig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept {
-		CUDA_SAFE_CALL((branched_log_sig_join_cuda_<float, true>(logsig, displacement, d_logsig, d_displacement, derivs, batch_size, dimension, max_nodes, prepend)));
-	}
-	CUSIG_API int branched_log_sig_join_backprop_cuda_d(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend) noexcept {
-		CUDA_SAFE_CALL((branched_log_sig_join_cuda_<double, true>(logsig, displacement, d_logsig, d_displacement, derivs, batch_size, dimension, max_nodes, prepend)));
-	}
+template<typename T>
+void branched_log_sig_combine_cuda_(
+	const T* log_sig1, const T* log_sig2, T* out,
+	uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
+) {
+	launch_mkw_combine_<T, false>(
+		log_sig1, log_sig2, out, nullptr, nullptr, nullptr, batch_size, dimension, max_nodes);
+}
 
+template<typename T>
+void branched_log_sig_combine_backprop_cuda_(
+	const T* derivs, T* d_ls1, T* d_ls2, const T* ls1, const T* ls2,
+	uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
+) {
+	launch_mkw_combine_<T, true>(
+		ls1, ls2, nullptr, d_ls1, d_ls2, derivs, batch_size, dimension, max_nodes);
+}
+
+extern "C" {
 	CUSIG_API int branched_log_sig_from_path_cuda_f(
 		const float* path, float* out, uint64_t batch_size, uint64_t length,
 		uint64_t dimension, uint64_t max_nodes, bool stream
@@ -1204,4 +1191,35 @@ extern "C" {
 			derivs, path_derivs, path, batch_size, length, dimension, max_nodes, stream));
 	}
 
+	CUSIG_API int branched_log_sig_combine_cuda_f(
+		const float* log_sig1, const float* log_sig2, float* out,
+		uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
+	) noexcept {
+		CUDA_SAFE_CALL(branched_log_sig_combine_cuda_<float>(
+			log_sig1, log_sig2, out, batch_size, dimension, max_nodes));
+	}
+
+	CUSIG_API int branched_log_sig_combine_cuda_d(
+		const double* log_sig1, const double* log_sig2, double* out,
+		uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
+	) noexcept {
+		CUDA_SAFE_CALL(branched_log_sig_combine_cuda_<double>(
+			log_sig1, log_sig2, out, batch_size, dimension, max_nodes));
+	}
+
+	CUSIG_API int branched_log_sig_combine_backprop_cuda_f(
+		const float* derivs, float* log_sig1_deriv, float* log_sig2_deriv, const float* log_sig1, const float* log_sig2,
+		uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
+	) noexcept {
+		CUDA_SAFE_CALL(branched_log_sig_combine_backprop_cuda_<float>(
+			derivs, log_sig1_deriv, log_sig2_deriv, log_sig1, log_sig2, batch_size, dimension, max_nodes));
+	}
+
+	CUSIG_API int branched_log_sig_combine_backprop_cuda_d(
+		const double* derivs, double* log_sig1_deriv, double* log_sig2_deriv, const double* log_sig1, const double* log_sig2,
+		uint64_t batch_size, uint64_t dimension, uint64_t max_nodes
+	) noexcept {
+		CUDA_SAFE_CALL(branched_log_sig_combine_backprop_cuda_<double>(
+			derivs, log_sig1_deriv, log_sig2_deriv, log_sig1, log_sig2, batch_size, dimension, max_nodes));
+	}
 }

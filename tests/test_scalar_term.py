@@ -106,15 +106,6 @@ class TestBranchedSig:
         np.testing.assert_allclose(bs_full[1:], bs_no, atol=1e-12)
 
 
-class TestLinearSig:
-    def test_shape(self):
-        disp = np.random.default_rng(42).standard_normal(DIM)
-        ls_full = pysiglib.linear_sig(disp, DIM, DEGREE, scalar_term=True)
-        ls_no = pysiglib.linear_sig(disp, DIM, DEGREE, scalar_term=False)
-        assert ls_full.shape[-1] == ls_no.shape[-1] + 1
-        np.testing.assert_allclose(ls_full[1:], ls_no, atol=1e-12)
-
-
 class TestTorchAutograd:
     def test_sig_grad(self):
         path = torch.from_numpy(_path()).requires_grad_(True)

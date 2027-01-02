@@ -24,7 +24,7 @@ except ModuleNotFoundError as exc:
     ) from exc
 
 from ..branched.branched_sig import branched_sig_length
-from .._core.param_checks import _infer_correction_degree, check_type, check_non_neg
+from .._core.param_checks import _infer_correction_degree
 from ..basis.sig_length import sig_length as _sig_length
 from ._ffi import _augmented_dim
 
@@ -65,8 +65,7 @@ def _infer_scalar_term_jax(arr, dimension: int, degree: int, time_aug: bool = Fa
 
 
 def _infer_branched_scalar_term_jax(arr, dimension: int, degree: int, planar: bool = False) -> bool:
-    """Return True iff ``arr``'s trailing dimension includes the leading scalar 1.
-    JAX-side mirror of ``pysiglib.branched_sig._infer_branched_scalar_term``."""
+    """Return True iff ``arr``'s trailing dimension includes the leading scalar 1."""
     full_len = branched_sig_length(dimension, degree, planar=planar, scalar_term=True)
     actual = arr.shape[-1]
     if actual == full_len:
@@ -133,14 +132,3 @@ def _prepare_correction_jax(correction, path, degree: int, lead_lag: bool):
 
     _infer_correction_degree(path.shape[-1], degree, length)
     return correction
-
-
-def _displacement_to_path(displacement, dimension):
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    displacement = jnp.asarray(displacement)
-    if displacement.ndim < 1 or displacement.shape[-1] != dimension:
-        raise ValueError("displacement must have shape (..., dimension)")
-    if displacement.dtype not in (jnp.float32, jnp.float64):
-        raise TypeError("displacement must have dtype float32 or float64")
-    return jnp.stack([jnp.zeros_like(displacement), displacement], axis=-2)
