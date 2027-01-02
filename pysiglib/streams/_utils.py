@@ -35,6 +35,23 @@ def _jnp():
     return jnp
 
 
+_functorch_level = getattr(getattr(torch._C, "_functorch", None), "maybe_current_level", lambda: None)
+
+
+def _is_plain_cpu(*arrays):
+    """Whether all arrays are NumPy arrays, or all CPU tensors that nothing differentiates or traces, of one dtype."""
+    kind, dtype = type(arrays[0]), arrays[0].dtype
+    if any(type(a) is not kind or a.dtype != dtype for a in arrays):
+        return False
+    if kind is not torch.Tensor:
+        return kind is np.ndarray
+    return (all(a.is_cpu for a in arrays)
+            and not (torch.is_grad_enabled() and any(a.requires_grad for a in arrays))
+            and torch.autograd.forward_ad._current_level < 0
+            and _functorch_level() is None
+            and not torch.compiler.is_compiling())
+
+
 def _make_zero(length, batch_shape, like_arr):
     """Create a zero array of shape ``(..., length)`` matching dtype/device of ``like_arr``."""
     full_shape = (*batch_shape, length)
@@ -43,6 +60,17 @@ def _make_zero(length, batch_shape, like_arr):
     if _is_jax(like_arr):
         return _jnp().zeros(full_shape, dtype=like_arr.dtype)
     return np.zeros(full_shape, dtype=like_arr.dtype)
+
+
+def _pad_zeros(x, length):
+    """Append zeros along the last axis until it has the given length."""
+    if isinstance(x, torch.Tensor):
+        return torch.nn.functional.pad(x, (0, length - x.shape[-1]))
+    if _is_jax(x):
+        return _jnp().pad(x, [(0, 0)] * (x.ndim - 1) + [(0, length - x.shape[-1])])
+    out = _make_zero(length, x.shape[:-1], x)
+    out[..., :x.shape[-1]] = x
+    return out
 
 
 def _make_identity_sig(sig_len, batch_shape, like_arr, scalar_term=True):
@@ -111,7 +139,7 @@ def _cat_time(a, b):
     """Concatenate along the time axis (axis ``-2``)."""
     if isinstance(a, torch.Tensor):
         return torch.cat([a, b], dim=-2)
-    if _is_jax(a):
+    if _is_jax(a) or _is_jax(b):
         return _jnp().concatenate([a, b], axis=-2)
     return np.concatenate([a, b], axis=-2)
 

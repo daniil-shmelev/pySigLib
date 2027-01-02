@@ -34,8 +34,6 @@ from ..log_sig.log_sig import (
 )
 from ..log_sig.logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
 from ..log_sig.log_sig_combine import log_sig_combine as log_sig_combine_forward
-from ..log_sig.log_sig_join import log_sig_join as log_sig_join_forward
-from ..log_sig.linear_log_sig import linear_log_sig as linear_log_sig_forward, _linear_log_sig_length
 from .._core.param_checks import check_type, check_non_neg, check_n_jobs
 from ..basis.sig_length import log_sig_length as _log_sig_length
 from ._ffi import (
@@ -49,8 +47,6 @@ from ._ffi import (
     log_sig_from_path_backprop_ffi_call,
     log_sig_combine_ffi_call,
     log_sig_combine_backprop_ffi_call,
-    log_sig_join_ffi_call,
-    log_sig_join_backprop_ffi_call,
 )
 
 
@@ -274,76 +270,12 @@ def log_sig_combine(
     check_n_jobs(n_jobs)
 
     aug_dim = _augmented_dim(dimension, time_aug, lead_lag)
+    length = _log_sig_length(aug_dim, degree)
+    if log_sig1.shape[-1] != length:
+        raise ValueError(f"log_sig1 has length {log_sig1.shape[-1]}, expected {length}")
+    if log_sig1.shape != log_sig2.shape:
+        raise ValueError("log_sig1 and log_sig2 must have the same shape")
     return _log_sig_combine(log_sig1, log_sig2, aug_dim, degree, n_jobs)
 
 
 log_sig_combine.__doc__ = log_sig_combine_forward.__doc__
-
-
-@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4))
-def _log_sig_join(log_sig_arr, displacement, dimension, degree, n_jobs):
-    return log_sig_join_ffi_call(log_sig_arr, displacement, dimension, degree, n_jobs)
-
-
-def _log_sig_join_fwd(log_sig_arr, displacement, dimension, degree, n_jobs):
-    result = log_sig_join_ffi_call(log_sig_arr, displacement, dimension, degree, n_jobs)
-    return result, (log_sig_arr, displacement)
-
-
-def _log_sig_join_bwd(dimension, degree, n_jobs, residual, cotangent):
-    log_sig_arr, displacement = residual
-    return log_sig_join_backprop_ffi_call(
-        cotangent, log_sig_arr, displacement, dimension, degree, n_jobs
-    )
-
-
-_log_sig_join.defvjp(_log_sig_join_fwd, _log_sig_join_bwd)
-
-
-def log_sig_join(
-    log_sig,
-    displacement,
-    dimension: int,
-    degree: int,
-    *,
-    n_jobs: int = 1,
-):
-    check_type(dimension, "dimension", int)
-    check_non_neg(dimension, "dimension")
-    check_type(degree, "degree", int)
-    check_non_neg(degree, "degree")
-    check_n_jobs(n_jobs)
-
-    log_sig = jnp.asarray(log_sig)
-    displacement = jnp.asarray(displacement)
-    _validate_sig_shape(log_sig, "log_sig")
-    _validate_sig_shape(displacement, "displacement")
-    ls_len = _log_sig_length(dimension, degree)
-    if log_sig.shape[-1] != ls_len or displacement.shape[-1] != dimension:
-        raise ValueError("incorrect log_sig or displacement length")
-    if log_sig.shape[:-1] != displacement.shape[:-1]:
-        raise ValueError("log_sig and displacement must have the same batch shape")
-
-    ensure_registered()
-    return _log_sig_join(log_sig, displacement, dimension, degree, n_jobs)
-
-
-log_sig_join.__doc__ = log_sig_join_forward.__doc__
-
-
-def linear_log_sig(displacement, dimension: int, degree: int, *,
-                   method: int = 1, scalar_term: bool = False, n_jobs: int = 1):
-    length = _linear_log_sig_length(dimension, degree, method, scalar_term, n_jobs)
-    displacement = jnp.asarray(displacement)
-    if displacement.ndim < 1 or displacement.shape[-1] != dimension:
-        raise ValueError("displacement must have shape (..., dimension)")
-    if displacement.dtype not in (jnp.float32, jnp.float64):
-        raise TypeError("displacement must have dtype float32 or float64")
-    offset = int(method == 0 and scalar_term)
-    width = dimension if degree else 0
-    prefix = jnp.zeros((*displacement.shape[:-1], offset), dtype=displacement.dtype)
-    suffix = jnp.zeros((*displacement.shape[:-1], length - offset - width), dtype=displacement.dtype)
-    return jnp.concatenate([prefix, displacement[..., :width], suffix], axis=-1)
-
-
-linear_log_sig.__doc__ = linear_log_sig_forward.__doc__

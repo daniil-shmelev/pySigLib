@@ -19,12 +19,10 @@ PyTorch and JAX integrations and available for direct use in custom gradient pip
    backprop/sig_backprop
    backprop/ew_sig_backprop
    backprop/sig_combine_backprop
-   backprop/sig_join_backprop
    backprop/sig_coef_backprop
    backprop/sig_to_log_sig_backprop
    backprop/logsig_to_sig_backprop
    backprop/log_sig_combine_backprop
-   backprop/log_sig_join_backprop
    backprop/sig_kernel_backprop
    backprop/sig_kernel_gram_backprop
    backprop/branched_sig_kernel_backprop
@@ -33,8 +31,4 @@ PyTorch and JAX integrations and available for direct use in custom gradient pip
    backprop/branched_sig_coef_backprop
    backprop/branched_sig_to_log_sig_backprop
    backprop/branched_sig_combine_backprop
-   backprop/linear_log_sig_backprop
-   backprop/linear_branched_sig_backprop
-   backprop/linear_branched_log_sig_backprop
-   backprop/branched_sig_join_backprop
-   backprop/branched_log_sig_join_backprop
+   backprop/branched_log_sig_combine_backprop

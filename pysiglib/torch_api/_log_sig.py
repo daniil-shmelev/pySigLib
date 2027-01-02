@@ -21,8 +21,6 @@ from ..log_sig.log_sig import sig_to_log_sig as sig_to_log_sig_forward
 from ..log_sig.log_sig import log_sig as log_sig_forward
 from ..log_sig.log_sig_combine import log_sig_combine as log_sig_combine_forward
 from ..log_sig.logsig_to_sig import logsig_to_sig as logsig_to_sig_forward
-from ..log_sig.log_sig_join import log_sig_join as log_sig_join_forward
-from ..log_sig.linear_log_sig import linear_log_sig as linear_log_sig_forward
 from ._common import _has_non_empty_correction, _reject_forward_ad, _select_op
 from ._ops import _log_sig as ops
 from ._sig import sig, transform_path
@@ -127,29 +125,3 @@ def logsig_to_sig(
 
 
 logsig_to_sig.__doc__ = logsig_to_sig_forward.__doc__
-
-
-def log_sig_join(
-        log_sig: Union[np.ndarray, torch.Tensor],
-        displacement: Union[np.ndarray, torch.Tensor],
-        dimension: int,
-        degree: int,
-        *,
-        n_jobs: int = 1
-) -> Union[np.ndarray, torch.Tensor]:
-    if not isinstance(log_sig, torch.Tensor) or not isinstance(displacement, torch.Tensor):
-        return log_sig_join_forward(log_sig, displacement, dimension, degree, n_jobs=n_jobs)
-    _reject_forward_ad("log_sig_join")
-    op = _select_op(ops.log_sig_join_op, ops.EagerLogSigJoin, log_sig, displacement)
-    return op(log_sig, displacement, dimension, degree, n_jobs)
-
-
-log_sig_join.__doc__ = log_sig_join_forward.__doc__
-
-
-def linear_log_sig(displacement, dimension: int, degree: int, *,
-                   method: int = 1, scalar_term: bool = False, n_jobs: int = 1):
-    return linear_log_sig_forward(displacement, dimension, degree, method=method, scalar_term=scalar_term, n_jobs=n_jobs)
-
-
-linear_log_sig.__doc__ = linear_log_sig_forward.__doc__

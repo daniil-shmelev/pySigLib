@@ -41,9 +41,9 @@ combination. This call is not thread safe.
         Y_ls = pysiglib.log_sig(Y, 3, method=2)
 
 Preparing for ``method=2`` is also sufficient to run ``method=1``.
-Preparing for ``method=3`` prepares the BCH cache used by the direct method,
-``log_sig_combine``, and ``log_sig_join``. Code that computes log signatures
-with ``method=2`` and then combines or joins them must prepare both methods.
+Preparing for ``method=3`` prepares the BCH cache used by the direct method
+and ``log_sig_combine``. Code that computes log signatures
+with ``method=2`` and then combines them must prepare both methods.
 Only ``method=0`` does not require a call to
 ``pysiglib.prepare_log_sig``.
 

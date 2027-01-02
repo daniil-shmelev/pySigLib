@@ -95,28 +95,6 @@ def branched_sig_length(dimension: int, degree: int, *, planar: bool = False, sc
     return _pysiglib.branched_sig_length(dimension, degree, planar, scalar_term)
 
 
-def _infer_branched_scalar_term(bsig, dimension: int, degree: int, planar: bool = False) -> bool:
-    """Return True iff ``bsig``'s trailing dimension includes the leading scalar 1.
-
-    Raises ``ValueError`` if the shape matches neither the scalar_term=True nor
-    the scalar_term=False branched-signature length for the given
-    ``(dimension, degree, planar)``. Used by consumer-side branched-sig
-    functions that accept bsigs in either format and match their output format
-    to the input.
-    """
-    full_len = branched_sig_length(dimension, degree, planar=planar, scalar_term=True)
-    actual = bsig.shape[-1]
-    if actual == full_len:
-        return True
-    if actual == full_len - 1:
-        return False
-    raise ValueError(
-        "bsig has incompatible length " + str(actual) + " for dimension=" + str(dimension) +
-        ", degree=" + str(degree) + ", planar=" + str(planar) +
-        " (expected " + str(full_len) + " or " + str(full_len - 1) + ")."
-    )
-
-
 def branched_sig(
         path: Union[np.ndarray, torch.Tensor],
         degree: int,

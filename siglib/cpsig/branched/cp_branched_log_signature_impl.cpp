@@ -775,7 +775,7 @@ void linear_mkw_log_sig_(
 	T* out,
 	const BranchedSigCache& branched_cache,
 	const BranchedBchCache& branched_bch,
-	uint64_t output_stride = 1
+	uint64_t output_stride
 ) {
 	const BchCache& bch = branched_bch.bch;
 	for (uint64_t k = 0; k < bch.m; ++k) out[k * output_stride] = T(0);
@@ -797,7 +797,7 @@ void linear_mkw_log_sig_backprop_(
 	T* increment_derivs,
 	const BranchedSigCache& branched_cache,
 	const BranchedBchCache& branched_bch,
-	uint64_t input_stride = 1
+	uint64_t input_stride
 ) {
 	std::fill(
 		increment_derivs,
@@ -884,60 +884,30 @@ void branched_log_sig_from_path_(
 	spawn_batch_threads(batch_size, n_jobs, work_range);
 }
 
-template<std::floating_point T, bool Backward>
-void branched_log_sig_join_(
-	const T* logsig, const T* displacement, T* out, T* displacement_derivs,
-	const T* derivs, uint64_t batch_size, uint64_t dimension,
-	uint64_t max_nodes, bool prepend, int n_jobs
+template<std::floating_point T>
+void branched_log_sig_combine_(
+	const T* log_sig1, const T* log_sig2, T* out,
+	uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs
 ) {
 	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, true);
-	const auto& cache = *cache_ptr;
-	const auto log_cache_ptr = get_branched_log_sig_cache_(cache, BranchedLogSigMethod::DirectBCH);
-	const auto& branched_bch = log_cache_ptr->bch_cache();
-	const auto& bch = branched_bch.bch;
-	if (batch_size == 0) return;
-	if (bch.m == 0) {
-		if constexpr (Backward)
-			std::fill(displacement_derivs, displacement_derivs + batch_size * dimension, T(0));
+	const auto log_cache_ptr = get_branched_log_sig_cache_(*cache_ptr, BranchedLogSigMethod::DirectBCH);
+	const BchCache& bch = log_cache_ptr->bch_cache().bch;
+	if (bch.m == 0)
 		return;
-	}
-	const T sign = prepend ? T(-1) : T(1);
-	auto work_range = [&](uint64_t start, uint64_t end) {
-		const auto& schedule = bch.linear_schedule;
-		const uint64_t capacity = std::min(bch_tile, end - start);
-		const uint64_t ws = Backward ? bch_backward_workspace_size(schedule) : schedule.bch_memo_size * bch_tile;
-		thread_local std::vector<T> scratch;
-		scratch.resize(ws + (Backward ? 3 : 2) * bch.m * capacity);
-		T* left = scratch.data() + ws;
-		T* segments = left + bch.m * capacity;
-		T* segment_derivs = segments + bch.m * capacity;
-		for (uint64_t first = start; first < end; first += bch_tile) {
-			const uint64_t count = std::min(bch_tile, end - first);
-			for (uint64_t lane = 0; lane < count; ++lane) {
-				linear_mkw_log_sig_(displacement + (first + lane) * dimension,
-					segments + lane * bch.m, cache, branched_bch);
-				for (uint64_t k = 0; k < bch.m; ++k) {
-					left[lane * bch.m + k] = sign * logsig[(first + lane) * bch.m + k];
-					segments[lane * bch.m + k] *= sign;
-				}
-			}
-			if constexpr (Backward) {
-				// Input and output sign changes cancel for prepend.
-				bch_combine_backprop_batch_(derivs + first * bch.m, out + first * bch.m,
-					segment_derivs, left, segments, schedule, scratch.data(), count);
-				for (uint64_t lane = 0; lane < count; ++lane)
-					linear_mkw_log_sig_backprop_(segment_derivs + lane * bch.m,
-						displacement + (first + lane) * dimension,
-						displacement_derivs + (first + lane) * dimension, cache, branched_bch);
-			} else {
-				bch_combine_batch_(left, segments, out + first * bch.m, schedule, scratch.data(), count);
-				if (prepend)
-					for (uint64_t k = 0; k < count * bch.m; ++k) out[first * bch.m + k] *= sign;
-			}
-		}
-	};
-	if (n_jobs == 1 || batch_size == 1) work_range(0, batch_size);
-	else spawn_batch_threads(batch_size, n_jobs, work_range);
+	batch_bch_combine_(log_sig1, log_sig2, out, batch_size, bch.general_schedule, n_jobs);
+}
+
+template<std::floating_point T>
+void branched_log_sig_combine_backprop_(
+	const T* d_out, T* d_ls1, T* d_ls2, const T* ls1, const T* ls2,
+	uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs
+) {
+	const auto cache_ptr = get_branched_sig_cache(dimension, max_nodes, true);
+	const auto log_cache_ptr = get_branched_log_sig_cache_(*cache_ptr, BranchedLogSigMethod::DirectBCH);
+	const BchCache& bch = log_cache_ptr->bch_cache().bch;
+	if (bch.m == 0)
+		return;
+	batch_bch_backprop_(d_out, d_ls1, d_ls2, ls1, ls2, batch_size, bch.general_schedule, n_jobs);
 }
 
 template<std::floating_point T>
@@ -1051,21 +1021,6 @@ void branched_sig_to_log_sig_backprop_(
 	}
 }
 
-template<std::floating_point T>
-void batch_branched_log_sig_join_(const T* logsig, const T* displacement, T* out,
-	uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs) {
-	branched_log_sig_join_<T, false>(logsig, displacement, out, nullptr, nullptr,
-		batch_size, dimension, max_nodes, prepend, n_jobs);
-}
-
-template<std::floating_point T>
-void batch_branched_log_sig_join_backprop_(const T* derivs, T* d_logsig, T* d_displacement,
-	const T* logsig, const T* displacement, uint64_t batch_size, uint64_t dimension,
-	uint64_t max_nodes, bool prepend, int n_jobs) {
-	branched_log_sig_join_<T, true>(logsig, displacement, d_logsig, d_displacement, derivs,
-		batch_size, dimension, max_nodes, prepend, n_jobs);
-}
-
 template void branched_sig_to_log_sig_<float>(const float* bsig, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, BranchedLogSigMethod method, int n_jobs, bool planar, bool scalar_term);
 
 template void branched_sig_to_log_sig_<double>(const double* bsig, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, BranchedLogSigMethod method, int n_jobs, bool planar, bool scalar_term);
@@ -1076,19 +1031,19 @@ template void branched_sig_to_log_sig_backprop_<double>(const double* bsig, cons
 
 template void branched_log_sig_from_path_<float>(const float* path, float* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
-template void batch_branched_log_sig_join_<float>(const float* logsig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
-
-template void batch_branched_log_sig_join_<double>(const double* logsig, const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
-
-template void batch_branched_log_sig_join_backprop_<float>(const float* derivs, float* d_logsig, float* d_displacement, const float* logsig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
-
-template void batch_branched_log_sig_join_backprop_<double>(const double* derivs, double* d_logsig, double* d_displacement, const double* logsig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
-
 template void branched_log_sig_from_path_<double>(const double* path, double* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 template void branched_log_sig_from_path_backprop_<float>(const float* derivs, float* path_derivs, const float* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 template void branched_log_sig_from_path_backprop_<double>(const double* derivs, double* path_derivs, const double* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
+
+template void branched_log_sig_combine_<float>(const float* log_sig1, const float* log_sig2, float* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+
+template void branched_log_sig_combine_<double>(const double* log_sig1, const double* log_sig2, double* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+
+template void branched_log_sig_combine_backprop_<float>(const float* d_out, float* d_ls1, float* d_ls2, const float* ls1, const float* ls2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs);
+
+template void branched_log_sig_combine_backprop_<double>(const double* d_out, double* d_ls1, double* d_ls2, const double* ls1, const double* ls2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs);
 
 }
 }

@@ -649,15 +649,16 @@
 namespace {
 
 template<typename T>
-void check_bch_simd_batches() {
-    const auto combine = [] {
-        if constexpr (std::is_same_v<T, float>) return log_sig_combine_f;
-        else return log_sig_combine_d;
+void check_bch_simd_batches(bool planar, const std::vector<std::pair<uint64_t, uint64_t>>& cases) {
+    const auto combine = [planar] {
+        if constexpr (std::is_same_v<T, float>) return planar ? branched_log_sig_combine_f : log_sig_combine_f;
+        else return planar ? branched_log_sig_combine_d : log_sig_combine_d;
     }();
-    for (const auto [dimension, degree] : std::vector<std::pair<uint64_t, uint64_t>>{
-            {1, 3}, {2, 1}, {2, 2}, {2, 3}, {3, 4}, {3, 5}, {2, 8}, {9, 3}}) {
-        ASSERT_EQ(prepare_log_sig(dimension, degree, 3, false), 0);
-        const uint64_t m = log_sig_length(dimension, degree);
+    for (const auto [dimension, degree] : cases) {
+        ASSERT_EQ(planar ? prepare_branched_log_sig(dimension, degree, 3, true, false)
+            : prepare_log_sig(dimension, degree, 3, false), 0);
+        const uint64_t m = planar ? branched_log_sig_length(dimension, degree, true)
+            : log_sig_length(dimension, degree);
         for (uint64_t batch : {0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 63, 64, 65}) {
             std::vector<T> left(m * batch), right(m * batch), expected(m * batch);
             for (uint64_t i = 0; i < left.size(); ++i) {
@@ -680,18 +681,34 @@ void check_bch_simd_batches() {
                     ASSERT_NEAR(out[i + 1], expected[i],
                         64 * std::numeric_limits<T>::epsilon() * (1 + std::abs(expected[i])));
             }
+            for (bool right_aliased : {false, true}) {
+                auto in_place = right_aliased ? right : left;
+                ASSERT_EQ(combine(right_aliased ? left.data() : in_place.data(),
+                    right_aliased ? in_place.data() : right.data(), in_place.data(),
+                    batch, dimension, degree, 1), 0);
+                for (uint64_t i = 0; i < expected.size(); ++i)
+                    ASSERT_NEAR(in_place[i], expected[i],
+                        64 * std::numeric_limits<T>::epsilon() * (1 + std::abs(expected[i])));
+            }
         }
     }
 }
 
+const std::vector<std::pair<uint64_t, uint64_t>> words_cases = {
+    {1, 3}, {2, 1}, {2, 2}, {2, 3}, {3, 4}, {3, 5}, {2, 8}, {9, 3}};
+const std::vector<std::pair<uint64_t, uint64_t>> forests_cases = {
+    {0, 3}, {2, 0}, {1, 3}, {2, 1}, {2, 2}, {2, 3}, {3, 3}, {2, 4}};
+
 } // namespace
 
         TEST(logSigCombineTest, SimdBatchFloat64) {
-            check_bch_simd_batches<double>();
+            check_bch_simd_batches<double>(false, words_cases);
+            check_bch_simd_batches<double>(true, forests_cases);
         }
 
         TEST(logSigCombineTest, SimdBatchFloat32) {
-            check_bch_simd_batches<float>();
+            check_bch_simd_batches<float>(false, words_cases);
+            check_bch_simd_batches<float>(true, forests_cases);
         }
 
         TEST(logSigCombineTest, ChenIdentity) {
@@ -960,16 +977,16 @@ void check_bch_from_path_tile_tail() {
     std::vector<T> path(batch * length * dimension), expected(batch * m, T(0)), next(batch * m), out(batch * m);
     for (uint64_t i = 0; i < path.size(); ++i)
         path[i] = T(0.15 * std::sin(0.37 * (i + 1)));
-    std::vector<T> disp(batch * dimension);
+    std::vector<T> segment(batch * m, T(0));
     for (uint64_t step = 0; step + 1 < length; ++step) {
         for (uint64_t b = 0; b < batch; ++b)
             for (uint64_t k = 0; k < dimension; ++k)
-                disp[b * dimension + k] = path[(b * length + step + 1) * dimension + k]
+                segment[b * m + k] = path[(b * length + step + 1) * dimension + k]
                     - path[(b * length + step) * dimension + k];
         if constexpr (std::is_same_v<T, float>)
-            ASSERT_EQ(log_sig_join_f(expected.data(), disp.data(), next.data(), batch, dimension, degree, 1), 0);
+            ASSERT_EQ(log_sig_combine_f(expected.data(), segment.data(), next.data(), batch, dimension, degree, 1), 0);
         else
-            ASSERT_EQ(log_sig_join_d(expected.data(), disp.data(), next.data(), batch, dimension, degree, 1), 0);
+            ASSERT_EQ(log_sig_combine_d(expected.data(), segment.data(), next.data(), batch, dimension, degree, 1), 0);
         expected.swap(next);
     }
     if constexpr (std::is_same_v<T, float>)

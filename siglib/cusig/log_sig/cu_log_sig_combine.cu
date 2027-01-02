@@ -1226,96 +1226,6 @@ void log_sig_from_path_backprop_cuda_(
 }
 
 // =========================================================================
-// log_sig_join CUDA: construct linear log-sig on GPU, call log_sig_combine
-// =========================================================================
-
-template<typename T>
-void log_sig_join_cuda_(
-	const T* log_sig,
-	const T* displacement,
-	T* out,
-	uint64_t batch_size,
-	uint64_t dimension,
-	uint64_t degree
-) {
-	if (dimension == 0)
-		throw std::invalid_argument("log_sig_join_cuda received dimension 0");
-	if (degree == 0)
-		throw std::invalid_argument("log_sig_join_cuda received degree 0");
-
-	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
-	if (batch_size == 0)
-		return;
-
-	const uint64_t m = cache.m;
-	if (dimension > m)
-		throw std::runtime_error("log_sig_join_cuda: dimension exceeds log-signature length");
-
-	const size_t row_bytes = checked_cuda_size_mul(m, sizeof(T), "log_sig_join_cuda");
-	const size_t disp_row_bytes = checked_cuda_size_mul(dimension, sizeof(T), "log_sig_join_cuda");
-	const size_t linear_bytes = checked_cuda_size_mul(batch_size, row_bytes, "log_sig_join_cuda");
-
-	const cudaStream_t stream = cusig_active_stream();
-	StreamCudaBuf<T> d_linear(linear_bytes, stream);
-	CUDA_CHECK(cudaMemsetAsync(d_linear.get(), 0, linear_bytes, stream));
-	CUDA_CHECK(cudaMemcpy2DAsync(
-		d_linear.get(), row_bytes,
-		displacement, disp_row_bytes,
-		disp_row_bytes, batch_size,
-		cudaMemcpyDeviceToDevice, stream));
-	log_sig_combine_cuda_<T>(log_sig, d_linear.get(), out, batch_size, dimension, degree);
-}
-
-template<typename T>
-void log_sig_join_backprop_cuda_(
-	const T* d_out,
-	T* d_logsig,
-	T* d_displacement,
-	const T* log_sig,
-	const T* displacement,
-	uint64_t batch_size,
-	uint64_t dimension,
-	uint64_t degree
-) {
-	if (dimension == 0)
-		throw std::invalid_argument("log_sig_join_backprop_cuda received dimension 0");
-	if (degree == 0)
-		throw std::invalid_argument("log_sig_join_backprop_cuda received degree 0");
-
-	const CUDABchCache& cache = get_cuda_bch_cache_(dimension, degree);
-	if (batch_size == 0)
-		return;
-
-	const uint64_t m = cache.m;
-	if (dimension > m)
-		throw std::runtime_error("log_sig_join_backprop_cuda: dimension exceeds log-signature length");
-
-	const size_t row_bytes = checked_cuda_size_mul(m, sizeof(T), "log_sig_join_backprop_cuda");
-	const size_t disp_row_bytes = checked_cuda_size_mul(dimension, sizeof(T), "log_sig_join_backprop_cuda");
-	const size_t linear_bytes = checked_cuda_size_mul(batch_size, row_bytes, "log_sig_join_backprop_cuda");
-
-	const cudaStream_t stream = cusig_active_stream();
-	StreamCudaBuf<T> d_linear(linear_bytes, stream);
-	CUDA_CHECK(cudaMemsetAsync(d_linear.get(), 0, linear_bytes, stream));
-	CUDA_CHECK(cudaMemcpy2DAsync(
-		d_linear.get(), row_bytes,
-		displacement, disp_row_bytes,
-		disp_row_bytes, batch_size,
-		cudaMemcpyDeviceToDevice, stream));
-
-	StreamCudaBuf<T> d_ls2(linear_bytes, stream);
-	log_sig_combine_backprop_cuda_<T>(
-		d_out, d_logsig, d_ls2.get(), log_sig, d_linear.get(),
-		batch_size, dimension, degree);
-
-	CUDA_CHECK(cudaMemcpy2DAsync(
-		d_displacement, disp_row_bytes,
-		d_ls2.get(), row_bytes,
-		disp_row_bytes, batch_size,
-		cudaMemcpyDeviceToDevice, stream));
-}
-
-// =========================================================================
 // Exported C functions
 // =========================================================================
 
@@ -1379,42 +1289,6 @@ CUSIG_API int log_sig_combine_backprop_cuda_d(
 	uint64_t batch_size, uint64_t dimension, uint64_t degree
 ) noexcept {
 	CUDA_SAFE_CALL(log_sig_combine_backprop_cuda_<double>(d_out, d_ls1, d_ls2, ls1, ls2, batch_size, dimension, degree));
-}
-
-CUSIG_API int log_sig_join_cuda_f(
-	const float* log_sig, const float* displacement, float* out,
-	uint64_t batch_size, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_join_cuda_<float>(
-		log_sig, displacement, out, batch_size, dimension, degree));
-}
-
-CUSIG_API int log_sig_join_cuda_d(
-	const double* log_sig, const double* displacement, double* out,
-	uint64_t batch_size, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_join_cuda_<double>(
-		log_sig, displacement, out, batch_size, dimension, degree));
-}
-
-CUSIG_API int log_sig_join_backprop_cuda_f(
-	const float* d_out, float* d_logsig, float* d_displacement,
-	const float* log_sig, const float* displacement,
-	uint64_t batch_size, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_join_backprop_cuda_<float>(
-		d_out, d_logsig, d_displacement, log_sig, displacement,
-		batch_size, dimension, degree));
-}
-
-CUSIG_API int log_sig_join_backprop_cuda_d(
-	const double* d_out, double* d_logsig, double* d_displacement,
-	const double* log_sig, const double* displacement,
-	uint64_t batch_size, uint64_t dimension, uint64_t degree
-) noexcept {
-	CUDA_SAFE_CALL(log_sig_join_backprop_cuda_<double>(
-		d_out, d_logsig, d_displacement, log_sig, displacement,
-		batch_size, dimension, degree));
 }
 
 

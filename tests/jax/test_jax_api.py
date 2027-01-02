@@ -1277,146 +1277,118 @@ def test_jax_branched_sig_combine_planar_grad_matches_pysiglib(device, jitted):
 
 
 # =========================================================================
-# sig_join and log_sig_join (XLA FFI)
+# Every combine function
 # =========================================================================
 
+COMBINE_LIFTS = [
+    pytest.param("words", False, id="words-sig"),
+    pytest.param("trees", False, id="trees-sig"),
+    pytest.param("forests", False, id="forests-sig"),
+    pytest.param("words", True, id="words-log"),
+    pytest.param("forests", True, id="forests-log"),
+]
+
+
+def _combine_inputs(basis, is_log, dim, deg, batch_shape, dtype, *, scalar_term=False, seed=5151):
+    """Lifts of two paths, with the matching combine functions in both APIs."""
+    rng = np.random.default_rng(seed)
+    path1 = rng.normal(scale=0.3, size=(*batch_shape, 6, dim)).astype(dtype)
+    path2 = rng.normal(scale=0.3, size=(*batch_shape, 4, dim)).astype(dtype)
+    if basis == "words":
+        pysiglib.prepare_log_sig(dim, deg, method=3)
+        lift = (lambda p: pysiglib.log_sig(p, deg, method=3)) if is_log else (
+            lambda p: pysiglib.sig(p, deg, scalar_term=scalar_term))
+    else:
+        planar = basis == "forests"
+        pysiglib.prepare_branched_sig(dim, deg, planar=planar)
+        if is_log:
+            pysiglib.prepare_branched_log_sig(dim, deg, 3, planar=True)
+        lift = (lambda p: pysiglib.branched_log_sig(p, deg, planar=True, method=3)) if is_log else (
+            lambda p: pysiglib.branched_sig(p, deg, planar=planar, scalar_term=scalar_term))
+    name = "log_sig_combine" if is_log else "sig_combine"
+    if basis != "words":
+        name = "branched_" + name
+    options = {} if is_log or basis == "words" else {"planar": planar}
+    return lift(path1), lift(path2), name, options
+
+
 @pytest.mark.parametrize("device", _jax_devices())
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("jitted", [False, True])
-@pytest.mark.parametrize("prepend", [False, True])
 @pytest.mark.parametrize("scalar_term", [False, True])
-def test_jax_sig_join_forward_and_grad(device, dtype, jitted, prepend, scalar_term):
-    rng = np.random.default_rng(5151)
-    dim, deg = 3, 3
-    path = rng.normal(scale=0.1, size=(2, 3, 6, dim)).astype(dtype)
-    disp = rng.normal(scale=0.1, size=(2, 3, dim)).astype(dtype)
+@pytest.mark.parametrize("basis,is_log", COMBINE_LIFTS)
+def test_jax_combine_forward_and_grad(device, dtype, jitted, scalar_term, basis, is_log):
+    if is_log and scalar_term:
+        pytest.skip("log signatures have no scalar term")
+    dim, deg = 2, 4
+    x1, x2, name, options = _combine_inputs(basis, is_log, dim, deg, (2, 3), dtype, scalar_term=scalar_term)
+    expected = getattr(pysiglib, name)(x1, x2, dim, deg, **options)
+    weights = np.random.default_rng(6262).normal(size=expected.shape).astype(dtype)
+    grad1_ref, grad2_ref = getattr(pysiglib, name + "_backprop")(weights, x1, x2, dim, deg, **options)
 
-    sig_np = pysiglib.sig(path, deg, scalar_term=scalar_term)
-    expected = pysiglib.sig_join(sig_np, disp, dim, deg, prepend=prepend)
-    weights = rng.normal(size=expected.shape).astype(dtype)
-    grad_sig_ref, grad_disp_ref = pysiglib.sig_join_backprop(
-        weights, sig_np, disp, dim, deg, prepend=prepend
-    )
+    x1_jax, x2_jax, weights_jax = (_as_jax_array(x, device, dtype) for x in (x1, x2, weights))
 
-    sig_jax = _as_jax_array(sig_np, device, dtype)
-    disp_jax = _as_jax_array(disp, device, dtype)
-    weights_jax = _as_jax_array(weights, device, dtype)
+    def fn(a, b):
+        return getattr(jax_api, name)(a, b, dim, deg, **options)
 
-    def fn(s, d):
-        return jax_api.sig_join(s, d, dim, deg, prepend=prepend)
+    def loss_fn(a, b):
+        return jnp.sum(fn(a, b) * weights_jax)
 
-    def loss_fn(s, d):
-        return jnp.sum(fn(s, d) * weights_jax)
+    grad_fn = jax.grad(loss_fn, argnums=(0, 1))
+    if jitted:
+        fn, grad_fn = jax.jit(fn), jax.jit(grad_fn)
+    actual = fn(x1_jax, x2_jax)
+    grad1, grad2 = grad_fn(x1_jax, x2_jax)
 
-    actual = jax.jit(fn)(sig_jax, disp_jax) if jitted else fn(sig_jax, disp_jax)
-    grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1))) if jitted else jax.grad(loss_fn, argnums=(0, 1))
-    grad_sig, grad_disp = grad_fn(sig_jax, disp_jax)
-
-    check_close(expected, actual, single_atol=1e-5, double_atol=1e-11)
-    check_close(grad_sig_ref, grad_sig, single_atol=1e-5, double_atol=1e-11)
-    check_close(grad_disp_ref, grad_disp, single_atol=1e-5, double_atol=1e-11)
+    assert actual.dtype == dtype
+    check_close(expected, actual, single_atol=2e-5, double_atol=1e-11)
+    check_close(grad1_ref, grad1, single_atol=2e-5, double_atol=1e-11)
+    check_close(grad2_ref, grad2, single_atol=2e-5, double_atol=1e-11)
 
 
 @pytest.mark.parametrize("device", _jax_devices())
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("jitted", [False, True])
-def test_jax_log_sig_join_forward_and_grad(device, dtype, jitted):
-    rng = np.random.default_rng(6262)
-    dim, deg = 3, 3
-    pysiglib.prepare_log_sig(dim, deg, method=3, device="cpu")
-    if device != "cpu":
-        pysiglib.prepare_log_sig(dim, deg, method=3, device=device)
-
-    path = rng.normal(scale=0.1, size=(2, 3, 6, dim)).astype(dtype)
-    disp = rng.normal(scale=0.1, size=(2, 3, dim)).astype(dtype)
-
-    ls_np = pysiglib.log_sig(path, deg, method=3)
-    expected = pysiglib.log_sig_join(ls_np, disp, dim, deg)
-    weights = rng.normal(size=expected.shape).astype(dtype)
-    grad_ls_ref, grad_disp_ref = pysiglib.log_sig_join_backprop(
-        weights, ls_np, disp, dim, deg
-    )
-
-    ls_jax = _as_jax_array(ls_np, device, dtype)
-    disp_jax = _as_jax_array(disp, device, dtype)
-    weights_jax = _as_jax_array(weights, device, dtype)
-
-    def fn(ls, d):
-        return jax_api.log_sig_join(ls, d, dim, deg)
-
-    def loss_fn(ls, d):
-        return jnp.sum(fn(ls, d) * weights_jax)
-
-    actual = jax.jit(fn)(ls_jax, disp_jax) if jitted else fn(ls_jax, disp_jax)
-    grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1))) if jitted else jax.grad(loss_fn, argnums=(0, 1))
-    grad_ls, grad_disp = grad_fn(ls_jax, disp_jax)
-
-    check_close(expected, actual, single_atol=1e-5, double_atol=1e-11)
-    check_close(grad_ls_ref, grad_ls, single_atol=1e-5, double_atol=1e-11)
-    check_close(grad_disp_ref, grad_disp, single_atol=1e-5, double_atol=1e-11)
-
-
-@pytest.mark.parametrize("device", _jax_devices())
-def test_jax_join_vmap_and_empty_batch(device):
-    rng = np.random.default_rng(7373)
+@pytest.mark.parametrize("basis,is_log", COMBINE_LIFTS)
+def test_jax_combine_vmap_and_empty_batch(device, basis, is_log):
     dim, deg = 2, 3
-    pysiglib.prepare_log_sig(dim, deg, method=3, device="cpu")
-    if device != "cpu":
-        pysiglib.prepare_log_sig(dim, deg, method=3, device=device)
+    x1, x2, name, options = _combine_inputs(basis, is_log, dim, deg, (2, 3), np.float64, seed=7373)
+    reference = getattr(pysiglib, name)
+    x1_jax, x2_jax = (_as_jax_array(x, device, np.float64) for x in (x1, x2))
 
-    path = rng.normal(scale=0.1, size=(2, 3, 5, dim)).astype(np.float64)
-    disp = rng.normal(scale=0.1, size=(2, 3, dim)).astype(np.float64)
-    shared_disp = rng.normal(scale=0.1, size=(dim,)).astype(np.float64)
+    def fn(a, b):
+        return getattr(jax_api, name)(a, b, dim, deg, **options)
 
-    sig_np = pysiglib.sig(path, deg, scalar_term=False)
-    ls_np = pysiglib.log_sig(path, deg, method=3)
+    nested = jax.jit(jax.vmap(jax.vmap(fn)))(x1_jax, x2_jax)
+    check_close(reference(x1, x2, dim, deg, **options), nested, double_atol=1e-11)
 
-    sig_jax = _as_jax_array(sig_np, device, np.float64)
-    ls_jax = _as_jax_array(ls_np, device, np.float64)
-    disp_jax = _as_jax_array(disp, device, np.float64)
-    shared_disp_jax = _as_jax_array(shared_disp, device, np.float64)
+    # An unbatched second argument is broadcast, and its gradient is summed over the batch
+    def shared(a, b):
+        return jax.vmap(jax.vmap(fn, in_axes=(0, None)), in_axes=(0, None))(a, b)
 
-    # Nested vmap + unbatched displacement broadcast
-    vmapped_sig = jax.jit(
-        jax.vmap(jax.vmap(lambda s, d: jax_api.sig_join(s, d, dim, deg), in_axes=(0, None)), in_axes=(0, None))
-    )(sig_jax, shared_disp_jax)
-    expected_sig = pysiglib.sig_join(sig_np, np.broadcast_to(shared_disp, disp.shape), dim, deg)
-    check_close(expected_sig, vmapped_sig, double_atol=1e-11)
+    shared_x2 = np.broadcast_to(x2[0, 0], x2.shape).copy()
+    expected = reference(x1, shared_x2, dim, deg, **options)
+    check_close(expected, jax.jit(shared)(x1_jax, x2_jax[0, 0]), double_atol=1e-11)
+    grads = jax.jit(jax.grad(lambda a, b: jnp.sum(shared(a, b)), argnums=(0, 1)))(x1_jax, x2_jax[0, 0])
+    grad1_ref, grad2_ref = getattr(pysiglib, name + "_backprop")(
+        np.ones_like(expected), x1, shared_x2, dim, deg, **options)
+    check_close(grad1_ref, grads[0], double_atol=1e-11)
+    check_close(grad2_ref.sum(axis=(0, 1)), grads[1], double_atol=1e-10)
 
-    vmapped_ls = jax.jit(
-        jax.vmap(jax.vmap(lambda ls, d: jax_api.log_sig_join(ls, d, dim, deg)))
-    )(ls_jax, disp_jax)
-    expected_ls = pysiglib.log_sig_join(ls_np, disp, dim, deg)
-    check_close(expected_ls, vmapped_ls, double_atol=1e-11)
-
-    # Empty batch forward & backward
-    empty_sig = _as_jax_array(np.zeros((0, sig_np.shape[-1]), dtype=np.float64), device, np.float64)
-    empty_ls = _as_jax_array(np.zeros((0, ls_np.shape[-1]), dtype=np.float64), device, np.float64)
-    empty_disp = _as_jax_array(np.zeros((0, dim), dtype=np.float64), device, np.float64)
-
-    out_empty_sig = jax_api.sig_join(empty_sig, empty_disp, dim, deg)
-    assert out_empty_sig.shape == empty_sig.shape
-    g_s, g_d = jax.grad(lambda s, d: jnp.sum(jax_api.sig_join(s, d, dim, deg)), argnums=(0, 1))(empty_sig, empty_disp)
-    assert g_s.shape == empty_sig.shape and g_d.shape == empty_disp.shape
-
-    out_empty_ls = jax_api.log_sig_join(empty_ls, empty_disp, dim, deg)
-    assert out_empty_ls.shape == empty_ls.shape
-    g_ls, g_d2 = jax.grad(lambda ls, d: jnp.sum(jax_api.log_sig_join(ls, d, dim, deg)), argnums=(0, 1))(empty_ls, empty_disp)
-    assert g_ls.shape == empty_ls.shape and g_d2.shape == empty_disp.shape
+    empty = _as_jax_array(np.zeros((2, 0, x1.shape[-1])), device, np.float64)
+    assert jax.jit(fn)(empty, empty).shape == empty.shape
+    grads = jax.grad(lambda a, b: jnp.sum(fn(a, b)), argnums=(0, 1))(empty, empty)
+    assert grads[0].shape == empty.shape and grads[1].shape == empty.shape
 
 
-def test_jax_join_validation():
+@pytest.mark.parametrize("basis,is_log", COMBINE_LIFTS)
+def test_jax_combine_validation(basis, is_log):
     dim, deg = 2, 2
-    sig_len = pysiglib.sig_length(dim, deg, scalar_term=False)
-    ls_len = pysiglib.log_sig_length(dim, deg)
+    x1, _, name, options = _combine_inputs(basis, is_log, dim, deg, (), np.float64)
+    combine = getattr(jax_api, name)
+    length = x1.shape[-1]
 
     with pytest.raises(ValueError):
-        jax_api.sig_join(jnp.zeros((sig_len,)), jnp.zeros((dim + 1,)), dim, deg)
+        combine(jnp.zeros((length + 2,)), jnp.zeros((length + 2,)), dim, deg, **options)
     with pytest.raises(ValueError):
-        jax_api.sig_join(jnp.zeros((2, sig_len)), jnp.zeros((3, dim)), dim, deg)
+        combine(jnp.zeros((length,)), jnp.zeros((length + 1,)), dim, deg, **options)
     with pytest.raises(ValueError):
-        jax_api.log_sig_join(jnp.zeros((ls_len + 1,)), jnp.zeros((dim,)), dim, deg)
-    with pytest.raises(ValueError):
-        jax_api.log_sig_join(jnp.zeros((ls_len,)), jnp.zeros((dim + 1,)), dim, deg)
-    with pytest.raises(ValueError):
-        jax_api.log_sig_join(jnp.zeros((2, ls_len)), jnp.zeros((3, dim)), dim, deg)
+        combine(jnp.zeros((2, length)), jnp.zeros((3, length)), dim, deg, **options)

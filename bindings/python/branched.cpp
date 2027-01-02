@@ -19,15 +19,6 @@
 
 namespace pysiglib_nb {
 
-namespace {
-
-void throw_not_implemented(const char* msg) {
-    PyErr_SetString(PyExc_NotImplementedError, msg);
-    throw nb::python_error();
-}
-
-} // namespace
-
 void bind_branched(nb::module_& m) {
     m.def("branched_sig_length", [](int64_t dimension, int64_t degree, bool planar, bool scalar_term) -> uint64_t {
         uint64_t dim = check_non_neg(dimension, "dimension");
@@ -428,81 +419,6 @@ void bind_branched(nb::module_& m) {
         }
         return result.owner;
     }, nb::arg("grad_output"), nb::arg("path"), nb::arg("degree"), nb::arg("n_jobs") = 1);
-
-    m.def("branched_log_sig_join", [](nb::object blogsig, nb::object displacement,
-                                      int64_t dimension, int64_t degree,
-                                      bool prepend, int n_jobs) -> nb::object {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        uint64_t bls_len = checked_branched_log_sig_length(dim, deg, true);
-        SigView lsv = extract_sig(blogsig, bls_len, "blogsig");
-        SigView disp = extract_sig(displacement, dim, "displacement");
-        check_compatible(lsv.arr, disp.arr, lsv.batch_shape, disp.batch_shape, "join inputs");
-        if (lsv.arr.device != DeviceKind::CPU && deg > 20) {
-            throw_not_implemented("CUDA MKW BCH method supports degree at most 20");
-        }
-
-        Shape out_shape = lsv.batch_shape;
-        out_shape.push_back(bls_len);
-        ArrayView result = alloc_output(lsv.arr, out_shape);
-        if (lsv.batch_size == 0) {
-            return result.owner;
-        }
-
-        int err = dispatch_dtype(lsv.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(lsv.arr, n_jobs,
-                FnPair{::branched_log_sig_join_f, ::branched_log_sig_join_d}, cuda_api().branched_log_sig_join,
-                lsv.arr.cptr<T>(), disp.arr.cptr<T>(), result.mptr<T>(), lsv.batch_size, dim, deg, prepend);
-        });
-        if (err) {
-            throw_native_error("pysiglib.branched_log_sig_join", err, result.device);
-        }
-        return result.owner;
-    }, nb::arg("blogsig"), nb::arg("displacement"), nb::arg("dimension"), nb::arg("degree"),
-       nb::arg("prepend") = false, nb::arg("n_jobs") = 1);
-
-    m.def("branched_log_sig_join_backprop", [](nb::object derivs, nb::object blogsig, nb::object displacement,
-                                               int64_t dimension, int64_t degree,
-                                               bool prepend, int n_jobs) -> nb::tuple {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        uint64_t bls_len = checked_branched_log_sig_length(dim, deg, true);
-        SigView lsv = extract_sig(blogsig, bls_len, "blogsig");
-        SigView disp = extract_sig(displacement, dim, "displacement");
-        SigView dv = extract_sig(derivs, bls_len, "derivs");
-        check_compatible(lsv.arr, disp.arr, lsv.batch_shape, disp.batch_shape, "join inputs");
-        check_compatible(lsv.arr, dv.arr, lsv.batch_shape, dv.batch_shape, "join inputs");
-        if (lsv.arr.device != DeviceKind::CPU && deg > 20) {
-            throw_not_implemented("CUDA MKW BCH method supports degree at most 20");
-        }
-
-        Shape ls_shape = lsv.batch_shape;
-        ls_shape.push_back(bls_len);
-        Shape disp_shape = lsv.batch_shape;
-        disp_shape.push_back(dim);
-        ArrayView d_logsig = alloc_output(lsv.arr, ls_shape);
-        ArrayView d_disp = alloc_output(disp.arr, disp_shape);
-        if (lsv.batch_size == 0) {
-            return nb::make_tuple(d_logsig.owner, d_disp.owner);
-        }
-
-        int err = dispatch_dtype(lsv.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(lsv.arr, n_jobs,
-                FnPair{::branched_log_sig_join_backprop_f, ::branched_log_sig_join_backprop_d},
-                cuda_api().branched_log_sig_join_backprop,
-                dv.arr.cptr<T>(), d_logsig.mptr<T>(), d_disp.mptr<T>(), lsv.arr.cptr<T>(),
-                disp.arr.cptr<T>(), lsv.batch_size, dim, deg, prepend);
-        });
-        if (err) {
-            throw_native_error("pysiglib.branched_log_sig_join_backprop", err, d_logsig.device);
-        }
-        return nb::make_tuple(d_logsig.owner, d_disp.owner);
-    }, nb::arg("derivs"), nb::arg("blogsig"), nb::arg("displacement"), nb::arg("dimension"),
-       nb::arg("degree"), nb::arg("prepend") = false, nb::arg("n_jobs") = 1);
 
     m.def("branched_sig_coef", [](nb::object path, std::vector<uint64_t> tree_data,
                                   bool time_aug, bool lead_lag, double end_time,

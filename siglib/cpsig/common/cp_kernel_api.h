@@ -28,12 +28,6 @@ template<std::floating_point T>
 void log_sig_combine_backprop_(const T* d_out, T* d_ls1, T* d_ls2, const T* ls1, const T* ls2, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
 
 template<std::floating_point T>
-void log_sig_join_(const T* log_sig, const T* displacement, T* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
-
-template<std::floating_point T>
-void log_sig_join_backprop_(const T* d_out, T* d_logsig, T* d_displacement, const T* log_sig, const T* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
-
-template<std::floating_point T>
 void branched_sig_to_log_sig_(const T* bsig, T* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, BranchedLogSigMethod method, int n_jobs, bool planar, bool scalar_term);
 
 template<std::floating_point T>
@@ -43,10 +37,10 @@ template<std::floating_point T>
 void branched_log_sig_from_path_(const T* path, T* out, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
 
 template<std::floating_point T>
-void batch_branched_log_sig_join_(const T* logsig, const T* displacement, T* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
+void branched_log_sig_combine_(const T* log_sig1, const T* log_sig2, T* out, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs);
 
 template<std::floating_point T>
-void batch_branched_log_sig_join_backprop_(const T* derivs, T* d_logsig, T* d_displacement, const T* logsig, const T* displacement, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, bool prepend, int n_jobs);
+void branched_log_sig_combine_backprop_(const T* d_out, T* d_ls1, T* d_ls2, const T* ls1, const T* ls2, uint64_t batch_size, uint64_t dimension, uint64_t max_nodes, int n_jobs);
 
 template<std::floating_point T>
 void branched_log_sig_from_path_backprop_(const T* derivs, T* path_derivs, const T* path, uint64_t batch_size, uint64_t length, uint64_t dimension, uint64_t max_nodes, int n_jobs, bool stream);
@@ -137,15 +131,6 @@ void batch_sig_combine_(const T* sig1, const T* sig2, T* out, uint64_t batch_siz
 
 template<std::floating_point T>
 void batch_sig_combine_backprop_(const T* sig_combined_deriv, T* sig1_deriv, T* sig2_deriv, const T* sig1, const T* sig2, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool scalar_term, int n_jobs);
-
-template<std::floating_point T>
-void batch_linear_sig_(const T* displacement, T* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool scalar_term, int n_jobs);
-
-template<std::floating_point T>
-void sig_join_(const T* sig, const T* displacement, T* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool prepend, bool scalar_term, int n_jobs);
-
-template<std::floating_point T>
-void batch_sig_join_backprop_(const T* d_out, T* d_sig, T* d_displacement, const T* sig, const T* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree, bool prepend, bool scalar_term, int n_jobs);
 
 template<std::floating_point T>
 void sig_kernel_(const T* gram, T* out, uint64_t batch_size, uint64_t dimension, uint64_t length1, uint64_t length2, uint64_t dyadic_order_1, uint64_t dyadic_order_2, bool return_grid, int n_jobs);

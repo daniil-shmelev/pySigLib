@@ -21,6 +21,16 @@ import pysiglib
 import pysiglib.torch_api as torch_api
 
 
+def _append_segment(signature, increment, dimension, degree, scalar_term):
+    """Chen product with the tensor exponential of one increment."""
+    levels = [increment]
+    for k in range(2, degree + 1):
+        levels.append((levels[-1].unsqueeze(-1) * increment.unsqueeze(-2) / k).flatten(-2))
+    if scalar_term:
+        levels.insert(0, torch.ones_like(increment[..., :1]))
+    return torch_api.sig_combine(signature, torch.cat(levels, dim=-1), dimension, degree)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("scalar_term", [False, True])
 @pytest.mark.parametrize("dimension,degree,time_aug,lead_lag", [
@@ -29,7 +39,7 @@ import pysiglib.torch_api as torch_api
     (6, 4, False, False), (8, 6, False, False), (24, 2, False, False), (2, 5, True, False),
     (2, 4, False, True), (2, 4, True, True), (1, 5, True, True),
 ])
-def test_cpu_horner_reverse_matches_join_autograd(dtype, scalar_term, dimension, degree, time_aug, lead_lag):
+def test_cpu_horner_reverse_matches_combine_autograd(dtype, scalar_term, dimension, degree, time_aug, lead_lag):
     generator = torch.Generator().manual_seed(721)
     storage = torch.randn((1, 3, 9, 2 * dimension), generator=generator, dtype=dtype) * .03
     path = storage[..., ::2].requires_grad_()
@@ -47,7 +57,7 @@ def test_cpu_horner_reverse_matches_join_autograd(dtype, scalar_term, dimension,
     if scalar_term:
         reference[:, 0] = 1
     for increment in transformed.diff(dim=1).unbind(dim=1):
-        reference = torch_api.sig_join(reference, increment, channels, degree)
+        reference = _append_segment(reference, increment, channels, degree, scalar_term)
     seeds = torch.randn((1, 3, 2 * width), generator=generator, dtype=dtype)[..., ::2]
     expected, = torch.autograd.grad(reference, path, seeds.reshape(3, width))
     options = dict(time_aug=time_aug, lead_lag=lead_lag, end_time=.7, method="horner")
@@ -113,7 +123,7 @@ def test_cpu_horner_single_path_transposed_matches_autograd(dtype, scalar_term, 
     if scalar_term:
         reference[:, 0] = 1
     for increment in transformed.diff(dim=1).unbind(dim=1):
-        reference = torch_api.sig_join(reference, increment, channels, degree)
+        reference = _append_segment(reference, increment, channels, degree, scalar_term)
     seeds = torch.randn((1, width), generator=generator, dtype=dtype)
     expected_grad, = torch.autograd.grad(reference, path, seeds)
 
@@ -137,7 +147,7 @@ def test_cpu_horner_quadratic_backprop_matches_autograd(dtype, scalar_term, dime
     if scalar_term:
         reference[:, 0] = 1
     for increment in path.diff(dim=1).unbind(dim=1):
-        reference = torch_api.sig_join(reference, increment, dimension, 2)
+        reference = _append_segment(reference, increment, dimension, 2, scalar_term)
     seeds = torch.randn((9, width), generator=generator, dtype=dtype)
     expected_grad, = torch.autograd.grad(reference, path, seeds)
 

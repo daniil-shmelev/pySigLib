@@ -14,6 +14,7 @@
  * ========================================================================= */
 
 #include "cu_test_helpers.h"
+#include "trees/basis_counts.h"
 
 #include <cstring>
 
@@ -628,109 +629,62 @@ TEST(logSigCombineBackpropCudaTest, ZeroDerivative) {
     }
 }
 
-TEST(logSigJoinCudaTest, ErrorCodesBatchAndShutdownLifecycle) {
+TEST(logSigCombineCudaTest, ErrorCodesBatchAndShutdownLifecycle) {
     constexpr uint64_t dimension = 2, degree = 3, batch_size = 3;
-    const uint64_t ls_len = log_sig_length_(dimension, degree);
 
-    ASSERT_EQ(clear_cache_cuda(false), 0);
+    EXPECT_EQ(log_sig_combine_cuda_d(nullptr, nullptr, nullptr, 1, 0, degree), 2);
+    EXPECT_EQ(log_sig_combine_cuda_d(nullptr, nullptr, nullptr, 1, dimension, 0), 2);
 
-    // Invalid args and cache-not-found must use the standard CUDA_SAFE_CALL ABI codes.
-    EXPECT_EQ(log_sig_join_cuda_d(nullptr, nullptr, nullptr, 1, 0, degree), 2);
-    EXPECT_EQ(log_sig_join_cuda_d(nullptr, nullptr, nullptr, 1, dimension, 0), 2);
-    EXPECT_EQ(log_sig_join_cuda_d(nullptr, nullptr, nullptr, 1, dimension, degree), 5);
-    ASSERT_NE(cusig_last_error_message(), nullptr);
-    EXPECT_GT(std::strlen(cusig_last_error_message()), 0u);
-    EXPECT_EQ(log_sig_join_backprop_cuda_d(nullptr, nullptr, nullptr, nullptr, nullptr, 1, dimension, degree), 5);
+    for (const bool words : { true, false }) {
+        const auto combine = words ? log_sig_combine_cuda_d : branched_log_sig_combine_cuda_d;
+        const auto backprop = words ? log_sig_combine_backprop_cuda_d : branched_log_sig_combine_backprop_cuda_d;
+        const auto prepare = [&] {
+            return words ? prepare_log_sig_cuda(dimension, degree, 3, false)
+                : prepare_branched_log_sig_cuda(dimension, degree, 3, true, false);
+        };
+        const uint64_t ls_len = words ? log_sig_length_(dimension, degree)
+            : compute_branched_log_sig_length(dimension, degree, true);
+        ASSERT_EQ(clear_cache_cuda(false), 0);
 
-    ASSERT_EQ(prepare_log_sig_cuda(dimension, degree, 3, false), 0);
-    EXPECT_EQ(log_sig_join_cuda_d(nullptr, nullptr, nullptr, 0, dimension, degree), 0);
-    EXPECT_EQ(log_sig_join_backprop_cuda_d(nullptr, nullptr, nullptr, nullptr, nullptr, 0, dimension, degree), 0);
+        EXPECT_EQ(combine(nullptr, nullptr, nullptr, 1, dimension, degree), 5);
+        ASSERT_NE(cusig_last_error_message(), nullptr);
+        EXPECT_GT(std::strlen(cusig_last_error_message()), 0u);
+        EXPECT_EQ(backprop(nullptr, nullptr, nullptr, nullptr, nullptr, 1, dimension, degree), 5);
 
-    std::vector<double> ls(batch_size * ls_len);
-    std::vector<double> disp(batch_size * dimension);
-    std::vector<double> linear_ls(batch_size * ls_len, 0.0);
-    std::vector<double> d_out(batch_size * ls_len);
-    for (uint64_t b = 0; b < batch_size; ++b) {
-        for (uint64_t i = 0; i < ls_len; ++i) {
-            ls[b * ls_len + i] = 0.1 * static_cast<double>(b * ls_len + i + 1);
-            d_out[b * ls_len + i] = 0.05 * static_cast<double>((b + 1) * (i + 2)) - 0.3;
+        ASSERT_EQ(prepare(), 0);
+        EXPECT_EQ(combine(nullptr, nullptr, nullptr, 0, dimension, degree), 0);
+        EXPECT_EQ(backprop(nullptr, nullptr, nullptr, nullptr, nullptr, 0, dimension, degree), 0);
+
+        const uint64_t size = batch_size * ls_len;
+        std::vector<double> ls1(size), ls2(size), derivs(size);
+        for (uint64_t i = 0; i < size; ++i) {
+            ls1[i] = 0.1 * static_cast<double>(i % 11 + 1);
+            ls2[i] = 0.15 * static_cast<double>(i % 7) - 0.2;
+            derivs[i] = 0.05 * static_cast<double>(i % 13) - 0.3;
         }
-        for (uint64_t d = 0; d < dimension; ++d) {
-            const double v = 0.15 * static_cast<double>(b * dimension + d + 1) - 0.2;
-            disp[b * dimension + d] = v;
-            linear_ls[b * ls_len + d] = v;
+        DeviceBuffer<double> d_ls1(ls1), d_ls2(ls2), d_derivs(derivs), d_out(size), d_grad1(size), d_grad2(size);
+        DeviceBuffer<double> d_row_out(size), d_row_grad1(size), d_row_grad2(size);
+        ASSERT_EQ(combine(d_ls1.data(), d_ls2.data(), d_out.data(), batch_size, dimension, degree), 0);
+        ASSERT_EQ(backprop(d_derivs.data(), d_grad1.data(), d_grad2.data(),
+            d_ls1.data(), d_ls2.data(), batch_size, dimension, degree), 0);
+        for (uint64_t start = 0; start < size; start += ls_len) {
+            ASSERT_EQ(combine(d_ls1.data() + start, d_ls2.data() + start, d_row_out.data() + start,
+                1, dimension, degree), 0);
+            ASSERT_EQ(backprop(d_derivs.data() + start, d_row_grad1.data() + start, d_row_grad2.data() + start,
+                d_ls1.data() + start, d_ls2.data() + start, 1, dimension, degree), 0);
         }
+        const auto out = d_out.download();
+        EXPECT_EQ(out, d_row_out.download());
+        EXPECT_EQ(d_grad1.download(), d_row_grad1.download());
+        EXPECT_EQ(d_grad2.download(), d_row_grad2.download());
+
+        // cusig_shutdown() must clear the primary CUDA log-sig/BCH cache as well as workspaces,
+        // and re-preparing afterwards must work cleanly.
+        cusig_shutdown();
+        EXPECT_EQ(combine(d_ls1.data(), d_ls2.data(), d_out.data(), batch_size, dimension, degree), 5);
+
+        ASSERT_EQ(prepare(), 0);
+        ASSERT_EQ(combine(d_ls1.data(), d_ls2.data(), d_out.data(), batch_size, dimension, degree), 0);
+        EXPECT_EQ(out, d_out.download());
     }
-
-    double* d_ls = nullptr;
-    double* d_disp = nullptr;
-    double* d_linear = nullptr;
-    double* d_join_out = nullptr;
-    double* d_comb_out = nullptr;
-    double* d_upstream = nullptr;
-    double* d_dls_join = nullptr;
-    double* d_ddisp_join = nullptr;
-    double* d_dls_comb = nullptr;
-    double* d_dlin_comb = nullptr;
-    ASSERT_EQ(cudaMalloc(&d_ls, sizeof(double) * ls.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_disp, sizeof(double) * disp.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_linear, sizeof(double) * linear_ls.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_join_out, sizeof(double) * ls.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_comb_out, sizeof(double) * ls.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_upstream, sizeof(double) * d_out.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_dls_join, sizeof(double) * ls.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_ddisp_join, sizeof(double) * disp.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_dls_comb, sizeof(double) * ls.size()), cudaSuccess);
-    ASSERT_EQ(cudaMalloc(&d_dlin_comb, sizeof(double) * ls.size()), cudaSuccess);
-
-    ASSERT_EQ(cudaMemcpy(d_ls, ls.data(), sizeof(double) * ls.size(), cudaMemcpyHostToDevice), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(d_disp, disp.data(), sizeof(double) * disp.size(), cudaMemcpyHostToDevice), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(d_linear, linear_ls.data(), sizeof(double) * linear_ls.size(), cudaMemcpyHostToDevice), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(d_upstream, d_out.data(), sizeof(double) * d_out.size(), cudaMemcpyHostToDevice), cudaSuccess);
-
-    ASSERT_EQ(log_sig_join_cuda_d(d_ls, d_disp, d_join_out, batch_size, dimension, degree), 0);
-    ASSERT_EQ(log_sig_combine_cuda_d(d_ls, d_linear, d_comb_out, batch_size, dimension, degree), 0);
-    ASSERT_EQ(log_sig_join_backprop_cuda_d(d_upstream, d_dls_join, d_ddisp_join, d_ls, d_disp, batch_size, dimension, degree), 0);
-    ASSERT_EQ(log_sig_combine_backprop_cuda_d(d_upstream, d_dls_comb, d_dlin_comb, d_ls, d_linear, batch_size, dimension, degree), 0);
-
-    std::vector<double> h_join_out(ls.size()), h_comb_out(ls.size());
-    std::vector<double> h_dls_join(ls.size()), h_dls_comb(ls.size());
-    std::vector<double> h_ddisp_join(disp.size()), h_dlin_comb(ls.size());
-    ASSERT_EQ(cudaMemcpy(h_join_out.data(), d_join_out, sizeof(double) * ls.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(h_comb_out.data(), d_comb_out, sizeof(double) * ls.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(h_dls_join.data(), d_dls_join, sizeof(double) * ls.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(h_dls_comb.data(), d_dls_comb, sizeof(double) * ls.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(h_ddisp_join.data(), d_ddisp_join, sizeof(double) * disp.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(h_dlin_comb.data(), d_dlin_comb, sizeof(double) * ls.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-
-    for (size_t i = 0; i < ls.size(); ++i) {
-        EXPECT_NEAR(h_join_out[i], h_comb_out[i], DOUBLE_EPSILON);
-        EXPECT_NEAR(h_dls_join[i], h_dls_comb[i], DOUBLE_EPSILON);
-    }
-    for (uint64_t b = 0; b < batch_size; ++b) {
-        for (uint64_t d = 0; d < dimension; ++d)
-            EXPECT_NEAR(h_ddisp_join[b * dimension + d], h_dlin_comb[b * ls_len + d], DOUBLE_EPSILON);
-    }
-
-    // cusig_shutdown() must clear the primary CUDA log-sig/BCH cache as well as workspaces,
-    // and re-preparing afterwards must work cleanly.
-    cusig_shutdown();
-    EXPECT_EQ(log_sig_join_cuda_d(d_ls, d_disp, d_join_out, batch_size, dimension, degree), 5);
-
-    ASSERT_EQ(prepare_log_sig_cuda(dimension, degree, 3, false), 0);
-    ASSERT_EQ(log_sig_join_cuda_d(d_ls, d_disp, d_join_out, batch_size, dimension, degree), 0);
-    ASSERT_EQ(cudaMemcpy(h_join_out.data(), d_join_out, sizeof(double) * ls.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    for (size_t i = 0; i < ls.size(); ++i)
-        EXPECT_NEAR(h_join_out[i], h_comb_out[i], DOUBLE_EPSILON);
-
-    cudaFree(d_ls);
-    cudaFree(d_disp);
-    cudaFree(d_linear);
-    cudaFree(d_join_out);
-    cudaFree(d_comb_out);
-    cudaFree(d_upstream);
-    cudaFree(d_dls_join);
-    cudaFree(d_ddisp_join);
-    cudaFree(d_dls_comb);
-    cudaFree(d_dlin_comb);
 }

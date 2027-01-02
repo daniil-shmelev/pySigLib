@@ -452,80 +452,75 @@ class EagerBranchedLogSigFromPath(_EagerFunction):
 
 
 # =========================================================================
-# 16. branched_log_sig_join
+# 16. branched_log_sig_combine
 # =========================================================================
 
-def _branched_log_sig_join_forward(
-    blogsig: torch.Tensor,
-    displacement: torch.Tensor,
+def _branched_log_sig_combine_forward(
+    blogsig1: torch.Tensor,
+    blogsig2: torch.Tensor,
     dimension: int,
     degree: int,
-    prepend: bool,
     n_jobs: int,
 ) -> torch.Tensor:
-    _reject_forward_ad("branched_log_sig_join")
-    return _pysiglib.branched_log_sig_join(
-        blogsig, displacement, dimension, degree, prepend, n_jobs,
-    )
+    _reject_forward_ad("branched_log_sig_combine")
+    return _pysiglib.branched_log_sig_combine(blogsig1, blogsig2, dimension, degree, n_jobs)
 
 
-branched_log_sig_join_op = torch.library.custom_op(
-    "pysiglib::branched_log_sig_join", _branched_log_sig_join_forward, mutates_args=())
+branched_log_sig_combine_op = torch.library.custom_op(
+    "pysiglib::branched_log_sig_combine", _branched_log_sig_combine_forward, mutates_args=())
 
 
-@branched_log_sig_join_op.register_fake
-def _(blogsig, displacement, dimension, degree, prepend, n_jobs):
-    _reject_forward_ad("branched_log_sig_join")
-    return blogsig.new_empty(blogsig.shape)
+@branched_log_sig_combine_op.register_fake
+def _(blogsig1, blogsig2, dimension, degree, n_jobs):
+    _reject_forward_ad("branched_log_sig_combine")
+    return blogsig1.new_empty(blogsig1.shape)
 
 
-def _branched_log_sig_join_backprop(
+def _branched_log_sig_combine_backprop(
     grad_output: torch.Tensor,
-    blogsig: torch.Tensor,
-    displacement: torch.Tensor,
+    blogsig1: torch.Tensor,
+    blogsig2: torch.Tensor,
     dimension: int,
     degree: int,
-    prepend: bool,
     n_jobs: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _pysiglib.branched_log_sig_join_backprop(
-        grad_output, blogsig, displacement, dimension, degree, prepend, n_jobs,
+    return _pysiglib.branched_log_sig_combine_backprop(
+        grad_output, blogsig1, blogsig2, dimension, degree, n_jobs,
     )
 
 
-branched_log_sig_join_backward_op = torch.library.custom_op(
-    "pysiglib::branched_log_sig_join_backward", _branched_log_sig_join_backprop, mutates_args=())
+branched_log_sig_combine_backward_op = torch.library.custom_op(
+    "pysiglib::branched_log_sig_combine_backward", _branched_log_sig_combine_backprop, mutates_args=())
 
 
-@branched_log_sig_join_backward_op.register_fake
-def _(grad_output, blogsig, displacement, dimension, degree, prepend, n_jobs):
-    return blogsig.new_empty(blogsig.shape), displacement.new_empty(displacement.shape)
+@branched_log_sig_combine_backward_op.register_fake
+def _(grad_output, blogsig1, blogsig2, dimension, degree, n_jobs):
+    return blogsig1.new_empty(blogsig1.shape), blogsig2.new_empty(blogsig2.shape)
 
 
-def _branched_log_sig_join_setup_context(ctx, inputs, output):
-    blogsig, displacement, dimension, degree, prepend, n_jobs = inputs
-    ctx.save_for_backward(blogsig, displacement)
+def _branched_log_sig_combine_setup_context(ctx, inputs, output):
+    blogsig1, blogsig2, dimension, degree, n_jobs = inputs
+    ctx.save_for_backward(blogsig1, blogsig2)
     ctx.dimension = dimension
     ctx.degree = degree
-    ctx.prepend = prepend
     ctx.n_jobs = n_jobs
 
 
-def _branched_log_sig_join_backward(ctx, grad_output, backprop=branched_log_sig_join_backward_op):
-    _require_first_order("branched_log_sig_join")
-    blogsig, displacement = ctx.saved_tensors
-    d_ls, d_disp = backprop(
-        grad_output, blogsig, displacement, ctx.dimension, ctx.degree, ctx.prepend, ctx.n_jobs,
+def _branched_log_sig_combine_backward(ctx, grad_output, backprop=branched_log_sig_combine_backward_op):
+    _require_first_order("branched_log_sig_combine")
+    blogsig1, blogsig2 = ctx.saved_tensors
+    d1, d2 = backprop(
+        grad_output, blogsig1, blogsig2, ctx.dimension, ctx.degree, ctx.n_jobs,
     )
-    return d_ls, d_disp, None, None, None, None
+    return d1, d2, None, None, None
 
 
-branched_log_sig_join_op.register_autograd(
-    _branched_log_sig_join_backward, setup_context=_branched_log_sig_join_setup_context,
+branched_log_sig_combine_op.register_autograd(
+    _branched_log_sig_combine_backward, setup_context=_branched_log_sig_combine_setup_context,
 )
 
 
-class EagerBranchedLogSigJoin(_EagerFunction):
-    compute = staticmethod(_branched_log_sig_join_forward)
-    save_context = staticmethod(_branched_log_sig_join_setup_context)
-    backward = staticmethod(partial(_branched_log_sig_join_backward, backprop=_branched_log_sig_join_backprop))
+class EagerBranchedLogSigCombine(_EagerFunction):
+    compute = staticmethod(_branched_log_sig_combine_forward)
+    save_context = staticmethod(_branched_log_sig_combine_setup_context)
+    backward = staticmethod(partial(_branched_log_sig_combine_backward, backprop=_branched_log_sig_combine_backprop))

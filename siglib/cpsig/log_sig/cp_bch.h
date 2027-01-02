@@ -51,7 +51,7 @@ void bch_combine_batch_(
 		for (uint64_t lane = 0; lane < count; ++lane) {
 			if constexpr (!scan) memo[k * bch_tile + lane] = ls1[lane * m + k];
 			memo[(stride + k) * bch_tile + lane] = k < right_width
-				? ls2[scan ? k * input_stride + lane : lane * right_width + k] : T(0);
+				? ls2[scan ? k * input_stride + lane : lane * m + k] : T(0);
 		}
 	for (const auto& row : cache.sums) {
 		if (!out && row.destination == UINT64_MAX) continue;
@@ -96,7 +96,7 @@ void bch_combine_batch_(
 		else
 			for (uint64_t lane = 0; lane < count; ++lane) {
 				const uint64_t i = lane * m + row.coordinate;
-				out[i] = ls1[i] + (row.coordinate < right_width ? ls2[lane * right_width + row.coordinate] : T(0)) + sum[lane];
+				out[i] = ls1[i] + ls2[i] + sum[lane];
 			}
 	}
 }
@@ -104,14 +104,14 @@ void bch_combine_batch_(
 template<std::floating_point T>
 void batch_bch_combine_(
 	const T* left, const T* right, T* out, uint64_t batch,
-	const BchSchedule& cache, uint64_t right_width, int n_jobs
+	const BchSchedule& cache, int n_jobs
 ) {
 	auto work = [&](uint64_t begin, uint64_t end) {
 		thread_local std::vector<T> scratch;
 		scratch.resize(cache.bch_memo_size * bch_tile);
 		for (; begin < end; begin += bch_tile)
-			bch_combine_batch_(left + begin * cache.m, right + begin * right_width,
-				out + begin * cache.m, cache, scratch.data(), std::min(bch_tile, end - begin), 0, right_width);
+			bch_combine_batch_(left + begin * cache.m, right + begin * cache.m,
+				out + begin * cache.m, cache, scratch.data(), std::min(bch_tile, end - begin));
 	};
 	if (n_jobs == 1 || batch < 2) work(0, batch);
 	else spawn_batch_threads(batch, n_jobs, work);
@@ -154,7 +154,7 @@ void bch_combine_backprop_batch_(
 				if constexpr (scan) prefix += dl;
 				else d_left[lane * m + k] = value + dl;
 				if (k < right_width)
-					d_right[scan ? k * input_stride + lane : lane * right_width + k] = value + dr;
+					d_right[scan ? k * input_stride + lane : lane * m + k] = value + dr;
 			}
 			if constexpr (scan) d_left[k] = prefix;
 			continue;
@@ -190,15 +190,15 @@ void bch_combine_backprop_batch_(
 template<std::floating_point T>
 void batch_bch_backprop_(
 	const T* d_out, T* d_left, T* d_right, const T* left, const T* right,
-	uint64_t batch, const BchSchedule& cache, uint64_t right_width, int n_jobs
+	uint64_t batch, const BchSchedule& cache, int n_jobs
 ) {
 	auto work = [&](uint64_t begin, uint64_t end) {
 		thread_local std::vector<T> scratch;
 		scratch.resize(bch_backward_workspace_size(cache));
 		for (; begin < end; begin += bch_tile)
 			bch_combine_backprop_batch_(d_out + begin * cache.m, d_left + begin * cache.m,
-				d_right + begin * right_width, left + begin * cache.m, right + begin * right_width,
-				cache, scratch.data(), std::min(bch_tile, end - begin), 0, right_width);
+				d_right + begin * cache.m, left + begin * cache.m, right + begin * cache.m,
+				cache, scratch.data(), std::min(bch_tile, end - begin));
 	};
 	if (n_jobs == 1 || batch < 2) work(0, batch);
 	else spawn_batch_threads(batch, n_jobs, work);

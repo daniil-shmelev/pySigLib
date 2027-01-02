@@ -27,13 +27,13 @@ from ._common import (
     _validate_shape,
     _validate_sig_shape,
     _prepare_correction_jax,
-    _displacement_to_path,
 )
 from ._sig import transform_path
 from ..branched.branched_sig import (
     branched_sig as branched_sig_forward,
     branched_sig_combine as branched_sig_combine_forward,
 )
+from ..branched.branched_log_sig_combine import branched_log_sig_combine as branched_log_sig_combine_forward
 from ..branched.branched_sig_coef import (
     _branched_coef_data,
     branched_sig_coef as branched_sig_coef_forward,
@@ -44,10 +44,6 @@ from ..branched.branched_log_sig import (
     branched_log_sig_length,
     branched_sig_to_log_sig as branched_sig_to_log_sig_forward,
 )
-from ..branched.linear_branched_sig import linear_branched_sig as linear_branched_sig_forward
-from ..branched.linear_branched_log_sig import linear_branched_log_sig as linear_branched_log_sig_forward
-from ..branched.branched_sig_join import branched_sig_join as branched_sig_join_forward
-from ..branched.branched_log_sig_join import branched_log_sig_join as branched_log_sig_join_forward
 from .._core.param_checks import check_type, check_non_neg, check_n_jobs
 from ._ffi import (
     _augmented_dim,
@@ -62,8 +58,8 @@ from ._ffi import (
     branched_sig_to_log_sig_backprop_ffi_call,
     branched_log_sig_from_path_ffi_call,
     branched_log_sig_from_path_backprop_ffi_call,
-    branched_log_sig_join_ffi_call,
-    branched_log_sig_join_backprop_ffi_call,
+    log_sig_combine_ffi_call,
+    log_sig_combine_backprop_ffi_call,
 )
 
 
@@ -235,6 +231,8 @@ def branched_sig_combine(
     check_type(planar, "planar", bool)
     check_n_jobs(n_jobs)
 
+    if bsig1.shape != bsig2.shape:
+        raise ValueError("bsig1 and bsig2 must have the same shape")
     scalar_term = _infer_branched_scalar_term_jax(bsig1, dimension, degree, planar=planar)
     if not scalar_term:
         bsig1 = _prepend_scalar_one(bsig1)
@@ -391,82 +389,50 @@ def branched_log_sig(
 branched_log_sig.__doc__ = branched_log_sig_forward.__doc__
 
 
-def linear_branched_sig(displacement, dimension: int, degree: int, *,
-                        planar: bool = False, scalar_term: bool = False, n_jobs: int = 1):
-    path = _displacement_to_path(displacement, dimension)
-    return branched_sig(path, degree, planar=planar, scalar_term=scalar_term, n_jobs=n_jobs)
+@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4))
+def _branched_log_sig_combine(blogsig1, blogsig2, dimension, degree, n_jobs):
+    return log_sig_combine_ffi_call(blogsig1, blogsig2, dimension, degree, n_jobs, "branched_log_sig_combine")
 
 
-linear_branched_sig.__doc__ = linear_branched_sig_forward.__doc__
+def _branched_log_sig_combine_fwd(blogsig1, blogsig2, dimension, degree, n_jobs):
+    return _branched_log_sig_combine(blogsig1, blogsig2, dimension, degree, n_jobs), (blogsig1, blogsig2)
 
 
-def linear_branched_log_sig(displacement, dimension: int, degree: int, *,
-                            planar: bool = False, scalar_term: bool = False,
-                            method: Optional[int] = None, n_jobs: int = 1):
-    path = _displacement_to_path(displacement, dimension)
-    return branched_log_sig(path, degree, planar=planar, scalar_term=scalar_term, method=method, n_jobs=n_jobs)
+def _branched_log_sig_combine_bwd(dimension, degree, n_jobs, residual, cotangent):
+    return log_sig_combine_backprop_ffi_call(
+        cotangent, *residual, dimension, degree, n_jobs, "branched_log_sig_combine_backprop")
 
 
-linear_branched_log_sig.__doc__ = linear_branched_log_sig_forward.__doc__
+_branched_log_sig_combine.defvjp(_branched_log_sig_combine_fwd, _branched_log_sig_combine_bwd)
 
 
-def branched_sig_join(bsig, displacement, dimension: int, degree: int, *,
-                      planar: bool = False, prepend: bool = False, n_jobs: int = 1):
-    check_type(prepend, "prepend", bool)
-    bsig = jnp.asarray(bsig)
-    displacement = jnp.asarray(displacement)
-    _validate_sig_shape(bsig, "bsig")
-    _validate_sig_shape(displacement, "displacement")
-    if bsig.shape[:-1] != displacement.shape[:-1]:
-        raise ValueError("bsig and displacement must have the same batch shape")
-    if bsig.dtype != displacement.dtype:
-        raise ValueError("bsig and displacement must have the same dtype")
-    scalar_term = _infer_branched_scalar_term_jax(bsig, dimension, degree, planar=planar)
-    segment = linear_branched_sig(displacement, dimension, degree, planar=planar, scalar_term=scalar_term, n_jobs=n_jobs)
-    left, right = (segment, bsig) if prepend else (bsig, segment)
-    return branched_sig_combine(left, right, dimension, degree, planar=planar, n_jobs=n_jobs)
+def branched_log_sig_combine(
+    blogsig1,
+    blogsig2,
+    dimension: int,
+    degree: int,
+    *,
+    n_jobs: int = 1,
+):
+    ensure_registered()
 
+    blogsig1 = jnp.asarray(blogsig1)
+    blogsig2 = jnp.asarray(blogsig2)
+    _validate_sig_shape(blogsig1, "blogsig1")
+    _validate_sig_shape(blogsig2, "blogsig2")
 
-branched_sig_join.__doc__ = branched_sig_join_forward.__doc__
-
-
-@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5))
-def _branched_log_sig_join(blogsig, displacement, dimension, degree, prepend, n_jobs):
-    return branched_log_sig_join_ffi_call(blogsig, displacement, dimension, degree, n_jobs, prepend)
-
-
-def _branched_log_sig_join_fwd(blogsig, displacement, dimension, degree, prepend, n_jobs):
-    result = branched_log_sig_join_ffi_call(blogsig, displacement, dimension, degree, n_jobs, prepend)
-    return result, (blogsig, displacement)
-
-
-def _branched_log_sig_join_bwd(dimension, degree, prepend, n_jobs, residual, cotangent):
-    blogsig, displacement = residual
-    return branched_log_sig_join_backprop_ffi_call(cotangent, blogsig, displacement, dimension, degree, n_jobs, prepend)
-
-
-_branched_log_sig_join.defvjp(_branched_log_sig_join_fwd, _branched_log_sig_join_bwd)
-
-
-def branched_log_sig_join(blogsig, displacement, dimension: int, degree: int, *,
-                          prepend: bool = False, n_jobs: int = 1):
     check_type(dimension, "dimension", int)
     check_non_neg(dimension, "dimension")
     check_type(degree, "degree", int)
     check_non_neg(degree, "degree")
-    check_type(prepend, "prepend", bool)
     check_n_jobs(n_jobs)
-    blogsig = jnp.asarray(blogsig)
-    displacement = jnp.asarray(displacement)
-    _validate_sig_shape(blogsig, "blogsig")
-    _validate_sig_shape(displacement, "displacement")
+
     length = branched_log_sig_length(dimension, degree, planar=True)
-    if blogsig.shape[-1] != length or displacement.shape[-1] != dimension:
-        raise ValueError("incorrect log coordinate or displacement length")
-    if blogsig.shape[:-1] != displacement.shape[:-1]:
-        raise ValueError("blogsig and displacement must have the same batch shape")
-    ensure_registered()
-    return _branched_log_sig_join(blogsig, displacement, dimension, degree, prepend, n_jobs)
+    if blogsig1.shape[-1] != length:
+        raise ValueError(f"blogsig1 has length {blogsig1.shape[-1]}, expected {length}")
+    if blogsig1.shape != blogsig2.shape:
+        raise ValueError("blogsig1 and blogsig2 must have the same shape")
+    return _branched_log_sig_combine(blogsig1, blogsig2, dimension, degree, n_jobs)
 
 
-branched_log_sig_join.__doc__ = branched_log_sig_join_forward.__doc__
+branched_log_sig_combine.__doc__ = branched_log_sig_combine_forward.__doc__

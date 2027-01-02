@@ -13,17 +13,12 @@
 # limitations under the License.
 # =========================================================================
 
-from ._sig import sig, sig_combine, transform_path, sig_join, linear_sig, sig_coef
+from ._sig import sig, sig_combine, transform_path, sig_coef
 from ._ew_sig import ew_sig, ew_log_sig
-from ._log_sig import (
-    sig_to_log_sig, logsig_to_sig, log_sig, log_sig_combine,
-    log_sig_join, linear_log_sig,
-)
+from ._log_sig import sig_to_log_sig, logsig_to_sig, log_sig, log_sig_combine
 from ._branched import (
     branched_sig, branched_sig_combine, branched_sig_coef,
-    branched_sig_to_log_sig, branched_log_sig,
-    linear_branched_sig, linear_branched_log_sig,
-    branched_sig_join, branched_log_sig_join,
+    branched_sig_to_log_sig, branched_log_sig, branched_log_sig_combine,
 )
 from ._kernels import (
     sig_kernel, sig_kernel_gram,
@@ -73,10 +68,8 @@ from ..streams import _make_backend_streams
     BranchedLogSigWindowStream,
 ) = _make_backend_streams(
     sig=sig,
-    sig_join=sig_join,
     sig_combine=sig_combine,
     log_sig=log_sig,
-    log_sig_join=log_sig_join,
     log_sig_combine=log_sig_combine,
     branched_sig=branched_sig,
     branched_sig_combine=branched_sig_combine,
@@ -91,15 +84,12 @@ __all__ = [
     "sig", "sig_combine", "transform_path",
     "ew_sig", "ew_log_sig",
     "sig_to_log_sig", "logsig_to_sig", "log_sig", "log_sig_combine",
-    "sig_join", "log_sig_join", "linear_sig",
-    "linear_log_sig", "linear_branched_sig", "linear_branched_log_sig",
-    "branched_sig_join", "branched_log_sig_join",
     "sig_kernel", "sig_kernel_gram",
     "branched_sig_kernel", "branched_sig_kernel_gram",
     "sig_coef", "branched_sig_coef",
     "sig_score", "expected_sig_score", "sig_mmd",
     "branched_sig", "branched_sig_combine",
-    "branched_sig_to_log_sig", "branched_log_sig",
+    "branched_sig_to_log_sig", "branched_log_sig", "branched_log_sig_combine",
     "prepare_branched_sig", "prepare_branched_log_sig", "prepare_branched_sig_coef",
     "branched_sig_length", "branched_log_sig_length",
     "sig_length", "log_sig_length",

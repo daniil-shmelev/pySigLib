@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import pytest
 import pysiglib
-from conftest import DEVICES
+from conftest import DEVICES, require_jax_ffi
 
 
 # ---- Fixtures ----
@@ -696,3 +696,198 @@ def test_interval_gradient_matches_sig(device, dtype):
     tol = 1e-3 if dtype == torch.float32 else 1e-9
     torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
     torch.testing.assert_close(grad, expected_grad, atol=tol, rtol=tol)
+
+
+# ---- Single-point pushes against batch signatures, for every cumulative stream ----
+
+PUSH_CASES = [
+    ("SigStream", dict(method=method, ps_split=split, scalar_term=scalar_term))
+    for method, split in [("auto", None), ("horner", None), ("ps", 1)] for scalar_term in (False, True)
+] + [
+    ("LogSigStream", dict(method=2, sig_method=method)) for method in ("auto", "horner", "ps")
+] + [
+    ("LogSigStream", dict(method=3)),
+] + [
+    ("BranchedSigStream", dict(planar=planar, scalar_term=scalar_term))
+    for planar in (False, True) for scalar_term in (False, True)
+] + [
+    ("BranchedLogSigStream", dict(planar=planar, method=method, scalar_term=scalar_term))
+    for planar, method, scalar_term in [(False, 0, False), (False, 0, True), (True, 0, False), (True, 1, False),
+                                        (True, 2, False)]
+]
+
+
+def _push_case_functions(api, kind, options, degree):
+    """A function streaming a path point by point, and its batch counterpart."""
+    operation = {"SigStream": "sig", "LogSigStream": "log_sig",
+                 "BranchedSigStream": "branched_sig", "BranchedLogSigStream": "branched_log_sig"}[kind]
+    if kind == "LogSigStream":
+        pysiglib.prepare_log_sig(2, degree, 2)
+        pysiglib.prepare_log_sig(2, degree, 3)
+    elif kind == "BranchedSigStream":
+        pysiglib.prepare_branched_sig(2, degree, planar=options["planar"])
+    elif kind == "BranchedLogSigStream":
+        pysiglib.prepare_branched_log_sig(2, degree, options["method"], planar=options["planar"])
+
+    def stream(path):
+        result = getattr(api, kind)(2, degree, **options)
+        for i in range(path.shape[-2]):
+            result.push(path[..., i, :])
+        return result
+
+    return stream, lambda path: getattr(api, operation)(path, degree, **options)
+
+
+@pytest.mark.parametrize("kind,options", PUSH_CASES)
+@pytest.mark.parametrize("degree", [1, 3])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("backend", ["numpy", *DEVICES])
+def test_single_point_pushes_match_batch(kind, options, degree, dtype, backend, batch_shape):
+    import pysiglib.torch_api as torch_api
+
+    if options.get("ps_split", 0) and degree == 1:
+        pytest.skip("ps_split must be below the degree")
+    tolerance = dict(rtol=5e-5, atol=5e-5) if dtype == torch.float32 else dict(rtol=1e-10, atol=1e-10)
+    path = torch.tensor(np.random.default_rng(91).normal(scale=0.3, size=(*batch_shape, 8, 2)), dtype=dtype)
+    if backend == "numpy":
+        path = path.numpy()
+        push_all, direct = _push_case_functions(pysiglib, kind, options, degree)
+        stream = push_all(path)
+        for start, end in [(0, 7), (2, 6), (3, 4)]:
+            np.testing.assert_allclose(stream.sig(start, end), direct(path[..., start:end + 1, :]), **tolerance)
+        for length, value in enumerate(stream.sig_all()[1:], start=2):
+            np.testing.assert_allclose(value, direct(path[..., :length, :]), **tolerance)
+        return
+
+    path = path.to(backend).requires_grad_()
+    push_all, direct = _push_case_functions(torch_api, kind, options, degree)
+    stream = push_all(path)
+    for start, end in [(0, 7), (2, 6)]:
+        actual, expected = stream.sig(start, end), direct(path[..., start:end + 1, :])
+        assert actual.device == path.device
+        torch.testing.assert_close(actual, expected, **tolerance)
+        seeds = torch.linspace(-1, 1, actual.numel(), dtype=dtype, device=backend).reshape(actual.shape)
+        actual_grad, = torch.autograd.grad(actual, path, seeds, retain_graph=True)
+        expected_grad, = torch.autograd.grad(expected, path, seeds)
+        torch.testing.assert_close(actual_grad, expected_grad, **tolerance)
+
+
+@pytest.mark.parametrize("kind,options", PUSH_CASES)
+def test_jax_single_point_pushes_match_batch(kind, options):
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
+    push_all, direct = _push_case_functions(jax_api, kind, options, 3)
+    path = jnp.asarray(np.random.default_rng(92).normal(scale=0.3, size=(3, 8, 2)))
+
+    def streamed(x):
+        return push_all(x).sig(2, 6)
+
+    def reference(x):
+        return direct(x[:, 2:7])
+
+    expected = reference(path)
+    np.testing.assert_allclose(jax.jit(streamed)(path), expected, rtol=1e-10, atol=1e-10)
+    weights = jnp.linspace(-1, 1, expected.size).reshape(expected.shape)
+    actual_grad = jax.jit(jax.grad(lambda x: jnp.sum(streamed(x) * weights)))(path)
+    expected_grad = jax.grad(lambda x: jnp.sum(reference(x) * weights))(path)
+    np.testing.assert_allclose(actual_grad, expected_grad, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("kind", ["SigStream", "LogSigStream", "BranchedSigStream", "BranchedLogSigStream"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_jax_stream_from_numpy_origin(kind, batched):
+    """A constant NumPy first point can be followed by traced points."""
+    jax, jnp, jax_api = require_jax_ffi(enable_x64=True)
+    options = {"method": 3} if kind == "LogSigStream" else {"method": 0} if kind == "BranchedLogSigStream" else {}
+    _, direct = _push_case_functions(jax_api, kind, {"planar": False, **options} if "Branched" in kind else options, 3)
+    points = jnp.asarray(np.random.default_rng(93).normal(scale=0.3, size=(5, 2)))
+
+    def streamed(x):
+        stream = getattr(jax_api, kind)(2, 3, **options)
+        stream.push(np.zeros(2))
+        if batched:
+            stream.push_batch(x)
+            return stream.sig(0, 1)
+        for point in x:
+            stream.push(point)
+        return stream.sig(0, 5)
+
+    expected = direct(jnp.concatenate([jnp.zeros((1, 2)), points]))
+    np.testing.assert_allclose(jax.jit(streamed)(points), expected, rtol=1e-10, atol=1e-10)
+
+
+# ---- SigStream.push takes a shorter route for plain CPU arrays ----
+
+def _two_step_push(stream):
+    """Make ``stream`` compute the segment signature and the product in separate calls."""
+    stream._push_options = None
+    return stream
+
+
+@pytest.mark.parametrize("options", [dict(), dict(method="horner"), dict(method="ps", ps_split=1),
+                                     dict(scalar_term=True), dict(n_jobs=2)])
+@pytest.mark.parametrize("dimension,degree,batch_shape", [
+    (1, 3, ()), (2, 2, (3,)), (3, 4, (0,)), (3, 4, (2, 50)), (4, 6, (5,))])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("backend", ["numpy", "torch", "torch_api"])
+def test_sig_stream_direct_push(options, dimension, degree, batch_shape, dtype, backend):
+    from pysiglib import torch_api
+
+    points = np.random.default_rng(94).normal(size=(5, *batch_shape, 2 * dimension)).astype(dtype)[..., ::2]
+    if backend != "numpy":
+        points = torch.from_numpy(points.copy())
+    api = torch_api if backend == "torch_api" else pysiglib
+    direct = api.SigStream(dimension, degree, **options)
+    two_step = _two_step_push(api.SigStream(dimension, degree, **options))
+    direct._sig_fn = None  # the short route must not need it
+    for point in points:
+        direct.push(point)
+        two_step.push(point)
+    actual, expected = direct.sig_all(), two_step.sig_all()
+    assert type(actual) is type(expected) and actual.dtype == expected.dtype and actual.shape == expected.shape
+    tolerance = 1e-5 if dtype == np.float32 else 1e-13
+    np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+def test_sig_stream_push_mixed_dtypes_and_degree_zero():
+    first, second = np.zeros(2, dtype=np.float32), np.ones(2)
+    for degree, points in [(3, (first, second)), (0, (second, second)), (3, (second.astype(int),) * 2)]:
+        outcomes = []
+        for stream in (pysiglib.SigStream(2, degree), _two_step_push(pysiglib.SigStream(2, degree))):
+            try:
+                for point in points:
+                    stream.push(point)
+                outcomes.append(stream.sig_all().tolist())
+            except (TypeError, ValueError) as error:
+                outcomes.append(type(error))
+        assert outcomes[0] == outcomes[1]
+
+
+def test_sig_stream_push_overflow_warns():
+    stream = pysiglib.SigStream(2, 4)
+    stream.push(np.zeros(2))
+    with pytest.warns(RuntimeWarning, match="NaN or Inf"):
+        stream.push(np.full(2, 1e200))
+
+
+def test_torch_sig_stream_push_rejects_forward_ad():
+    import torch.autograd.forward_ad as forward_ad
+    from pysiglib import torch_api
+
+    stream = torch_api.SigStream(2, 3)
+    stream.push(torch.zeros(2))
+    with forward_ad.dual_level(), pytest.raises(NotImplementedError, match="forward-mode"):
+        stream.push(forward_ad.make_dual(torch.ones(2), torch.ones(2)))
+
+
+def test_torch_sig_stream_gradient_after_plain_pushes():
+    """Tracking can start part way through a stream, and covers only the tracked points."""
+    from pysiglib import torch_api
+
+    path = torch.randn(6, 2, dtype=torch.float64, generator=torch.Generator().manual_seed(95))
+    tail = path[3:].clone().requires_grad_()
+    stream = torch_api.SigStream(2, 3)
+    for point in (*path[:3], *tail):
+        stream.push(point)
+    actual, = torch.autograd.grad(stream.sig(0, 5).sum(), tail)
+    expected, = torch.autograd.grad(torch_api.sig(torch.cat([path[:3], tail]), 3).sum(), tail)
+    torch.testing.assert_close(actual, expected)

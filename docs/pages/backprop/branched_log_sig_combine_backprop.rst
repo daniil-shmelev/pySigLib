@@ -1,5 +1,5 @@
-pysiglib.log_sig_join_backprop
-================================
+pysiglib.branched_log_sig_combine_backprop
+==========================================
 
 .. warning::
 
@@ -9,4 +9,4 @@ pysiglib.log_sig_join_backprop
     ``pysiglib.torch_api`` or ``pysiglib.jax_api`` variants and do not expose explicit backpropagation
     functions.
 
-.. autofunction:: pysiglib.log_sig_join_backprop
+.. autofunction:: pysiglib.branched_log_sig_combine_backprop

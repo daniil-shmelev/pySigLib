@@ -96,18 +96,6 @@ def test_compile_sig_combine(device, scalar_term):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("prepend", [False, True])
-def test_compile_sig_join(device, prepend):
-    p = make_brownian_paths(5, (3, 6, 3), torch.float64, device=device)
-    s = pt.sig(p, degree=3, scalar_term=True).detach().requires_grad_(True)
-    disp = torch.randn(3, 3, dtype=torch.float64, device=device, requires_grad=True)
-    _assert_compile_matches_eager(
-        lambda a, d: pt.sig_join(a, d, dimension=3, degree=3, prepend=prepend),
-        [s, disp],
-    )
-
-
-@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("prefixes", [False, True])
 @pytest.mark.parametrize("method", ["ps", "horner"])
 def test_compile_sig_coef(device, prefixes, method):
@@ -126,15 +114,6 @@ def test_compile_transform_path(device, time_aug, lead_lag):
     _assert_compile_matches_eager(
         lambda x: pt.transform_path(x, time_aug=time_aug, lead_lag=lead_lag),
         [path],
-    )
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_compile_linear_sig(device):
-    disp = torch.randn(3, 3, dtype=torch.float64, device=device, requires_grad=True)
-    _assert_compile_matches_eager(
-        lambda d: pt.linear_sig(d, dimension=3, degree=3, scalar_term=True),
-        [disp],
     )
 
 
@@ -178,7 +157,7 @@ def test_compile_logsig_to_sig(device, method):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_compile_log_sig_combine_join_linear(device):
+def test_compile_log_sig_combine(device):
     dim, deg = 3, 3
     pysiglib.prepare_log_sig(dim, deg, method=2, device=device)
     pysiglib.prepare_log_sig(dim, deg, method=3, device=device)
@@ -187,19 +166,10 @@ def test_compile_log_sig_combine_join_linear(device):
     p2 = make_brownian_paths(13, (3, 6, dim), torch.float64, device=device)
     ls1 = pt.log_sig(p1, degree=deg, method=2).detach().requires_grad_(True)
     ls2 = pt.log_sig(p2, degree=deg, method=2).detach().requires_grad_(True)
-    disp = torch.randn(3, dim, dtype=torch.float64, device=device, requires_grad=True)
 
     _assert_compile_matches_eager(
         lambda a, b: pt.log_sig_combine(a, b, dimension=dim, degree=deg),
         [ls1, ls2],
-    )
-    _assert_compile_matches_eager(
-        lambda a, d: pt.log_sig_join(a, d, dimension=dim, degree=deg),
-        [ls1, disp],
-    )
-    _assert_compile_matches_eager(
-        lambda d: pt.linear_log_sig(d, dimension=dim, degree=deg, method=2),
-        [disp],
     )
 
 
@@ -262,33 +232,17 @@ def test_compile_branched_log_sig(device, method, planar):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_compile_branched_joins_and_linear(device):
+def test_compile_branched_log_sig_combine(device):
     dim, deg = 2, 3
-    pysiglib.prepare_branched_sig(dim, deg, planar=False, device=device)
-    pysiglib.prepare_branched_sig(dim, deg, planar=True, device=device)
-    pysiglib.prepare_branched_log_sig(dim, deg, method=2, planar=True, device=device)
     pysiglib.prepare_branched_log_sig(dim, deg, method=3, planar=True, device=device)
 
-    path = make_brownian_paths(24, (3, 6, dim), torch.float64, device=device)
-    bsig = pt.branched_sig(path, degree=deg, scalar_term=True).detach().requires_grad_(True)
-    blsig = pt.branched_log_sig(path, degree=deg, planar=True, method=2).detach().requires_grad_(True)
-    disp = torch.randn(3, dim, dtype=torch.float64, device=device, requires_grad=True)
-
+    p1 = make_brownian_paths(24, (3, 6, dim), torch.float64, device=device)
+    p2 = make_brownian_paths(25, (3, 6, dim), torch.float64, device=device)
+    bls1 = pt.branched_log_sig(p1, degree=deg, planar=True, method=3).detach().requires_grad_(True)
+    bls2 = pt.branched_log_sig(p2, degree=deg, planar=True, method=3).detach().requires_grad_(True)
     _assert_compile_matches_eager(
-        lambda b, d: pt.branched_sig_join(b, d, dimension=dim, degree=deg),
-        [bsig, disp],
-    )
-    _assert_compile_matches_eager(
-        lambda bl, d: pt.branched_log_sig_join(bl, d, dimension=dim, degree=deg),
-        [blsig, disp],
-    )
-    _assert_compile_matches_eager(
-        lambda d: pt.linear_branched_sig(d, dimension=dim, degree=deg, scalar_term=True),
-        [disp],
-    )
-    _assert_compile_matches_eager(
-        lambda d: pt.linear_branched_log_sig(d, dimension=dim, degree=deg, planar=True, method=2),
-        [disp],
+        lambda a, b: pt.branched_log_sig_combine(a, b, dimension=dim, degree=deg),
+        [bls1, bls2],
     )
 
 
@@ -456,7 +410,7 @@ def test_compile_composed_nn_module(device):
 
 
 # =========================================================================
-# torch.library.opcheck across all 20 registered custom ops (including dynamic)
+# torch.library.opcheck across the registered custom ops (including dynamic)
 # =========================================================================
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -480,8 +434,9 @@ def test_opcheck_all_ops(device):
     bs1 = pt.branched_sig(p1.detach(), degree=deg, scalar_term=True).requires_grad_(True)
     bs2 = pt.branched_sig(p2.detach(), degree=deg, scalar_term=True).requires_grad_(True)
     bs1_planar = pt.branched_sig(p1.detach(), degree=deg, planar=True, scalar_term=True).requires_grad_(True)
+    bs2_planar = pt.branched_sig(p2.detach(), degree=deg, planar=True, scalar_term=True).requires_grad_(True)
     bls1 = pt.branched_log_sig(p1.detach(), degree=deg, planar=True, method=2).requires_grad_(True)
-    disp = torch.randn(2, dim, dtype=torch.float64, device=device, requires_grad=True)
+    bls2 = pt.branched_log_sig(p2.detach(), degree=deg, planar=True, method=2).requires_grad_(True)
 
     # Signature ops
     for stream in (False, True):
@@ -489,10 +444,7 @@ def test_opcheck_all_ops(device):
             torch.ops.pysiglib.sig,
             (p1, None, deg, False, False, 1.0, True, stream, "horner", 0, 1),
         )
-    torch.library.opcheck(
-        torch.ops.pysiglib.sig_combine,
-        (s1, s2, dim, deg, False, False, 1),
-    )
+    torch.library.opcheck(torch.ops.pysiglib.sig_combine, (s1, s2, dim, deg, False, False, 1))
     torch.library.opcheck(
         torch.ops.pysiglib.sig_coef,
         (p1, [0, 1, 0, 1], [1, 1, 2], False, False, 1.0, True, "horner", 1),
@@ -505,10 +457,6 @@ def test_opcheck_all_ops(device):
         torch.ops.pysiglib.transform_path,
         (p1, True, False, 1.0, 1),
     )
-    torch.library.opcheck(
-        torch.ops.pysiglib.sig_join,
-        (s1, disp, dim, deg, False, 1),
-    )
 
     # Log-signature ops
     torch.library.opcheck(
@@ -520,17 +468,10 @@ def test_opcheck_all_ops(device):
             torch.ops.pysiglib.log_sig_from_path,
             (p1, deg, stream, 1),
         )
-    torch.library.opcheck(
-        torch.ops.pysiglib.log_sig_combine,
-        (ls1, ls2, dim, deg, False, False, 1),
-    )
+    torch.library.opcheck(torch.ops.pysiglib.log_sig_combine, (ls1, ls2, dim, deg, False, False, 1))
     torch.library.opcheck(
         torch.ops.pysiglib.logsig_to_sig,
         (ls1, dim, deg, False, False, 2, True, 1),
-    )
-    torch.library.opcheck(
-        torch.ops.pysiglib.log_sig_join,
-        (ls1, disp, dim, deg, 1),
     )
 
     # Branched signature ops
@@ -540,13 +481,11 @@ def test_opcheck_all_ops(device):
             torch.ops.pysiglib.branched_sig,
             (p1, None, deg, False, False, 1.0, False, True, stream, 1),
         )
+    for planar, lhs, rhs in [(False, bs1, bs2), (True, bs1_planar, bs2_planar)]:
+        torch.library.opcheck(torch.ops.pysiglib.branched_sig_combine, (lhs, rhs, dim, deg, planar, 1))
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_coef,
         (p1, None, tree_data, False, False, 1.0, False, 1),
-    )
-    torch.library.opcheck(
-        torch.ops.pysiglib.branched_sig_combine,
-        (bs1, bs2, dim, deg, False, 1),
     )
     torch.library.opcheck(
         torch.ops.pysiglib.branched_sig_to_log_sig,
@@ -557,10 +496,7 @@ def test_opcheck_all_ops(device):
             torch.ops.pysiglib.branched_log_sig_from_path,
             (p1, deg, stream, 1),
         )
-    torch.library.opcheck(
-        torch.ops.pysiglib.branched_log_sig_join,
-        (bls1, disp, dim, deg, False, 1),
-    )
+    torch.library.opcheck(torch.ops.pysiglib.branched_log_sig_combine, (bls1, bls2, dim, deg, 1))
 
     # Kernel ops
     torch.library.opcheck(
@@ -663,26 +599,22 @@ def test_forward_ad_rejected_all_ops(device):
     bs = pt.branched_sig(x, deg, scalar_term=True)
     bs_p = pt.branched_sig(x, deg, planar=True, scalar_term=True)
     bls = pt.branched_log_sig(x, deg, planar=True, method=2)
-    disp = torch.randn(2, dim, dtype=torch.float64, device=device)
 
     cases = [
         (lambda a: pt.sig(a, deg), x),
         (lambda a: pt.sig_combine(a, s, dim, deg), s),
         (lambda a: pt.sig_coef(a, (0,)), x),
         (lambda a: pt.transform_path(a, time_aug=True), x),
-        (lambda a: pt.linear_sig(a, dim, deg), disp),
-        (lambda a: pt.sig_join(a, disp, dim, deg), s),
         (lambda a: pt.sig_to_log_sig(a, dim, deg, method=2), s),
         (lambda a: pt.log_sig(a, deg, method=3), x),
         (lambda a: pt.log_sig_combine(a, ls, dim, deg), ls),
         (lambda a: pt.logsig_to_sig(a, dim, deg, method=2), ls),
-        (lambda a: pt.log_sig_join(a, disp, dim, deg), ls),
         (lambda a: pt.branched_sig(a, deg), x),
         (lambda a: pt.branched_sig_coef(a, trees), x),
         (lambda a: pt.branched_sig_combine(a, bs, dim, deg), bs),
         (lambda a: pt.branched_sig_to_log_sig(a, dim, deg, planar=True, method=2), bs_p),
         (lambda a: pt.branched_log_sig(a, deg, planar=True, method=3), x),
-        (lambda a: pt.branched_log_sig_join(a, disp, dim, deg), bls),
+        (lambda a: pt.branched_log_sig_combine(a, bls, dim, deg), bls),
         (lambda a: pt.sig_kernel(a, y, dyadic_order=0), x),
         (lambda a: pt.sig_kernel_gram(a, y, dyadic_order=0), x),
         (lambda a: pt.branched_sig_kernel(a, y, depth=2, dyadic_order=0), x),

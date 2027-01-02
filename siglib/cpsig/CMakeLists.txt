@@ -24,7 +24,6 @@ add_library(cpsig SHARED
     signature/cp_ew_signature.cpp
     common/cp_utils.cpp
     signature/cp_sig_combine.cpp
-    signature/cp_sig_join.cpp
     cache_lifecycle/cp_poly_cache.cpp
     cache_lifecycle/log_sig_cache.cpp
 )
@@ -122,7 +121,6 @@ set(_cpsig_kernels
     signature/cp_sig_coef_impl.cpp
     signature/cp_word_coef_impl.cpp
     signature/cp_sig_combine_impl.cpp
-    signature/cp_sig_join_impl.cpp
     kernels/cp_sig_kernel_impl.cpp
     signature/cp_signature_impl.cpp
     signature/cp_signature_backprop_impl.cpp

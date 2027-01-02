@@ -50,14 +50,6 @@ template void log_sig_combine_backprop_<float>(const float* d_out, float* d_ls1,
 template void log_sig_combine_backprop_<double>(const double* d_out, double* d_ls1, double* d_ls2,
 		const double* ls1, const double* ls2, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
 
-template void log_sig_join_<float>(const float* log_sig, const float* displacement, float* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
-
-template void log_sig_join_<double>(const double* log_sig, const double* displacement, double* out, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
-
-template void log_sig_join_backprop_<float>(const float* d_out, float* d_logsig, float* d_displacement, const float* log_sig, const float* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
-
-template void log_sig_join_backprop_<double>(const double* d_out, double* d_logsig, double* d_displacement, const double* log_sig, const double* displacement, uint64_t batch_size, uint64_t dimension, uint64_t degree, int n_jobs);
-
 }
 }
 HWY_AFTER_NAMESPACE();

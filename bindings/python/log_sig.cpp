@@ -20,6 +20,74 @@
 
 namespace pysiglib_nb {
 
+namespace {
+
+constexpr uint64_t max_cuda_mkw_degree = 20;
+
+void check_cuda_degree(const ArrayView& log_sig, uint64_t degree, uint64_t max_degree) {
+    if (log_sig.device != DeviceKind::CPU && degree > max_degree) {
+        throw_not_implemented("CUDA MKW BCH method supports degree at most 20");
+    }
+}
+
+// Shared by log_sig_combine and branched_log_sig_combine.
+template <typename Cpu, typename Cuda>
+nb::object combine_log_sigs(const char* fn_name, const std::string& name1, const std::string& name2, nb::handle ls1, nb::handle ls2,
+                            uint64_t dim, uint64_t deg, uint64_t len, int n_jobs, Cpu cpu, Cuda cuda, uint64_t max_cuda_degree = UINT64_MAX) {
+    SigView s1 = extract_sig(ls1, len, name1.c_str());
+    SigView s2 = extract_sig(ls2, len, name2.c_str());
+    check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, (name1 + ", " + name2).c_str());
+    check_cuda_degree(s1.arr, deg, max_cuda_degree);
+
+    Shape out_shape = s1.batch_shape;
+    out_shape.push_back(len);
+    ArrayView result = alloc_output(s1.arr, out_shape);
+    if (s1.batch_size == 0) {
+        return result.owner;
+    }
+
+    int err = dispatch_dtype(s1.arr.dtype, [&]<typename T>() {
+        return run_batched<T>(s1.arr, n_jobs, cpu, cuda,
+            s1.arr.cptr<T>(), s2.arr.cptr<T>(), result.mptr<T>(), s1.batch_size, dim, deg);
+    });
+    if (err) {
+        throw_native_error(fn_name, err, result.device);
+    }
+    return result.owner;
+}
+
+template <typename Cpu, typename Cuda>
+nb::tuple combine_log_sigs_backprop(const char* fn_name, const std::string& name1, const std::string& name2, const std::string& deriv_name,
+                                    nb::handle deriv, nb::handle ls1, nb::handle ls2, uint64_t dim, uint64_t deg, uint64_t len,
+                                    int n_jobs, Cpu cpu, Cuda cuda, uint64_t max_cuda_degree = UINT64_MAX) {
+    SigView s1 = extract_sig(ls1, len, name1.c_str());
+    SigView s2 = extract_sig(ls2, len, name2.c_str());
+    SigView dv = extract_sig(deriv, len, deriv_name.c_str());
+    const std::string names = name1 + ", " + name2 + ", " + deriv_name;
+    check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, names.c_str());
+    check_compatible(s1.arr, dv.arr, s1.batch_shape, dv.batch_shape, names.c_str());
+    check_cuda_degree(s1.arr, deg, max_cuda_degree);
+
+    Shape out_shape = s1.batch_shape;
+    out_shape.push_back(len);
+    ArrayView r1 = alloc_output(s1.arr, out_shape);
+    ArrayView r2 = alloc_output(s1.arr, out_shape);
+    if (s1.batch_size == 0) {
+        return nb::make_tuple(r1.owner, r2.owner);
+    }
+
+    int err = dispatch_dtype(s1.arr.dtype, [&]<typename T>() {
+        return run_batched<T>(s1.arr, n_jobs, cpu, cuda, dv.arr.cptr<T>(), r1.mptr<T>(), r2.mptr<T>(),
+            s1.arr.cptr<T>(), s2.arr.cptr<T>(), s1.batch_size, dim, deg);
+    });
+    if (err) {
+        throw_native_error(fn_name, err, r1.device);
+    }
+    return nb::make_tuple(r1.owner, r2.owner);
+}
+
+} // namespace
+
 void bind_log_sig(nb::module_& m) {
     m.def("set_cache_dir", [](const std::string& dir) {
         int err = ::set_cache_dir(dir.c_str());
@@ -220,73 +288,49 @@ void bind_log_sig(nb::module_& m) {
 
     m.def("log_sig_combine", [](nb::object ls1, nb::object ls2, int64_t dimension, int64_t degree,
                                 bool time_aug, bool lead_lag, int n_jobs) -> nb::object {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
+        const uint64_t ad = aug_dim(check_non_neg(dimension, "dimension"), time_aug, lead_lag);
+        const uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
-
-        uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        uint64_t ls_len = checked_log_sig_length(ad, deg);
-
-        SigView s1 = extract_sig(ls1, ls_len, "log_sig1");
-        SigView s2 = extract_sig(ls2, ls_len, "log_sig2");
-        check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, "log_sig1, log_sig2");
-
-        Shape out_shape = s1.batch_shape;
-        out_shape.push_back(ls_len);
-        ArrayView result = alloc_output(s1.arr, out_shape);
-        if (s1.batch_size == 0) {
-            return result.owner;
-        }
-
-        int err = dispatch_dtype(s1.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(s1.arr, n_jobs,
-                FnPair{::log_sig_combine_f, ::log_sig_combine_d}, cuda_api().log_sig_combine,
-                s1.arr.cptr<T>(), s2.arr.cptr<T>(), result.mptr<T>(), s1.batch_size, ad, deg);
-        });
-        if (err) {
-            throw_native_error("pysiglib.log_sig_combine", err, result.device);
-        }
-        return result.owner;
+        return combine_log_sigs("pysiglib.log_sig_combine", "log_sig1", "log_sig2", ls1, ls2,
+            ad, deg, checked_log_sig_length(ad, deg), n_jobs,
+            FnPair{::log_sig_combine_f, ::log_sig_combine_d}, cuda_api().log_sig_combine);
     }, nb::arg("log_sig1"), nb::arg("log_sig2"), nb::arg("dimension"), nb::arg("degree"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false, nb::arg("n_jobs") = 1);
 
     m.def("log_sig_combine_backprop", [](nb::object deriv, nb::object ls1, nb::object ls2,
                                          int64_t dimension, int64_t degree,
                                          bool time_aug, bool lead_lag, int n_jobs) -> nb::tuple {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
+        const uint64_t ad = aug_dim(check_non_neg(dimension, "dimension"), time_aug, lead_lag);
+        const uint64_t deg = check_non_neg(degree, "degree");
         check_n_jobs(n_jobs);
-
-        uint64_t ad = aug_dim(dim, time_aug, lead_lag);
-        uint64_t ls_len = checked_log_sig_length(ad, deg);
-
-        SigView s1 = extract_sig(ls1, ls_len, "ls1");
-        SigView s2 = extract_sig(ls2, ls_len, "ls2");
-        SigView dv = extract_sig(deriv, ls_len, "deriv");
-        check_compatible(s1.arr, s2.arr, s1.batch_shape, s2.batch_shape, "ls1, ls2, deriv");
-        check_compatible(s1.arr, dv.arr, s1.batch_shape, dv.batch_shape, "ls1, ls2, deriv");
-
-        Shape out_shape = s1.batch_shape;
-        out_shape.push_back(ls_len);
-        ArrayView r1 = alloc_output(s1.arr, out_shape);
-        ArrayView r2 = alloc_output(s1.arr, out_shape);
-        if (s1.batch_size == 0) {
-            return nb::make_tuple(r1.owner, r2.owner);
-        }
-
-        int err = dispatch_dtype(s1.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(s1.arr, n_jobs,
-                FnPair{::log_sig_combine_backprop_f, ::log_sig_combine_backprop_d},
-                cuda_api().log_sig_combine_backprop,
-                dv.arr.cptr<T>(), r1.mptr<T>(), r2.mptr<T>(), s1.arr.cptr<T>(), s2.arr.cptr<T>(),
-                s1.batch_size, ad, deg);
-        });
-        if (err) {
-            throw_native_error("pysiglib.log_sig_combine_backprop", err, r1.device);
-        }
-        return nb::make_tuple(r1.owner, r2.owner);
+        return combine_log_sigs_backprop("pysiglib.log_sig_combine_backprop", "ls1", "ls2", "deriv", deriv, ls1, ls2,
+            ad, deg, checked_log_sig_length(ad, deg), n_jobs,
+            FnPair{::log_sig_combine_backprop_f, ::log_sig_combine_backprop_d}, cuda_api().log_sig_combine_backprop);
     }, nb::arg("deriv"), nb::arg("ls1"), nb::arg("ls2"), nb::arg("dimension"), nb::arg("degree"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false, nb::arg("n_jobs") = 1);
+
+    m.def("branched_log_sig_combine", [](nb::object blogsig1, nb::object blogsig2,
+                                         int64_t dimension, int64_t degree, int n_jobs) -> nb::object {
+        const uint64_t dim = check_non_neg(dimension, "dimension");
+        const uint64_t deg = check_non_neg(degree, "degree");
+        check_n_jobs(n_jobs);
+        return combine_log_sigs("pysiglib.branched_log_sig_combine", "blogsig1", "blogsig2", blogsig1, blogsig2,
+            dim, deg, checked_branched_log_sig_length(dim, deg, true), n_jobs,
+            FnPair{::branched_log_sig_combine_f, ::branched_log_sig_combine_d},
+            cuda_api().branched_log_sig_combine, max_cuda_mkw_degree);
+    }, nb::arg("blogsig1"), nb::arg("blogsig2"), nb::arg("dimension"), nb::arg("degree"), nb::arg("n_jobs") = 1);
+
+    m.def("branched_log_sig_combine_backprop", [](nb::object derivs, nb::object blogsig1, nb::object blogsig2,
+                                                  int64_t dimension, int64_t degree, int n_jobs) -> nb::tuple {
+        const uint64_t dim = check_non_neg(dimension, "dimension");
+        const uint64_t deg = check_non_neg(degree, "degree");
+        check_n_jobs(n_jobs);
+        return combine_log_sigs_backprop("pysiglib.branched_log_sig_combine_backprop", "blogsig1", "blogsig2", "derivs",
+            derivs, blogsig1, blogsig2, dim, deg, checked_branched_log_sig_length(dim, deg, true), n_jobs,
+            FnPair{::branched_log_sig_combine_backprop_f, ::branched_log_sig_combine_backprop_d},
+            cuda_api().branched_log_sig_combine_backprop, max_cuda_mkw_degree);
+    }, nb::arg("derivs"), nb::arg("blogsig1"), nb::arg("blogsig2"), nb::arg("dimension"), nb::arg("degree"),
+       nb::arg("n_jobs") = 1);
 
     m.def("logsig_to_sig", [](nb::object log_sig_obj, int64_t dimension, int64_t degree,
                               bool time_aug, bool lead_lag, int method, bool scalar_term,
@@ -376,73 +420,6 @@ void bind_log_sig(nb::module_& m) {
     }, nb::arg("log_sig"), nb::arg("sig_derivs"), nb::arg("dimension"), nb::arg("degree"),
        nb::arg("time_aug") = false, nb::arg("lead_lag") = false,
        nb::arg("method") = 1, nb::arg("scalar_term") = false, nb::arg("n_jobs") = 1);
-
-    m.def("log_sig_join", [](nb::object log_sig_obj, nb::object displacement,
-                             int64_t dimension, int64_t degree, int n_jobs) -> nb::object {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        uint64_t ls_len = checked_log_sig_length(dim, deg);
-        SigView lsv = extract_sig(log_sig_obj, ls_len, "log_sig");
-        SigView disp = extract_sig(displacement, dim, "displacement");
-        check_compatible(lsv.arr, disp.arr, lsv.batch_shape, disp.batch_shape, "log_sig and displacement");
-
-        Shape out_shape = lsv.batch_shape;
-        out_shape.push_back(ls_len);
-        ArrayView result = alloc_output(lsv.arr, out_shape);
-        if (lsv.batch_size == 0) {
-            return result.owner;
-        }
-
-        int err = dispatch_dtype(lsv.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(lsv.arr, n_jobs,
-                FnPair{::log_sig_join_f, ::log_sig_join_d}, cuda_api().log_sig_join,
-                lsv.arr.cptr<T>(), disp.arr.cptr<T>(), result.mptr<T>(), lsv.batch_size, dim, deg);
-        });
-        if (err) {
-            throw_native_error("pysiglib.log_sig_join", err, result.device);
-        }
-        return result.owner;
-    }, nb::arg("log_sig"), nb::arg("displacement"), nb::arg("dimension"), nb::arg("degree"),
-       nb::arg("n_jobs") = 1);
-
-    m.def("log_sig_join_backprop", [](nb::object d_out, nb::object log_sig_obj, nb::object displacement,
-                                      int64_t dimension, int64_t degree, int n_jobs) -> nb::tuple {
-        uint64_t dim = check_non_neg(dimension, "dimension");
-        uint64_t deg = check_non_neg(degree, "degree");
-        check_n_jobs(n_jobs);
-
-        uint64_t ls_len = checked_log_sig_length(dim, deg);
-        SigView dout = extract_sig(d_out, ls_len, "d_out");
-        SigView lsv = extract_sig(log_sig_obj, ls_len, "log_sig");
-        SigView disp = extract_sig(displacement, dim, "displacement");
-        check_compatible(dout.arr, lsv.arr, dout.batch_shape, lsv.batch_shape, "d_out and log_sig");
-        check_compatible(lsv.arr, disp.arr, lsv.batch_shape, disp.batch_shape, "log_sig and displacement");
-
-        Shape ls_shape = dout.batch_shape;
-        ls_shape.push_back(ls_len);
-        Shape disp_shape = dout.batch_shape;
-        disp_shape.push_back(dim);
-
-        ArrayView d_logsig = alloc_output(dout.arr, ls_shape);
-        ArrayView d_disp = alloc_output(dout.arr, disp_shape);
-        if (dout.batch_size == 0) {
-            return nb::make_tuple(d_logsig.owner, d_disp.owner);
-        }
-
-        int err = dispatch_dtype(dout.arr.dtype, [&]<typename T>() {
-            return run_batched<T>(dout.arr, n_jobs,
-                FnPair{::log_sig_join_backprop_f, ::log_sig_join_backprop_d}, cuda_api().log_sig_join_backprop,
-                dout.arr.cptr<T>(), d_logsig.mptr<T>(), d_disp.mptr<T>(), lsv.arr.cptr<T>(),
-                disp.arr.cptr<T>(), dout.batch_size, dim, deg);
-        });
-        if (err) {
-            throw_native_error("pysiglib.log_sig_join_backprop", err, d_logsig.device);
-        }
-        return nb::make_tuple(d_logsig.owner, d_disp.owner);
-    }, nb::arg("d_out"), nb::arg("log_sig"), nb::arg("displacement"), nb::arg("dimension"),
-       nb::arg("degree"), nb::arg("n_jobs") = 1);
 }
 
 } // namespace pysiglib_nb
